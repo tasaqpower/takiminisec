@@ -38,10 +38,17 @@ import {
   Eraser,
   Loader2,
   Stamp as StampIcon,
+  Eye,
   EyeOff,
   Copy,
   Maximize2,
-  Pencil
+  Pencil,
+  ImagePlus,
+  Shapes,
+  Lock,
+  Unlock,
+  ArrowUpToLine,
+  ArrowDownToLine
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
@@ -60,6 +67,7 @@ import { PDFDocument } from "pdf-lib";
 import {
   download,
   exportPdf,
+  flattenPdfPages,
   extractEmbeddedPdfFonts,
   extractPdfText,
   imagePdf,
@@ -74,6 +82,16 @@ import {
   type Mark,
   type PageItem
 } from "@/lib/documents";
+import {
+  sortUnifiedLayers,
+  groupRenderSlices,
+  getNextZIndex,
+  reorderUnifiedLayer,
+  getDrawBounds,
+  getLineShapeBounds,
+  type LayerItemType,
+  type LayerReorderAction
+} from "@/lib/pdf-layers";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
 import { PDF_FONTS, pdfFont, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
 import { sampleCanvasBackgroundColor, computeSnapPosition, type SnapGuide } from "@/lib/pdf-workspace-helpers";
@@ -93,8 +111,13 @@ import {
   DrawControls,
   SignatureControls,
   ImageControls,
-  PageActionsMenu
+  PageActionsMenu,
+  WhiteoutControls,
+  ShapeControls,
+  MarkSelectionControls,
+  type ShapeKind
 } from "@/features/toolbar";
+import { LayersPanel } from "@/features/layers/LayersPanel";
 import { detectImagesOnPage } from "@/features/image-editor/imageDetector";
 import type { PdfImageItem, PdfDetectedImage, PdfImageEdit } from "@/features/image-editor/imageTypes";
 import { FindReplaceBar } from "@/features/find-replace/FindReplaceBar";
@@ -124,7 +147,7 @@ import { FormaAiCopilot } from "@/features/ai-copilot/FormaAiCopilot";
 import { WatermarkRemovalModal } from "@/features/watermark-removal/WatermarkRemovalModal";
 
 type Snapshot = { pages: PageItem[]; marks: Mark[]; removals: TextRemoval[]; images?: PdfImageItem[] };
-type Tool = "select" | "text" | "draw" | "highlight" | "signature";
+type Tool = "select" | "text" | "whiteout" | "shape" | "draw" | "highlight" | "signature";
 
 const RESIZE_HANDLE_VISUAL_SIZE = 8;
 const RESIZE_HANDLE_HIT_SIZE = 18;
@@ -460,6 +483,27 @@ export default function Workspace({
   const [drawOpacity, setDrawOpacity] = useState(1);
   const [isEraser, setIsEraser] = useState(false);
   const [textAlign, setTextAlign] = useState<"left" | "center" | "right">("left");
+  const [whiteoutMode, setWhiteoutMode] = useState<"auto" | "solid">("auto");
+  const [whiteoutColor, setWhiteoutColor] = useState("#ffffff");
+  const [whiteoutOpacity, setWhiteoutOpacity] = useState(1);
+  const [whiteoutBorder, setWhiteoutBorder] = useState(false);
+  const [shapeType, setShapeType] = useState<ShapeKind>("rect");
+  const [shapeStrokeColor, setShapeStrokeColor] = useState("#30294d");
+  const [shapeFillColor, setShapeFillColor] = useState("transparent");
+  const [shapeStrokeWidth, setShapeStrokeWidth] = useState(2);
+  const [shapeOpacity, setShapeOpacity] = useState(1);
+  const [showLayersPanel, setShowLayersPanel] = useState(false);
+  const [compareOriginal, setCompareOriginal] = useState(false);
+  const [flattenExport, setFlattenExport] = useState(false);
+  const [isSpaceHeld, setIsSpaceHeld] = useState(false);
+  const [isPanningActive, setIsPanningActive] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    targetType: "mark" | "image" | "original";
+    targetId: string;
+    originalItem?: EditableText;
+  } | null>(null);
 
   const [dimensions, setDimensions] = useState({ width: 595, height: 842, baseWidth: 595, baseHeight: 842 });
   const [rendering, setRendering] = useState(false);
@@ -490,6 +534,15 @@ export default function Workspace({
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLDivElement>(null);
   const mergeInput = useRef<HTMLInputElement>(null);
+  const insertImageInputRef = useRef<HTMLInputElement>(null);
+  const imageEditsRef = useRef<PdfImageEdit[]>(imageEdits);
+  imageEditsRef.current = imageEdits;
+  const selectedImageIdRef = useRef<string | null>(selectedImageId);
+  selectedImageIdRef.current = selectedImageId;
+  const clipboardItemRef = useRef<
+    { type: "mark"; data: Mark } | { type: "image"; data: PdfImageItem } | null
+  >(null);
+  const panStateRef = useRef<{ startX: number; startY: number; scrollLeft: number; scrollTop: number } | null>(null);
   const htmlRef = useRef("<p><br></p>");
   const selection = useRef<Range | null>(null);
   const gesture = useRef<any>(null);
@@ -717,13 +770,28 @@ export default function Workspace({
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
-      const key = e.key.toLowerCase();
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(
         target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
       );
+
+      // Space-to-pan hand tool when not editing text
+      if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
+        e.preventDefault();
+        setIsSpaceHeld(true);
+        return;
+      }
+
+      // Backslash toggles Before / After original preview
+      if (e.key === "\\" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
+        e.preventDefault();
+        setCompareOriginal((v) => !v);
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
 
       if (key === "f") {
         e.preventDefault();
@@ -737,7 +805,13 @@ export default function Workspace({
       } else if (kind === "pdf" && !inEditable && (key === "y" || (key === "z" && e.shiftKey))) {
         e.preventDefault();
         redo();
-      } else if (kind === "pdf" && !inEditable && key === "d" && (selectedRef.current || selectedOriginalRef.current)) {
+      } else if (kind === "pdf" && !inEditable && key === "c" && (selectedRef.current || selectedOriginalRef.current || selectedImageIdRef.current)) {
+        const hasNativeSelection = Boolean(window.getSelection()?.toString());
+        if (!hasNativeSelection) {
+          e.preventDefault();
+          copySelectedToClipboard();
+        }
+      } else if (kind === "pdf" && !inEditable && key === "d" && (selectedRef.current || selectedOriginalRef.current || selectedImageIdRef.current)) {
         e.preventDefault();
         duplicateSelected();
       } else if (kind === "pdf" && !inEditable && (e.key === "=" || e.key === "+")) {
@@ -751,9 +825,73 @@ export default function Workspace({
         fitToWidth();
       }
     };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") {
+        setIsSpaceHeld(false);
+        setIsPanningActive(false);
+        panStateRef.current = null;
+      }
+    };
+    const handleBlur = () => {
+      setIsSpaceHeld(false);
+      setIsPanningActive(false);
+      panStateRef.current = null;
+    };
     window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKey);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+    };
   }, [kind, fitToWidth, state, history, future, pageImages]);
+
+  // Global Ctrl+V paste handler: pastes clipboard images (screenshots!) OR copied Forma marks/images across pages
+  useEffect(() => {
+    if (kind !== "pdf") return;
+    const handlePaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      );
+      if (inEditable || editingIdRef.current || busyRef.current) return;
+
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              void insertImageFromFile(file, "Pano-Görseli.png");
+              return;
+            }
+          }
+        }
+      }
+
+      if (clipboardItemRef.current) {
+        e.preventDefault();
+        pasteFromInternalClipboard();
+      }
+    };
+    window.addEventListener("paste", handlePaste);
+    return () => window.removeEventListener("paste", handlePaste);
+  }, [kind, active, dimensions]);
+
+  // Close right-click context menu on outside click or scroll
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    window.addEventListener("pointerdown", close);
+    window.addEventListener("scroll", close, true);
+    return () => {
+      window.removeEventListener("pointerdown", close);
+      window.removeEventListener("scroll", close, true);
+    };
+  }, [contextMenu]);
 
   const handleApplyProfessionalPdf = async (newPdfBytes: Uint8Array) => {
     try {
@@ -1180,8 +1318,10 @@ export default function Workspace({
     };
   }, []);
 
+  const displayPdf = compareOriginal ? pdf : viewPdf;
+
   useEffect(() => {
-    if (!viewPdf || !current || !canvas.current || kind !== "pdf") return;
+    if (!displayPdf || !current || !canvas.current || kind !== "pdf") return;
     let cancelled = false;
     const prevTask = renderTask.current;
     if (prevTask) {
@@ -1203,7 +1343,7 @@ export default function Workspace({
           } catch {}
         }
         if (cancelled) return;
-        const page = await viewPdf.getPage(current.index + 1);
+        const page = await displayPdf.getPage(current.index + 1);
         if (cancelled) return;
         const base = page.getViewport({ scale: 1 });
         const view = page.getViewport({ scale: 1, rotation: (page.rotate + current.rotation) % 360 });
@@ -1246,7 +1386,7 @@ export default function Workspace({
       cancelled = true;
       renderTask.current?.cancel();
     };
-  }, [viewPdf, current?.index, current?.rotation, zoom, kind, busy]);
+  }, [displayPdf, current?.index, current?.rotation, zoom, kind, busy]);
 
   useEffect(() => {
     finishInlineEdit();
@@ -1463,7 +1603,8 @@ export default function Workspace({
           opacity: detImg.opacity ?? 1,
           isOriginal: true,
           isModified: false,
-          deleted: false
+          deleted: false,
+          zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, detImg.page)
         };
         setImageEdits(prev => [...prev.filter(e => e.id !== detImg.id), newEdit]);
         setSelectedImageId(detImg.id);
@@ -1544,7 +1685,8 @@ export default function Workspace({
           opacity: detImg.opacity ?? 1,
           isOriginal: true,
           isModified: false,
-          deleted: false
+          deleted: false,
+          zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, detImg.page)
         };
         setImageEdits(prev => [...prev.filter(e => e.id !== detImg.id), newEdit]);
         setSelectedImageId(detImg.id);
@@ -1838,6 +1980,7 @@ export default function Workspace({
           fontOverridden: Boolean(updates.font),
           fontMatchQuality: fontQuality,
           originalText: item.text,
+          zIndex: getNextZIndex(state.marks, imageEditsRef.current, item.page),
           ...updates,
           x: updates.x ?? markX,
           w: updates.w ?? markW,
@@ -1886,6 +2029,7 @@ export default function Workspace({
         color: coverColor,
         size: 1,
         opacity: 1,
+        zIndex: -1000,
         sourceId: item.id,
         image: patchDataUrl || undefined
       };
@@ -2218,6 +2362,10 @@ export default function Workspace({
 
   function deleteSelected() {
     if (editingId) return;
+    if (selectedImageIdRef.current) {
+      handleDeleteLayer(selectedImageIdRef.current, "image");
+      return;
+    }
     if (selectedOriginal) {
       deleteOriginal(selectedOriginal);
     } else if (selected) {
@@ -2246,6 +2394,7 @@ export default function Workspace({
             color: sampledBg,
             size: 1,
             opacity: 1,
+            zIndex: -1000,
             sourceId: coverId
           };
           nextMarks = [coverMark, ...nextMarks];
@@ -2258,10 +2407,330 @@ export default function Workspace({
     }
   }
 
+  function handleReorderLayer(targetId: string, targetType: LayerItemType, action: LayerReorderAction) {
+    const pageIdx = current?.index ?? active;
+    const res = reorderUnifiedLayer({
+      marks: stateRef.current.marks,
+      images: imageEditsRef.current,
+      page: pageIdx,
+      targetId,
+      targetType,
+      action
+    });
+    if (!res.changed) return;
+    setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+    setFuture([]);
+    const nextSnap: Snapshot = { ...stateRef.current, marks: res.marks };
+    stateRef.current = nextSnap;
+    setState(nextSnap);
+    imageEditsRef.current = res.images;
+    setImageEdits(res.images);
+    setDirty(true);
+  }
+
+  function handleToggleLayerHidden(targetId: string, targetType: LayerItemType) {
+    if (targetType === "mark") {
+      const cur = stateRef.current;
+      change({
+        ...cur,
+        marks: cur.marks.map(m => (m.id === targetId ? { ...m, hidden: !m.hidden } : m))
+      });
+    } else {
+      setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      setImageEdits(prev => prev.map(img => (img.id === targetId ? { ...img, hidden: !img.hidden, isModified: true } : img)));
+      setDirty(true);
+    }
+  }
+
+  function handleToggleLayerLock(targetId: string, targetType: LayerItemType) {
+    if (targetType === "mark") {
+      const cur = stateRef.current;
+      change({
+        ...cur,
+        marks: cur.marks.map(m => (m.id === targetId ? { ...m, locked: !m.locked } : m))
+      });
+    } else {
+      setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      setImageEdits(prev => prev.map(img => (img.id === targetId ? { ...img, locked: !img.locked, isModified: true } : img)));
+      setDirty(true);
+    }
+  }
+
+  function handleDeleteLayer(targetId: string, targetType: LayerItemType) {
+    if (targetType === "mark") {
+      const cur = stateRef.current;
+      change({
+        ...cur,
+        marks: cur.marks.filter(m => m.id !== targetId)
+      });
+      if (selectedRef.current === targetId) setSelected(null);
+      if (editingIdRef.current === targetId) setEditingId(null);
+      toast.success("Öğe silindi.");
+    } else {
+      setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      setImageEdits(prev => prev.map(img => (img.id === targetId ? { ...img, deleted: true } : img)));
+      if (selectedImageIdRef.current === targetId) setSelectedImageId(null);
+      setDirty(true);
+      toast.success("Görsel kaldırıldı.");
+    }
+  }
+
+  async function insertImageFromFile(file: File, fallbackName?: string) {
+    if (!current || kind !== "pdf") return;
+    if (file.size > 25 * 1024 * 1024) {
+      toast.error("Görsel en fazla 25 MB olabilir.");
+      return;
+    }
+    try {
+      const rawDataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => (typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Okunamadı")));
+        reader.onerror = () => reject(new Error("Görsel okunamadı."));
+        reader.readAsDataURL(file);
+      });
+      const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Geçersiz görsel dosyası."));
+        el.src = rawDataUrl;
+      });
+
+      const isJpg = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name);
+      const isPng = file.type === "image/png" || /\.png$/i.test(file.name);
+      let finalDataUrl = rawDataUrl;
+      let finalFormat: "png" | "jpeg" = isJpg ? "jpeg" : "png";
+
+      // Convert WebP/GIF/other formats cleanly to PNG so pdf-lib embeds natively
+      if (!isJpg && !isPng) {
+        const c = document.createElement("canvas");
+        c.width = imgEl.naturalWidth || 400;
+        c.height = imgEl.naturalHeight || 300;
+        const ctx = c.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(imgEl, 0, 0);
+          finalDataUrl = c.toDataURL("image/png");
+          finalFormat = "png";
+        }
+      }
+
+      const baseW = dimensions.baseWidth || dimensions.width || 595;
+      const baseH = dimensions.baseHeight || dimensions.height || 842;
+      const natW = Math.max(16, imgEl.naturalWidth || 200);
+      const natH = Math.max(16, imgEl.naturalHeight || 150);
+      const maxW = Math.min(280, baseW * 0.48);
+      const maxH = Math.min(280, baseH * 0.42);
+      const scaleFit = Math.min(1, maxW / natW, maxH / natH);
+      const drawW = Math.max(24, Math.round(natW * scaleFit));
+      const drawH = Math.max(24, Math.round(natH * scaleFit));
+
+      const pageIdx = current.index;
+      const newImg: PdfImageEdit = {
+        id: `img_${crypto.randomUUID()}`,
+        page: pageIdx,
+        x: Math.max(16, Math.round((baseW - drawW) / 2)),
+        y: Math.max(16, Math.round((baseH - drawH) / 2)),
+        w: drawW,
+        h: drawH,
+        rotation: 0,
+        opacity: 1,
+        dataUrl: finalDataUrl,
+        previewUrl: finalDataUrl,
+        format: finalFormat,
+        name: file.name || fallbackName || "Görsel",
+        isOriginal: false,
+        isModified: true,
+        deleted: false,
+        isMovable: true,
+        pixelWidth: natW,
+        pixelHeight: natH,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx)
+      };
+
+      setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      const nextImages = [...imageEditsRef.current, newImg];
+      imageEditsRef.current = nextImages;
+      setImageEdits(nextImages);
+      setDirty(true);
+      setTool("select");
+      setSelected(null);
+      setSelectedOriginal(null);
+      setSelectedImageId(newImg.id);
+      toast.success("Görsel sayfaya eklendi.");
+    } catch {
+      toast.error("Görsel eklenemedi. PNG, JPG veya WebP seçebilirsin.");
+    }
+  }
+
+  function copySelectedToClipboard() {
+    if (selectedImageIdRef.current) {
+      const img = imageEditsRef.current.find(i => i.id === selectedImageIdRef.current && !i.deleted);
+      if (img) {
+        clipboardItemRef.current = { type: "image", data: { ...img } };
+        toast.success("Görsel kopyalandı (Ctrl+V ile yapıştır).");
+      }
+      return;
+    }
+    const selOrig = selectedOriginalRef.current || selectedOriginal;
+    if (selOrig) {
+      clipboardItemRef.current = {
+        type: "mark",
+        data: {
+          id: crypto.randomUUID(),
+          page: selOrig.page,
+          kind: "text",
+          x: selOrig.x,
+          y: selOrig.y,
+          w: selOrig.w,
+          h: selOrig.h,
+          size: Math.round(selOrig.size * 100) / 100,
+          color: selOrig.color || "#1e293b",
+          text: selOrig.text,
+          font: selOrig.fontFamily === "serif" ? "serif" : selOrig.fontFamily === "courier" ? "courier" : selOrig.fontFamily === "roboto" ? "roboto" : "sans",
+          originalFontName: selOrig.originalFontName || selOrig.fontName,
+          bold: Boolean(selOrig.bold),
+          italic: Boolean(selOrig.italic),
+          angle: selOrig.angle,
+          opacity: 1
+        }
+      };
+      toast.success("Metin kopyalandı (Ctrl+V ile yapıştır).");
+      return;
+    }
+    const selId = selectedRef.current || selected;
+    if (selId) {
+      const orig = stateRef.current.marks.find(m => m.id === selId);
+      if (orig) {
+        clipboardItemRef.current = { type: "mark", data: { ...orig } };
+        toast.success("Öğe kopyalandı (Ctrl+V ile yapıştır).");
+      }
+    }
+  }
+
+  function pasteFromInternalClipboard() {
+    const clip = clipboardItemRef.current;
+    if (!clip || !current) return;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    const pageIdx = current.index;
+
+    if (clip.type === "image") {
+      const samePage = clip.data.page === pageIdx;
+      const offset = samePage ? 16 : 0;
+      const cloned: PdfImageEdit = {
+        ...clip.data,
+        id: `img_${crypto.randomUUID()}`,
+        page: pageIdx,
+        x: Math.min(Math.max(0, baseW - 24), clip.data.x + offset),
+        y: Math.min(Math.max(0, baseH - 24), clip.data.y + offset),
+        isOriginal: false,
+        isModified: true,
+        deleted: false,
+        locked: false,
+        hidden: false,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx)
+      };
+      setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      const nextImages = [...imageEditsRef.current, cloned];
+      imageEditsRef.current = nextImages;
+      setImageEdits(nextImages);
+      setDirty(true);
+      setTool("select");
+      setSelected(null);
+      setSelectedOriginal(null);
+      setSelectedImageId(cloned.id);
+      toast.success("Görsel yapıştırıldı.");
+      return;
+    }
+
+    const orig = clip.data;
+    const samePage = orig.page === pageIdx;
+    const offset = samePage ? 16 : 0;
+    const cloned: Mark = {
+      ...orig,
+      id: crypto.randomUUID(),
+      page: pageIdx,
+      sourceId: undefined,
+      locked: false,
+      hidden: false,
+      x: Math.min(Math.max(0, baseW - 24), orig.x + offset),
+      y: Math.min(Math.max(0, baseH - 24), orig.y + offset),
+      x2: orig.x2 !== undefined ? Math.min(Math.max(0, baseW), orig.x2 + offset) : undefined,
+      y2: orig.y2 !== undefined ? Math.min(Math.max(0, baseH), orig.y2 + offset) : undefined,
+      points: orig.points?.map(pt => ({ x: pt.x + offset, y: pt.y + offset })),
+      zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx)
+    };
+    addMark(cloned);
+    setTool("select");
+    toast.success("Öğe yapıştırıldı.");
+  }
+
+  function insertQuickStamp(stampKind: "check" | "cross" | "date") {
+    if (!current) return;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    const todayStr = new Date().toLocaleDateString("tr-TR", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric"
+    });
+    const isDate = stampKind === "date";
+    const mark: Mark = {
+      id: crypto.randomUUID(),
+      page: current.index,
+      kind: "text",
+      x: Math.round(baseW * 0.44),
+      y: Math.round(baseH * 0.44),
+      w: isDate ? 96 : 26,
+      h: isDate ? 20 : 28,
+      color: stampKind === "check" ? "#16a34a" : stampKind === "cross" ? "#dc2626" : "#1e293b",
+      size: isDate ? 13 : 22,
+      text: stampKind === "check" ? "✓" : stampKind === "cross" ? "✗" : todayStr,
+      font: "sans",
+      bold: true,
+      italic: false,
+      opacity: 1,
+      zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, current.index),
+      name: stampKind === "check" ? "Onay (✓)" : stampKind === "cross" ? "Çarpı (✗)" : `Tarih (${todayStr})`
+    };
+    addMark(mark);
+    setTool("select");
+    toast.success(isDate ? "Tarih damgası eklendi." : "Form işareti eklendi — sürükleyip yerleştir.");
+  }
+
   function duplicateSelected() {
     if (editingIdRef.current) return;
     const baseW = dimensions.baseWidth || dimensions.width || 595;
     const baseH = dimensions.baseHeight || dimensions.height || 842;
+    if (selectedImageIdRef.current) {
+      const origImg = imageEditsRef.current.find(i => i.id === selectedImageIdRef.current && !i.deleted);
+      if (origImg) {
+        const cloned: PdfImageEdit = {
+          ...origImg,
+          id: `img_${crypto.randomUUID()}`,
+          x: Math.min(Math.max(0, baseW - 24), origImg.x + 14),
+          y: Math.min(Math.max(0, baseH - 24), origImg.y + 14),
+          isOriginal: false,
+          isModified: true,
+          deleted: false,
+          locked: false,
+          zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, origImg.page)
+        };
+        setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+        setFuture([]);
+        const nextImages = [...imageEditsRef.current, cloned];
+        imageEditsRef.current = nextImages;
+        setImageEdits(nextImages);
+        setSelectedImageId(cloned.id);
+        setDirty(true);
+        toast.success("Görsel çoğaltıldı.");
+      }
+      return;
+    }
     const selOrig = selectedOriginalRef.current || selectedOriginal;
     if (selOrig) {
       const cloned: Mark = {
@@ -2280,7 +2749,8 @@ export default function Workspace({
         bold: Boolean(selOrig.bold),
         italic: Boolean(selOrig.italic),
         angle: selOrig.angle,
-        opacity: 1
+        opacity: 1,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, selOrig.page)
       };
       change({ ...stateRef.current, marks: [...stateRef.current.marks, cloned] });
       setSelectedOriginal(null);
@@ -2297,9 +2767,13 @@ export default function Workspace({
         ...orig,
         id: crypto.randomUUID(),
         sourceId: undefined,
+        locked: false,
         x: Math.min(Math.max(0, baseW - 24), orig.x + 14),
         y: Math.min(Math.max(0, baseH - 24), orig.y + 14),
-        points: orig.points?.map(pt => ({ x: pt.x + 14, y: pt.y + 14 }))
+        x2: orig.x2 !== undefined ? Math.min(Math.max(0, baseW), orig.x2 + 14) : undefined,
+        y2: orig.y2 !== undefined ? Math.min(Math.max(0, baseH), orig.y2 + 14) : undefined,
+        points: orig.points?.map(pt => ({ x: pt.x + 14, y: pt.y + 14 })),
+        zIndex: getNextZIndex(cur.marks, imageEditsRef.current, orig.page)
       };
       change({ ...cur, marks: [...cur.marks, cloned] });
       setSelected(cloned.id);
@@ -2326,12 +2800,17 @@ export default function Workspace({
       }
 
       if (e.key === "Escape") {
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
         if (isEditingInline) {
           e.preventDefault();
           cancelInlineEdit();
-        } else if (selected || selectedOriginal) {
+        } else if (selected || selectedOriginal || selectedImageId) {
           setSelected(null);
           setSelectedOriginal(null);
+          setSelectedImageId(null);
         }
         return;
       }
@@ -2340,13 +2819,13 @@ export default function Workspace({
         return;
       }
 
-      if ((e.key === "Delete" || e.key === "Backspace") && (selected || selectedOriginal)) {
+      if ((e.key === "Delete" || e.key === "Backspace") && (selected || selectedOriginal || selectedImageId)) {
         e.preventDefault();
         deleteSelected();
         return;
       }
 
-      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (selected || selectedOriginal)) {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (selected || selectedOriginal || selectedImageId)) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
         let dx = 0;
@@ -2356,9 +2835,19 @@ export default function Workspace({
         if (e.key === "ArrowLeft") dx = -step;
         if (e.key === "ArrowRight") dx = step;
 
-        if (selected) {
+        if (selectedImageId) {
+          const img = imageEditsRef.current.find(item => item.id === selectedImageId && !item.deleted);
+          if (img && !img.locked && img.isMovable !== false) {
+            const nextX = Math.max(0, Math.min(dimensions.baseWidth - img.w, img.x + dx));
+            const nextY = Math.max(0, Math.min(dimensions.baseHeight - img.h, img.y + dy));
+            setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+            setFuture([]);
+            setImageEdits(prev => prev.map(item => item.id === selectedImageId ? { ...item, x: nextX, y: nextY, isModified: true } : item));
+            setDirty(true);
+          }
+        } else if (selected) {
           const m = state.marks.find(item => item.id === selected);
-          if (m) {
+          if (m && !m.locked) {
             const nextX = Math.max(0, Math.min(dimensions.baseWidth, m.x + dx));
             const nextY = Math.max(0, Math.min(dimensions.baseHeight, m.y + dy));
             change({
@@ -2369,6 +2858,8 @@ export default function Workspace({
                       ...item,
                       x: nextX,
                       y: nextY,
+                      x2: item.x2 !== undefined ? Math.max(0, Math.min(dimensions.baseWidth, item.x2 + dx)) : item.x2,
+                      y2: item.y2 !== undefined ? Math.max(0, Math.min(dimensions.baseHeight, item.y2 + dy)) : item.y2,
                       points: item.kind === "draw" ? item.points?.map(p => ({ x: p.x + dx, y: p.y + dy })) : item.points
                     }
                   : item
@@ -2385,11 +2876,17 @@ export default function Workspace({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selected, selectedOriginal, editingId, state, dimensions]);
+  }, [selected, selectedOriginal, selectedImageId, editingId, contextMenu, state, dimensions]);
 
   function addMark(mark: Mark) {
-    change({ ...state, marks: [...state.marks, mark] });
-    setSelected(mark.id);
+    const withZ: Mark =
+      typeof mark.zIndex === "number"
+        ? mark
+        : { ...mark, zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, mark.page) };
+    change({ ...stateRef.current, marks: [...stateRef.current.marks, withZ] });
+    setSelectedImageId(null);
+    setSelectedOriginal(null);
+    setSelected(withZ.id);
   }
 
   const handleApplyStamp = (stampDataUrl: string, stampW: number, stampH: number) => {
@@ -2412,6 +2909,7 @@ export default function Workspace({
   };
 
   function newMark(kind: Mark["kind"], x: number, y: number): Mark {
+    const nextZ = getNextZIndex(stateRef.current.marks, imageEditsRef.current, current.index);
     return {
       id: crypto.randomUUID(),
       page: current.index,
@@ -2420,15 +2918,45 @@ export default function Workspace({
       y,
       w: kind === "signature" ? 180 : 150,
       h: kind === "signature" ? 67.5 : kind === "highlight" ? highlightHeight : 24,
-      color: kind === "highlight" ? highlightColor : kind === "draw" ? drawColor : color,
-      size: kind === "draw" ? drawSize : size,
+      color:
+        kind === "highlight"
+          ? highlightColor
+          : kind === "draw"
+          ? drawColor
+          : kind === "whiteout"
+          ? (whiteoutMode === "solid" ? whiteoutColor : "#ffffff")
+          : kind === "shape"
+          ? shapeStrokeColor
+          : color,
+      size: kind === "draw" ? drawSize : kind === "shape" ? shapeStrokeWidth : size,
       text,
       font,
       bold,
       italic,
       image: sig || undefined,
-      opacity: kind === "highlight" ? highlightOpacity : kind === "draw" ? drawOpacity : 1,
+      opacity:
+        kind === "highlight"
+          ? highlightOpacity
+          : kind === "draw"
+          ? drawOpacity
+          : kind === "whiteout"
+          ? whiteoutOpacity
+          : kind === "shape"
+          ? shapeOpacity
+          : 1,
       align: textAlign,
+      zIndex: nextZ,
+      shapeType: kind === "shape" ? shapeType : undefined,
+      fillColor: kind === "shape" ? shapeFillColor : undefined,
+      strokeWidth:
+        kind === "shape"
+          ? shapeStrokeWidth
+          : kind === "whiteout"
+          ? (whiteoutBorder ? 1 : 0)
+          : undefined,
+      borderColor: kind === "whiteout" && whiteoutBorder ? "#cbd5e1" : undefined,
+      x2: kind === "shape" ? x : undefined,
+      y2: kind === "shape" ? y : undefined,
       points: []
     };
   }
@@ -2526,11 +3054,14 @@ export default function Workspace({
   }
 
   function pointerDown(e: React.PointerEvent) {
-    if (busy || rendering || !current) return;
+    if (busy || rendering || !current || compareOriginal || isSpaceHeld) return;
+    if (e.button === 2) return;
+    setContextMenu(null);
     if (tool === "select") {
       if (editingId) finishInlineEdit();
       setSelected(null);
       setSelectedOriginal(null);
+      setSelectedImageId(null);
       return;
     }
     e.preventDefault();
@@ -2541,7 +3072,7 @@ export default function Workspace({
     if (tool === "draw" && isEraser) {
       const hitRadius = Math.max(12, drawSize * 2);
       const remainingMarks = state.marks.filter(m => {
-        if (m.page !== current.index || m.kind !== "draw" || !m.points) return true;
+        if (m.page !== current.index || m.kind !== "draw" || !m.points || m.locked) return true;
         return !m.points.some(pt => Math.hypot(pt.x - p.x, pt.y - p.y) <= hitRadius);
       });
       if (remainingMarks.length !== state.marks.length) {
@@ -2566,6 +3097,10 @@ export default function Workspace({
       m.points = [p];
       m.w = 0;
       m.h = 0;
+      if (tool === "shape" && (shapeType === "line" || shapeType === "arrow")) {
+        m.x2 = p.x;
+        m.y2 = p.y;
+      }
       gesture.current = { mark: m, start: p };
       applyDraft(m);
     }
@@ -2655,6 +3190,22 @@ export default function Workspace({
         });
         return;
       }
+      if (g.mark.kind === "shape" && (g.mark.shapeType === "line" || g.mark.shapeType === "arrow")) {
+        setSnapGuides([]);
+        const baseX2 = g.mark.x2 ?? (g.mark.x + g.mark.w);
+        const baseY2 = g.mark.y2 ?? (g.mark.y + g.mark.h);
+        const nextX = Math.round((g.mark.x + dx) * 10) / 10;
+        const nextY = Math.round((g.mark.y + dy) * 10) / 10;
+        setDragCoords({ x: Math.round(nextX), y: Math.round(nextY) });
+        applyDraft({
+          ...g.mark,
+          x: nextX,
+          y: nextY,
+          x2: Math.round((baseX2 + dx) * 10) / 10,
+          y2: Math.round((baseY2 + dy) * 10) / 10
+        });
+        return;
+      }
       const box = g.mark.kind === "text" ? getTextDimensions(g.mark, previewFontMapRef.current) : { w: g.mark.w || 40, h: g.mark.h || 24 };
       const pageW = dimensions.baseWidth || dimensions.width || 595;
       const pageH = dimensions.baseHeight || dimensions.height || 842;
@@ -2687,6 +3238,16 @@ export default function Workspace({
 
     if (g.mark.kind === "draw") {
       g.mark = { ...g.mark, points: [...g.mark.points, p] };
+    } else if (g.mark.kind === "shape" && (g.mark.shapeType === "line" || g.mark.shapeType === "arrow")) {
+      g.mark = {
+        ...g.mark,
+        x: g.start.x,
+        y: g.start.y,
+        x2: p.x,
+        y2: p.y,
+        w: Math.abs(p.x - g.start.x),
+        h: Math.abs(p.y - g.start.y)
+      };
     } else {
       g.mark = {
         ...g.mark,
@@ -2730,8 +3291,28 @@ export default function Workspace({
             marks: cur.marks.map(item => (item.id === m.id ? m : item))
           });
         }
-      } else if (m.kind === "draw" ? (m.points?.length || 0) > 1 : m.w > 2 && m.h > 2) {
-        addMark(m);
+      } else if (m.kind === "draw") {
+        if ((m.points?.length || 0) > 1) {
+          addMark(m);
+        }
+      } else if (m.kind === "shape" && (m.shapeType === "line" || m.shapeType === "arrow")) {
+        const len = Math.hypot((m.x2 ?? m.x) - m.x, (m.y2 ?? m.y) - m.y);
+        if (len > 4) {
+          addMark(m);
+        }
+      } else if (m.w > 2 && m.h > 2) {
+        if (m.kind === "whiteout" && whiteoutMode === "auto") {
+          const sampled = sampleCanvasBackgroundColor(
+            canvas.current,
+            { x: m.x, y: m.y, w: m.w, h: m.h },
+            dimensions,
+            current?.rotation || 0,
+            "#ffffff"
+          );
+          addMark({ ...m, color: sampled });
+        } else {
+          addMark(m);
+        }
       }
     }
     setSnapGuides([]);
@@ -2868,6 +3449,10 @@ export default function Workspace({
           if (formFields.length > 0) {
             finalPdf = await embedFormFieldsInPdf(finalPdf, formFields, flattenForms);
           }
+          if (flattenExport) {
+            setBusy("Sayfalar tek katmana düzleştiriliyor…");
+            finalPdf = await flattenPdfPages(finalPdf, 2.25);
+          }
           if (typeof window !== "undefined" && import.meta.env?.DEV && process.env.NEXT_PUBLIC_ENABLE_TEST_API === "true") {
             (window as any).__lastExportedPdf = finalPdf;
           }
@@ -2926,44 +3511,173 @@ export default function Workspace({
       ? `translate(0 ${dimensions.baseWidth}) rotate(270)`
       : undefined;
 
-  const visibleMarks = [...state.marks.filter(m => m.page === current?.index && m.id !== draft?.id), ...(draft ? [draft] : [])];
+  const currentPageIdx = current?.index ?? active;
+  const pageEditedImages = imageEdits.filter(img => img.page === currentPageIdx && !img.deleted);
+  const unmodifiedDetectedImages = detectedImages.filter(
+    det => det.page === currentPageIdx && !pageEditedImages.some(ed => ed.id === det.id)
+  );
+  const isNewDraftMark = Boolean(draft && !state.marks.some(m => m.id === draft.id));
+  const visibleMarks = [
+    ...state.marks
+      .filter(m => m.page === currentPageIdx)
+      .map(m => (draft && draft.id === m.id ? draft : m))
+  ];
+  const sortedPageLayers = sortUnifiedLayers(visibleMarks, pageEditedImages);
+  const panelLayers = sortedPageLayers.filter(
+    item => !(item.itemType === "mark" && (item.mark.sourceId?.startsWith("cover-") || item.mark.id.startsWith("cover-")))
+  );
+  const renderSlices = groupRenderSlices(sortedPageLayers);
+
+  function getMarkBounds(m: Mark): { x: number; y: number; w: number; h: number } {
+    if (m.kind === "text") {
+      const d = getTextDimensions(m, previewFontMap);
+      return { x: m.x, y: m.y, w: d.w, h: d.h };
+    }
+    if (m.kind === "draw") {
+      return getDrawBounds(m);
+    }
+    if (m.kind === "shape" && (m.shapeType === "line" || m.shapeType === "arrow")) {
+      return getLineShapeBounds(m);
+    }
+    return { x: m.x, y: m.y, w: m.w || 40, h: m.h || 24 };
+  }
 
   function drawMark(m: Mark) {
+    if (m.hidden) return null;
     const isSelected = selected === m.id;
     const isEditing = editingId === m.id;
     const isText = m.kind === "text";
-    const box = isText ? getTextDimensions(m, previewFontMap) : { w: m.w, h: m.h };
-    const isCover = Boolean(m.sourceId?.startsWith("cover-"));
+    const isLineOrArrow = m.kind === "shape" && (m.shapeType === "line" || m.shapeType === "arrow");
+    const box = getMarkBounds(m);
+    const isCover = Boolean(m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
+    const isLocked = Boolean(m.locked);
     const regFace = (!m.fontOverridden && m.originalFontName)
       ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
       : undefined;
     const markFontFamily = resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFace);
+
+    const handleMarkPointerDown = (e: React.PointerEvent) => {
+      if (tool !== "select" || isEditing || isCover || e.button === 2) return;
+      e.stopPropagation();
+      e.preventDefault();
+      setContextMenu(null);
+      setSelected(m.id);
+      setSelectedOriginal(null);
+      setSelectedImageId(null);
+      if (isLocked) return;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
+      gesture.current = {
+        move: true,
+        mark: m,
+        start: basePoint(e),
+        initialSnapshot: stateRef.current
+      };
+      applyDraft(m);
+    };
+
+    const handleMarkContextMenu = (e: React.MouseEvent) => {
+      if (tool !== "select" || isCover || isEditing) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setSelected(m.id);
+      setSelectedOriginal(null);
+      setSelectedImageId(null);
+      setContextMenu({ x: e.clientX, y: e.clientY, targetType: "mark", targetId: m.id });
+    };
+
+    const renderShapeVisual = () => {
+      const st = m.shapeType || "rect";
+      const sw = m.strokeWidth ?? m.size ?? 2;
+      const op = m.opacity ?? 1;
+      const hasFill = Boolean(m.fillColor && m.fillColor !== "transparent" && m.fillColor !== "none");
+      if (st === "ellipse") {
+        return (
+          <ellipse
+            cx={m.x + m.w / 2}
+            cy={m.y + m.h / 2}
+            rx={Math.max(1, m.w / 2)}
+            ry={Math.max(1, m.h / 2)}
+            fill={hasFill ? m.fillColor : "transparent"}
+            stroke={m.color || "#30294d"}
+            strokeWidth={sw}
+            opacity={op}
+          />
+        );
+      }
+      if (st === "line" || st === "arrow") {
+        const x1 = m.x;
+        const y1 = m.y;
+        const x2 = m.x2 ?? (m.x + m.w);
+        const y2 = m.y2 ?? (m.y + m.h);
+        const ang = Math.atan2(y2 - y1, x2 - x1);
+        const headLen = Math.max(8, sw * 4.2);
+        const spread = Math.PI / 6.5;
+        const ax1 = x2 - headLen * Math.cos(ang - spread);
+        const ay1 = y2 - headLen * Math.sin(ang - spread);
+        const ax2 = x2 - headLen * Math.cos(ang + spread);
+        const ay2 = y2 - headLen * Math.sin(ang + spread);
+        return (
+          <>
+            <line
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke="transparent"
+              strokeWidth={Math.max(14, sw + 10)}
+              strokeLinecap="round"
+            />
+            <line
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke={m.color || "#30294d"}
+              strokeWidth={sw}
+              strokeLinecap="round"
+              opacity={op}
+            />
+            {st === "arrow" && (
+              <polyline
+                points={`${ax1},${ay1} ${x2},${y2} ${ax2},${ay2}`}
+                fill="none"
+                stroke={m.color || "#30294d"}
+                strokeWidth={sw}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                opacity={op}
+              />
+            )}
+          </>
+        );
+      }
+      return (
+        <rect
+          x={m.x}
+          y={m.y}
+          width={m.w}
+          height={m.h}
+          fill={hasFill ? m.fillColor : "transparent"}
+          stroke={m.color || "#30294d"}
+          strokeWidth={sw}
+          opacity={op}
+        />
+      );
+    };
 
     return (
       <g
         key={m.id}
         transform={isText && m.angle ? `rotate(${m.angle} ${m.x} ${m.y + m.size})` : undefined}
         className={tool === "select" && !isCover ? "selectable-mark" : ""}
+        style={isLocked ? { cursor: "default" } : undefined}
         pointerEvents={isCover ? "none" : undefined}
-        onPointerDown={e => {
-          if (tool !== "select" || isEditing || isCover) return;
-          e.stopPropagation();
-          e.preventDefault();
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId);
-          } catch {}
-          setSelected(m.id);
-          setSelectedOriginal(null);
-          gesture.current = {
-            move: true,
-            mark: m,
-            start: basePoint(e),
-            initialSnapshot: stateRef.current
-          };
-          applyDraft(m);
-        }}
+        onPointerDown={handleMarkPointerDown}
+        onContextMenu={handleMarkContextMenu}
         onDoubleClick={e => {
-          if (tool !== "select" || !isText || isCover) return;
+          if (tool !== "select" || !isText || isCover || isLocked) return;
           e.stopPropagation();
           startInlineEditMark(m);
         }}
@@ -3039,6 +3753,7 @@ export default function Workspace({
                   fontWeight={m.bold ? 700 : 400}
                   fontStyle={m.italic ? "italic" : "normal"}
                   fill={m.color}
+                  opacity={m.opacity ?? 1}
                 >
                   {(m.text || "").split("\n").map((line, i) => (
                     <tspan
@@ -3053,6 +3768,19 @@ export default function Workspace({
               )}
             </>
           )
+        ) : m.kind === "whiteout" ? (
+          <rect
+            x={m.x}
+            y={m.y}
+            width={m.w}
+            height={m.h}
+            fill={m.color || "#ffffff"}
+            opacity={m.opacity ?? 1}
+            stroke={m.strokeWidth ? (m.borderColor || "#cbd5e1") : "none"}
+            strokeWidth={m.strokeWidth || 0}
+          />
+        ) : m.kind === "shape" ? (
+          renderShapeVisual()
         ) : m.kind === "highlight" ? (
           m.image ? (
             <image href={m.image} x={m.x} y={m.y} width={m.w} height={m.h} opacity={m.opacity ?? 1} preserveAspectRatio="none" />
@@ -3060,55 +3788,60 @@ export default function Workspace({
             <rect x={m.x} y={m.y} width={m.w} height={m.h} fill={m.color} opacity={m.opacity ?? 0.35} />
           )
         ) : m.kind === "signature" || m.kind === "stamp" ? (
-          <image href={m.image} x={m.x} y={m.y} width={m.w} height={m.h} opacity={m.opacity ?? 1} />
-        ) : (
-          <polyline
-            points={m.points?.map(p => `${p.x},${p.y}`).join(" ")}
-            fill="none"
-            stroke={m.color}
-            strokeWidth={m.size}
-            strokeLinecap="round"
-            strokeLinejoin="round"
+          <image
+            href={m.image}
+            x={m.x}
+            y={m.y}
+            width={m.w}
+            height={m.h}
             opacity={m.opacity ?? 1}
+            transform={m.angle ? `rotate(${m.angle} ${m.x + m.w / 2} ${m.y + m.h / 2})` : undefined}
           />
+        ) : (
+          <>
+            <polyline
+              points={m.points?.map(p => `${p.x},${p.y}`).join(" ")}
+              fill="none"
+              stroke="transparent"
+              strokeWidth={Math.max(14, (m.size || 2) + 10)}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <polyline
+              points={m.points?.map(p => `${p.x},${p.y}`).join(" ")}
+              fill="none"
+              stroke={m.color}
+              strokeWidth={m.size}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={m.opacity ?? 1}
+            />
+          </>
         )}
 
-        {isSelected && m.kind !== "draw" && !isCover && (
+        {isSelected && !isCover && (
           <>
             <rect
-              className={`selection-frame ${isEditing ? "is-editing" : ""}`}
-              x={m.x - 4}
-              y={m.y - 2}
+              className={`selection-frame ${isEditing ? "is-editing" : ""} ${isLocked ? "is-locked" : ""}`}
+              x={box.x - 4}
+              y={box.y - 2}
               width={box.w + 8}
               height={box.h + 4}
               rx={2}
               pointerEvents={isEditing ? "none" : "all"}
-              onPointerDown={e => {
-                if (isEditing) return;
-                e.stopPropagation();
-                e.preventDefault();
-                try {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                } catch {}
-                gesture.current = {
-                  move: true,
-                  mark: m,
-                  start: basePoint(e),
-                  initialSnapshot: stateRef.current
-                };
-                applyDraft(m);
-              }}
+              onPointerDown={handleMarkPointerDown}
+              onContextMenu={handleMarkContextMenu}
               onDoubleClick={e => {
-                if (isText) {
+                if (isText && !isLocked) {
                   e.stopPropagation();
                   startInlineEditMark(m);
                 }
               }}
             />
-            {!isEditing &&
+            {!isEditing && !isLocked && m.kind !== "draw" && !isLineOrArrow &&
               renderResizeHandles(
-                m.x - 4,
-                m.y - 2,
+                box.x - 4,
+                box.y - 2,
                 box.w + 8,
                 box.h + 4,
                 corner => e => startResizeMark(m, corner, e)
@@ -3177,62 +3910,62 @@ export default function Workspace({
         </div>
         <AutosaveIndicator />
         {kind === "pdf" && (
-          <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "6px", alignItems: "center", flexShrink: 0 }}>
             <button
               type="button"
-              className="secondary"
-              style={{ minHeight: "36px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
+              className="secondary whitespace-nowrap"
+              style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setShowFindReplace(prev => !prev)}
               title="Metin / Fiyat Değiştir (Bul ve Değiştir - Ctrl+F)"
             >
-              <Search size={15} className="text-amber-400" />
-              <span>Metin Değiştir</span>
+              <Search size={14} className="text-amber-400" />
+              <span className="hidden xl:inline">Metin Değiştir</span>
+              <span className="xl:hidden">Bul</span>
             </button>
             <button
               type="button"
-              className="secondary group hover:border-violet-300 hover:bg-violet-50/50"
-              style={{ minHeight: "36px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
+              className="secondary group whitespace-nowrap hover:border-violet-300 hover:bg-violet-50/50"
+              style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setActiveProfessionalTool('enhancer')}
               title="Bulanık Yazıları ve Görselleri Kristal Netliğe Kavuştur"
             >
-              <Sparkles size={15} className="text-violet-500 group-hover:scale-110 transition-transform" />
+              <Sparkles size={14} className="text-violet-500 group-hover:scale-110 transition-transform" />
               <span>Netleştir</span>
             </button>
             <button
               type="button"
-              className="secondary"
-              style={{ minHeight: "36px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
+              className="secondary whitespace-nowrap"
+              style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setShowPageOrganizer(true)}
               title="Gelişmiş Sayfa Düzenleyici (Ayır, Döndür, Sil, Sırala)"
             >
-              <Layers size={15} />
+              <Layers size={14} />
               <span>Sayfalar</span>
             </button>
             <button
               type="button"
-              className="secondary"
-              style={{ minHeight: "36px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
+              className="secondary whitespace-nowrap"
+              style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setShowCompress(true)}
               title="PDF Boyutunu Sıkıştır"
             >
-              <Archive size={15} />
+              <Archive size={14} />
               <span>Sıkıştır</span>
             </button>
             <button
               type="button"
-              className="secondary bg-blue-500/10 border-blue-400/40 text-blue-400 hover:bg-blue-500/20"
-              style={{ minHeight: "36px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
+              className="secondary whitespace-nowrap bg-blue-500/10 border-blue-400/40 text-blue-400 hover:bg-blue-500/20"
+              style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setShowToolHub(true)}
               title="Tüm Atölye Araçları: Kaşe, Güvenlik, Filigran, OCR, Formlar (Ctrl+K)"
             >
-              <Sparkles size={15} />
+              <Sparkles size={14} />
               <span>Araçlar</span>
             </button>
           </div>
         )}
-        <ThemeToggle />
-        <button className="primary" disabled={!!busy} onClick={() => setExportOpen(true)}>
-          <Download size={17} />
+        <button className="primary whitespace-nowrap shrink-0" disabled={!!busy} onClick={() => setExportOpen(true)}>
+          <Download size={16} />
           <span>Dışa aktar</span>
         </button>
       </div>
@@ -3242,23 +3975,40 @@ export default function Workspace({
           <fieldset disabled={!!busy} className="editor-toolbar">
             <div className="tool-buttons shrink-0">
               {[
-                { id: "select", label: "Metni düzenle", icon: MousePointer2 },
-                { id: "text", label: "Metin ekle", icon: Type },
+                { id: "select", label: "Seç / Düzenle", icon: MousePointer2 },
+                { id: "text", label: "Metin", icon: Type },
+                { id: "whiteout", label: "Kapat", icon: Eraser },
+                { id: "insert-image", label: "Görsel", icon: ImagePlus },
+                { id: "shape", label: "Şekil", icon: Shapes },
                 { id: "highlight", label: "Vurgula", icon: Highlighter },
                 { id: "draw", label: "Çiz", icon: PenLine },
                 { id: "signature", label: "İmza", icon: PenLine },
-                { id: "stamp", label: "Kaşe / Mühür", icon: StampIcon }
+                { id: "stamp", label: "Kaşe", icon: StampIcon }
               ].map(t => (
                 <button
                   key={t.id}
                   className={tool === t.id ? "active" : ""}
                   aria-pressed={tool === t.id}
+                  title={
+                    t.id === "whiteout"
+                      ? "Kapat / Beyazlat (otomatik zemin rengi veya saf beyaz)"
+                      : t.id === "insert-image"
+                      ? "Sayfaya PNG / JPG / WebP görsel ekle (veya ekran görüntüsünü Ctrl+V ile yapıştır)"
+                      : t.id === "shape"
+                      ? "Dikdörtgen, daire, çizgi, ok ve form işaretleri"
+                      : t.label
+                  }
                   onClick={() => {
                     if (t.id === "stamp") {
                       setShowStampModal(true);
                       return;
                     }
+                    if (t.id === "insert-image") {
+                      insertImageInputRef.current?.click();
+                      return;
+                    }
                     setTool(t.id as Tool);
+                    setCompareOriginal(false);
                     finishInlineEdit();
                     setSelected(null);
                     setSelectedOriginal(null);
@@ -3268,13 +4018,42 @@ export default function Workspace({
                     }
                   }}
                 >
-                  <t.icon size={17} />
+                  <t.icon size={16} />
                   <span>{t.label}</span>
                 </button>
               ))}
             </div>
 
             <div className="toolbar-spacer" />
+
+            {/* Before/After Original Preview */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${compareOriginal ? "active" : ""}`}
+              aria-pressed={compareOriginal}
+              title="Orijinal PDF ile karşılaştır (Kısayol: \\)"
+              onClick={() => setCompareOriginal(v => !v)}
+            >
+              {compareOriginal ? <EyeOff size={14} /> : <Eye size={14} />}
+              <span className="hidden xl:inline">Orijinal</span>
+            </button>
+
+            {/* Unified Layers Panel Toggle */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${showLayersPanel ? "active" : ""}`}
+              aria-pressed={showLayersPanel}
+              title="Sayfa Katmanları Paneli (Öne Getir / Arkaya Gönder / Kilitle / Gizle)"
+              onClick={() => setShowLayersPanel(v => !v)}
+            >
+              <Layers size={14} />
+              <span className="hidden lg:inline">Katmanlar</span>
+              {panelLayers.length > 0 && (
+                <span className="layers-count-pill">{panelLayers.length}</span>
+              )}
+            </button>
+
+            <div className="toolbar-divider shrink-0" />
 
             {/* Page Actions dropdown */}
             <PageActionsMenu
@@ -3334,25 +4113,85 @@ export default function Workspace({
                   setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
                   setFuture([]);
                 }}
-                onDelete={(id) => {
-                  setImageEdits(prev => prev.map(i => i.id === id ? { ...i, deleted: true } : i));
-                  setSelectedImageId(null);
-                  setDirty(true);
-                  setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
-                  setFuture([]);
-                }}
+                onBringForward={() => handleReorderLayer(activeSelectedImage.id, "image", "forward")}
+                onSendBackward={() => handleReorderLayer(activeSelectedImage.id, "image", "backward")}
+                onDuplicate={duplicateSelected}
+                onDelete={(id) => handleDeleteLayer(id, "image")}
                 onDeselect={() => setSelectedImageId(null)}
               />
             ) : tool === "select" ? (
-              panelMark?.kind === "signature" ? (
+              panelMark?.kind === "signature" || panelMark?.kind === "stamp" ? (
                 <SignatureControls
                   hasSignature={!!sig}
                   selectedSignatureMark={panelMark}
                   onOpenSignDialog={() => setSignOpen(true)}
                   onUpdateFormat={updateActiveFormat}
+                  onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
+                  onSendBackward={() => handleReorderLayer(panelMark.id, "mark", "backward")}
+                  onToggleLock={() => handleToggleLayerLock(panelMark.id, "mark")}
                   onDeleteSignature={deleteSelected}
                   onDone={() => {
                     finishInlineEdit();
+                    setSelected(null);
+                    setSelectedOriginal(null);
+                  }}
+                />
+              ) : panelMark?.kind === "whiteout" ? (
+                <WhiteoutControls
+                  mode={whiteoutMode}
+                  onModeChange={setWhiteoutMode}
+                  color={whiteoutColor}
+                  onColorChange={setWhiteoutColor}
+                  opacity={whiteoutOpacity}
+                  onOpacityChange={setWhiteoutOpacity}
+                  withBorder={whiteoutBorder}
+                  onWithBorderChange={setWhiteoutBorder}
+                  selectedMark={panelMark}
+                  onUpdateMark={updateActiveFormat}
+                  onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
+                  onSendBackward={() => handleReorderLayer(panelMark.id, "mark", "backward")}
+                  onToggleLock={() => handleToggleLayerLock(panelMark.id, "mark")}
+                  onDuplicate={duplicateSelected}
+                  onDelete={deleteSelected}
+                  onDone={() => {
+                    setSelected(null);
+                    setSelectedOriginal(null);
+                  }}
+                />
+              ) : panelMark?.kind === "shape" ? (
+                <ShapeControls
+                  shapeType={shapeType}
+                  onShapeTypeChange={setShapeType}
+                  strokeColor={shapeStrokeColor}
+                  onStrokeColorChange={setShapeStrokeColor}
+                  fillColor={shapeFillColor}
+                  onFillColorChange={setShapeFillColor}
+                  strokeWidth={shapeStrokeWidth}
+                  onStrokeWidthChange={setShapeStrokeWidth}
+                  opacity={shapeOpacity}
+                  onOpacityChange={setShapeOpacity}
+                  selectedMark={panelMark}
+                  onUpdateMark={updateActiveFormat}
+                  onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
+                  onSendBackward={() => handleReorderLayer(panelMark.id, "mark", "backward")}
+                  onToggleLock={() => handleToggleLayerLock(panelMark.id, "mark")}
+                  onDuplicate={duplicateSelected}
+                  onDelete={deleteSelected}
+                  onDone={() => {
+                    setSelected(null);
+                    setSelectedOriginal(null);
+                  }}
+                />
+              ) : panelMark && (panelMark.kind === "draw" || panelMark.kind === "highlight") ? (
+                <MarkSelectionControls
+                  mark={panelMark}
+                  onUpdate={updateActiveFormat}
+                  onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
+                  onSendBackward={() => handleReorderLayer(panelMark.id, "mark", "backward")}
+                  onToggleLock={() => handleToggleLayerLock(panelMark.id, "mark")}
+                  onDuplicate={duplicateSelected}
+                  onDelete={deleteSelected}
+                  onDone={() => {
                     setSelected(null);
                     setSelectedOriginal(null);
                   }}
@@ -3362,6 +4201,9 @@ export default function Workspace({
                   selectedMark={panelMark}
                   onUpdateFormat={updateActiveFormat}
                   onDuplicate={duplicateSelected}
+                  onBringForward={activeMark ? () => handleReorderLayer(activeMark.id, "mark", "forward") : undefined}
+                  onSendBackward={activeMark ? () => handleReorderLayer(activeMark.id, "mark", "backward") : undefined}
+                  onToggleLock={activeMark ? () => handleToggleLayerLock(activeMark.id, "mark") : undefined}
                   onDelete={deleteSelected}
                   onDone={() => {
                     finishInlineEdit();
@@ -3393,6 +4235,31 @@ export default function Workspace({
                   startInlineEditMark(created);
                 }}
               />
+            ) : tool === "whiteout" ? (
+              <WhiteoutControls
+                mode={whiteoutMode}
+                onModeChange={setWhiteoutMode}
+                color={whiteoutColor}
+                onColorChange={setWhiteoutColor}
+                opacity={whiteoutOpacity}
+                onOpacityChange={setWhiteoutOpacity}
+                withBorder={whiteoutBorder}
+                onWithBorderChange={setWhiteoutBorder}
+              />
+            ) : tool === "shape" ? (
+              <ShapeControls
+                shapeType={shapeType}
+                onShapeTypeChange={setShapeType}
+                strokeColor={shapeStrokeColor}
+                onStrokeColorChange={setShapeStrokeColor}
+                fillColor={shapeFillColor}
+                onFillColorChange={setShapeFillColor}
+                strokeWidth={shapeStrokeWidth}
+                onStrokeWidthChange={setShapeStrokeWidth}
+                opacity={shapeOpacity}
+                onOpacityChange={setShapeOpacity}
+                onInsertQuickStamp={insertQuickStamp}
+              />
             ) : tool === "highlight" ? (
               <HighlightControls
                 color={highlightColor}
@@ -3413,7 +4280,7 @@ export default function Workspace({
                 isEraser={isEraser}
                 onToggleEraser={() => setIsEraser(e => !e)}
                 onClearPageDrawings={clearPageDrawings}
-                hasDrawings={state.marks.some(m => m.page === active && m.kind === "draw")}
+                hasDrawings={state.marks.some(m => m.page === currentPageIdx && m.kind === "draw")}
               />
             ) : tool === "signature" ? (
               <SignatureControls
@@ -3431,7 +4298,7 @@ export default function Workspace({
             ) : null}
           </fieldset>
 
-          <div className="pdf-workarea">
+          <div className={`pdf-workarea ${showLayersPanel ? "has-layers-panel" : ""}`}>
             <aside className="page-panel">
               <div className="panel-heading">
                 <strong>Sayfalar</strong>
@@ -3451,6 +4318,7 @@ export default function Workspace({
                       finishInlineEdit();
                       setSelected(null);
                       setSelectedOriginal(null);
+                      setSelectedImageId(null);
                     }}
                   />
                 ))}
@@ -3463,15 +4331,21 @@ export default function Workspace({
 
             <div className="page-viewer">
               <div className="page-hint">
-                {tool === "text"
+                {compareOriginal
+                  ? "Orijinal belge önizlemesi açık — düzenlemeye dönmek için '\\' tuşuna veya Orijinal butonuna tıkla."
+                  : tool === "text"
                   ? "Metin eklemek istediğin yere tıkla ve hemen yaz."
+                  : tool === "whiteout"
+                  ? "Kapatmak/beyazlatmak istediğin alanı sürükle — sonra üstüne görsel veya metin ekleyebilirsin."
+                  : tool === "shape"
+                  ? "Şekil çizmek için sürükle veya üst çubuktan tek tıkla ✓ / ✗ / Tarih ekle."
                   : tool === "highlight"
                   ? "Vurgulamak istediğin alanı sürükleyerek seç."
                   : tool === "draw"
-                  ? "Sayfanın üzerinde çizim yap."
+                  ? "Sayfanın üzerinde çizim yap (Seç aracıyla çizimleri seçip taşıyabilir veya katmanını değiştirebilirsin)."
                   : tool === "signature"
                   ? "İmzayı yerleştirmek istediğin yere tıkla."
-                  : "Metni seç, çift tıklayıp doğrudan düzenle veya sürükle (serbest taşıma için Alt, yakınlaştırma için Ctrl+Tekerlek)."}
+                  : "Öğeyi seç, çift tıkla, sağ tıkla veya ekran görüntüsü yapıştır (Ctrl+V · Space+Sürükle: Gezin · Alt: Serbest taşı)."}
               </div>
               <FindReplaceBar
                 open={showFindReplace}
@@ -3490,7 +4364,55 @@ export default function Workspace({
                   });
                 }}
               />
-              <div className="page-scroll" ref={pageScrollRef}>
+              <div
+                className={`page-scroll ${isSpaceHeld ? "is-panning" : ""} ${isPanningActive ? "is-panning-active" : ""}`}
+                ref={pageScrollRef}
+                onPointerDown={(e) => {
+                  if (!isSpaceHeld || !pageScrollRef.current) return;
+                  e.preventDefault();
+                  setIsPanningActive(true);
+                  panStateRef.current = {
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    scrollLeft: pageScrollRef.current.scrollLeft,
+                    scrollTop: pageScrollRef.current.scrollTop
+                  };
+                }}
+                onPointerMove={(e) => {
+                  const ps = panStateRef.current;
+                  if (!ps || !pageScrollRef.current) return;
+                  e.preventDefault();
+                  pageScrollRef.current.scrollLeft = ps.scrollLeft - (e.clientX - ps.startX);
+                  pageScrollRef.current.scrollTop = ps.scrollTop - (e.clientY - ps.startY);
+                }}
+                onPointerUp={() => {
+                  if (panStateRef.current) {
+                    panStateRef.current = null;
+                    setIsPanningActive(false);
+                  }
+                }}
+                onPointerLeave={() => {
+                  if (panStateRef.current) {
+                    panStateRef.current = null;
+                    setIsPanningActive(false);
+                  }
+                }}
+              >
+                {compareOriginal && (
+                  <div className="flex justify-center">
+                    <div className="compare-original-banner">
+                      <Eye size={13} />
+                      <span>Orijinal PDF Önizlemesi</span>
+                      <button
+                        type="button"
+                        onClick={() => setCompareOriginal(false)}
+                        className="ml-1 px-2 py-0.5 rounded bg-white/15 hover:bg-white/25 text-[10px]"
+                      >
+                        Düzenlemeye dön
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div
                   className={`pdf-surface tool-${tool}`}
                   ref={surface}
@@ -3506,165 +4428,289 @@ export default function Workspace({
                   }}
                 >
                   <canvas ref={canvas} aria-label={`PDF sayfa ${active + 1}`} style={{ width: "100%", height: "100%" }} />
-                  <svg className="annotation-layer" viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}>
-                    <g transform={transform}>
 
-                      {tool === "select" &&
-                        !rendering &&
-                        !previewError &&
-                        textItems
-                          .filter(item => !state.removals.some(r => r.id === item.id || (typeof r.id === "string" && r.id.startsWith(`${item.id}-sub-`))))
-                          .map(item => {
-                            const isSel = selectedOriginal?.id === item.id;
-                            const box = {
-                              w: Math.max(item.w, (item.text?.length || 1) * item.size * 0.58),
-                              h: Math.max(item.h, item.size * 1.25)
-                            };
-                            return (
-                              <g key={item.id} transform={`rotate(${item.angle} ${item.x} ${item.y + item.size})`}>
-                                {editingOriginal?.id === item.id ? (
-                                  <foreignObject
-                                    x={item.x - 4}
-                                    y={item.y - 2}
-                                    width={Math.max(box.w + 60, 140)}
-                                    height={Math.max(box.h + 40, 80)}
-                                    style={{ overflow: "visible" }}
-                                  >
-                                    <textarea
-                                      ref={inlineTextareaRef}
-                                      className="inline-text-editor"
-                                      autoFocus
-                                      style={{
-                                        width: `${Math.max(box.w + 30, 120)}px`,
-                                        minHeight: `${box.h + 4}px`,
-                                        fontSize: `${item.size}px`,
-                                        fontFamily: resolvePreviewCssFontFamily(
-                                          item.fontFamily as PdfFont,
-                                          item.originalFontName || item.fontName,
-                                          false,
-                                          previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
-                                        ),
-                                        fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
-                                        fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
-                                        color: item.color || "#000000",
-                                        lineHeight: 1.25,
-                                        caretColor: "#6552df",
-                                        backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
-                                      }}
-                                      value={editingOriginalDraftText}
-                                      onChange={e => {
-                                        setEditingOriginalDraftText(e.target.value);
-                                        if (e.target.value !== item.text) {
-                                          setEditingOriginalDirty(true);
-                                        }
-                                      }}
-                                      onBlur={finishInlineEditOriginal}
-                                      onPointerDown={e => e.stopPropagation()}
-                                      onKeyDown={e => {
-                                        e.stopPropagation();
-                                        if (e.key === "Enter" && !e.shiftKey) {
-                                          e.preventDefault();
-                                          finishInlineEditOriginal();
-                                        } else if (e.key === "Escape") {
-                                          e.preventDefault();
-                                          cancelInlineEditOriginal();
-                                        }
-                                      }}
-                                    />
-                                  </foreignObject>
-                                ) : (
-                                  <>
-                                    <rect
-                                      className={`original-text-hit ${isSel ? "is-selected" : ""} ${(item as any).isOcr ? "is-ocr" : ""}`}
-                                      x={item.x - 1}
-                                      y={item.y - 1}
-                                      width={Math.max(8, item.w + 2)}
-                                      height={item.size * 1.25}
-                                      tabIndex={0}
-                                      role="button"
-                                      aria-label={`Metni düzenle: ${item.text}`}
-                                      onPointerDown={e => {
-                                        e.stopPropagation();
-                                        finishInlineEdit();
-                                        setSelected(null);
-                                        setSelectedOriginal(item);
-                                      }}
-                                      onDoubleClick={e => {
-                                        e.stopPropagation();
-                                        startInlineEditOriginal(item);
-                                      }}
-                                      onKeyDown={e => {
-                                        if (e.key === "Enter" || e.key === " ") {
-                                          e.preventDefault();
-                                          startInlineEditOriginal(item);
-                                        }
-                                      }}
+                  {/* Layer 10: Original PDF selectable text hitboxes & inline editor */}
+                  {!compareOriginal && (
+                    <svg
+                      className="annotation-layer"
+                      style={{ zIndex: editingOriginal ? 95 : 10 }}
+                      viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                    >
+                      <g transform={transform}>
+                        {tool === "select" &&
+                          !rendering &&
+                          !previewError &&
+                          textItems
+                            .filter(item => !state.removals.some(r => r.id === item.id || (typeof r.id === "string" && r.id.startsWith(`${item.id}-sub-`))))
+                            .map(item => {
+                              const isSel = selectedOriginal?.id === item.id;
+                              const box = {
+                                w: Math.max(item.w, (item.text?.length || 1) * item.size * 0.58),
+                                h: Math.max(item.h, item.size * 1.25)
+                              };
+                              return (
+                                <g key={item.id} transform={`rotate(${item.angle} ${item.x} ${item.y + item.size})`}>
+                                  {editingOriginal?.id === item.id ? (
+                                    <foreignObject
+                                      x={item.x - 4}
+                                      y={item.y - 2}
+                                      width={Math.max(box.w + 60, 140)}
+                                      height={Math.max(box.h + 40, 80)}
+                                      style={{ overflow: "visible" }}
                                     >
-                                      <title>{item.text}</title>
-                                    </rect>
-                                    {isSel && (
-                                      <>
-                                        <rect
-                                          className="selection-frame"
-                                          x={item.x - 4}
-                                          y={item.y - 2}
-                                          width={box.w + 8}
-                                          height={box.h + 4}
-                                          rx={2}
-                                          onPointerDown={e => startDragOriginal(item, e)}
-                                          onDoubleClick={e => {
-                                            e.stopPropagation();
+                                      <textarea
+                                        ref={inlineTextareaRef}
+                                        className="inline-text-editor"
+                                        autoFocus
+                                        style={{
+                                          width: `${Math.max(box.w + 30, 120)}px`,
+                                          minHeight: `${box.h + 4}px`,
+                                          fontSize: `${item.size}px`,
+                                          fontFamily: resolvePreviewCssFontFamily(
+                                            item.fontFamily as PdfFont,
+                                            item.originalFontName || item.fontName,
+                                            false,
+                                            previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
+                                          ),
+                                          fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
+                                          fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
+                                          color: item.color || "#000000",
+                                          lineHeight: 1.25,
+                                          caretColor: "#6552df",
+                                          backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
+                                        }}
+                                        value={editingOriginalDraftText}
+                                        onChange={e => {
+                                          setEditingOriginalDraftText(e.target.value);
+                                          if (e.target.value !== item.text) {
+                                            setEditingOriginalDirty(true);
+                                          }
+                                        }}
+                                        onBlur={finishInlineEditOriginal}
+                                        onPointerDown={e => e.stopPropagation()}
+                                        onKeyDown={e => {
+                                          e.stopPropagation();
+                                          if (e.key === "Enter" && !e.shiftKey) {
+                                            e.preventDefault();
+                                            finishInlineEditOriginal();
+                                          } else if (e.key === "Escape") {
+                                            e.preventDefault();
+                                            cancelInlineEditOriginal();
+                                          }
+                                        }}
+                                      />
+                                    </foreignObject>
+                                  ) : (
+                                    <>
+                                      <rect
+                                        className={`original-text-hit ${isSel ? "is-selected" : ""} ${(item as any).isOcr ? "is-ocr" : ""}`}
+                                        x={item.x - 1}
+                                        y={item.y - 1}
+                                        width={Math.max(8, item.w + 2)}
+                                        height={item.size * 1.25}
+                                        tabIndex={0}
+                                        role="button"
+                                        aria-label={`Metni düzenle: ${item.text}`}
+                                        onPointerDown={e => {
+                                          if (e.button === 2) return;
+                                          e.stopPropagation();
+                                          setContextMenu(null);
+                                          finishInlineEdit();
+                                          setSelected(null);
+                                          setSelectedImageId(null);
+                                          setSelectedOriginal(item);
+                                        }}
+                                        onContextMenu={e => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          finishInlineEdit();
+                                          setSelected(null);
+                                          setSelectedImageId(null);
+                                          setSelectedOriginal(item);
+                                          setContextMenu({
+                                            x: e.clientX,
+                                            y: e.clientY,
+                                            targetType: "original",
+                                            targetId: item.id,
+                                            originalItem: item
+                                          });
+                                        }}
+                                        onDoubleClick={e => {
+                                          e.stopPropagation();
+                                          startInlineEditOriginal(item);
+                                        }}
+                                        onKeyDown={e => {
+                                          if (e.key === "Enter" || e.key === " ") {
+                                            e.preventDefault();
                                             startInlineEditOriginal(item);
-                                          }}
-                                        />
-                                        {renderResizeHandles(
-                                          item.x - 4,
-                                          item.y - 2,
-                                          box.w + 8,
-                                          box.h + 4,
-                                          corner => e => startResizeOriginal(item, corner, e)
-                                        )}
-                                      </>
-                                    )}
-                                  </>
-                                )}
-                              </g>
-                            );
-                          })}
-                      {visibleMarks.map(drawMark)}
-                      {snapGuides.map((g, idx) =>
-                        g.axis === "x" ? (
-                          <line
-                            key={`snap-x-${idx}`}
-                            x1={g.pos}
-                            y1={g.start}
-                            x2={g.pos}
-                            y2={g.end}
-                            stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
-                            strokeWidth={1 / Math.max(0.5, zoom)}
-                            strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
-                            pointerEvents="none"
-                          />
-                        ) : (
-                          <line
-                            key={`snap-y-${idx}`}
-                            x1={g.start}
-                            y1={g.pos}
-                            x2={g.end}
-                            y2={g.pos}
-                            stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
-                            strokeWidth={1 / Math.max(0.5, zoom)}
-                            strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
-                            pointerEvents="none"
-                          />
-                        )
-                      )}
-                    </g>
-                  </svg>
+                                          }
+                                        }}
+                                      >
+                                        <title>{item.text}</title>
+                                      </rect>
+                                      {isSel && (
+                                        <>
+                                          <rect
+                                            className="selection-frame"
+                                            x={item.x - 4}
+                                            y={item.y - 2}
+                                            width={box.w + 8}
+                                            height={box.h + 4}
+                                            rx={2}
+                                            onPointerDown={e => startDragOriginal(item, e)}
+                                            onDoubleClick={e => {
+                                              e.stopPropagation();
+                                              startInlineEditOriginal(item);
+                                            }}
+                                          />
+                                          {renderResizeHandles(
+                                            item.x - 4,
+                                            item.y - 2,
+                                            box.w + 8,
+                                            box.h + 4,
+                                            corner => e => startResizeOriginal(item, corner, e)
+                                          )}
+                                        </>
+                                      )}
+                                    </>
+                                  )}
+                                </g>
+                              );
+                            })}
+                      </g>
+                    </svg>
+                  )}
+
+                  {/* Layer 12: Base hitboxes for unmodified original PDF detected images */}
+                  {!compareOriginal && unmodifiedDetectedImages.length > 0 && (
+                    <ImageOverlay
+                      mode="detected"
+                      containerZIndex={12}
+                      detectedImages={unmodifiedDetectedImages}
+                      editedImages={[]}
+                      selectedId={null}
+                      tool={tool}
+                      onSelect={(id) => {
+                        if (!id) return;
+                        const det = unmodifiedDetectedImages.find(d => d.id === id);
+                        if (det) void handleRequestEdit(det);
+                      }}
+                      onRequestEdit={(det) => void handleRequestEdit(det)}
+                      onUpdate={() => {}}
+                      pageWidth={dimensions.width}
+                      pageHeight={dimensions.height}
+                      baseWidth={dimensions.baseWidth}
+                      baseHeight={dimensions.baseHeight}
+                      rotation={current?.rotation || 0}
+                      zoom={zoom}
+                    />
+                  )}
+
+                  {/* Layers 20+: Unified Interleaved SVG Mark Slices + Edited/Inserted Images (1:1 with exportPdf!) */}
+                  {!compareOriginal &&
+                    renderSlices.map((slice, sliceIdx) => {
+                      const z = 20 + sliceIdx;
+                      if (slice.type === "svg") {
+                        return (
+                          <svg
+                            key={slice.key}
+                            className="annotation-layer"
+                            style={{ zIndex: z }}
+                            viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                          >
+                            <g transform={transform}>{slice.marks.map(drawMark)}</g>
+                          </svg>
+                        );
+                      }
+                      return (
+                        <ImageOverlay
+                          key={slice.key}
+                          mode="edits"
+                          containerZIndex={z}
+                          detectedImages={[]}
+                          editedImages={[slice.image]}
+                          selectedId={selectedImageId}
+                          tool={tool}
+                          onSelect={(id) => {
+                            if (!id) {
+                              setSelectedImageId(null);
+                              return;
+                            }
+                            setSelected(null);
+                            setSelectedOriginal(null);
+                            setSelectedImageId(id);
+                          }}
+                          onContextMenu={(id, e) => {
+                            setSelected(null);
+                            setSelectedOriginal(null);
+                            setSelectedImageId(id);
+                            setContextMenu({ x: e.clientX, y: e.clientY, targetType: "image", targetId: id });
+                          }}
+                          onUpdate={(id, up) => {
+                            setImageEdits(prev => prev.map(i => i.id === id ? { ...i, ...up, isModified: true } : i));
+                            setDirty(true);
+                          }}
+                          onCommit={() => {
+                            setDirty(true);
+                            setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
+                            setFuture([]);
+                          }}
+                          onDragStateChange={setIsDraggingImage}
+                          pageWidth={dimensions.width}
+                          pageHeight={dimensions.height}
+                          baseWidth={dimensions.baseWidth}
+                          baseHeight={dimensions.baseHeight}
+                          rotation={current?.rotation || 0}
+                          zoom={zoom}
+                        />
+                      );
+                    })}
+
+                  {/* Layer 92: Active new-item live draft + magnetic snap guides */}
+                  {!compareOriginal && (isNewDraftMark || snapGuides.length > 0) && (
+                    <svg
+                      className="annotation-layer"
+                      style={{ zIndex: 92 }}
+                      viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                    >
+                      <g transform={transform}>
+                        {isNewDraftMark && draft && drawMark(draft)}
+                        {snapGuides.map((g, idx) =>
+                          g.axis === "x" ? (
+                            <line
+                              key={`snap-x-${idx}`}
+                              x1={g.pos}
+                              y1={g.start}
+                              x2={g.pos}
+                              y2={g.end}
+                              stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
+                              strokeWidth={1 / Math.max(0.5, zoom)}
+                              strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
+                              pointerEvents="none"
+                            />
+                          ) : (
+                            <line
+                              key={`snap-y-${idx}`}
+                              x1={g.start}
+                              y1={g.pos}
+                              x2={g.end}
+                              y2={g.pos}
+                              stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
+                              strokeWidth={1 / Math.max(0.5, zoom)}
+                              strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
+                              pointerEvents="none"
+                            />
+                          )
+                        )}
+                      </g>
+                    </svg>
+                  )}
+
                   {dragCoords && (
                     <div
                       className="drag-coords-pill"
                       style={{
+                        zIndex: 98,
                         left: Math.min(dimensions.width * zoom - 92, Math.max(8, dragCoords.x * zoom)),
                         top: Math.max(6, dragCoords.y * zoom - 28)
                       }}
@@ -3672,87 +4718,116 @@ export default function Workspace({
                       X:{dragCoords.x} · Y:{dragCoords.y}
                     </div>
                   )}
-                  {tool === "select" && !editingId && !draft && !rendering && (selectedOriginal || (activeMark && activeMark.kind !== "draw" && !activeMark.sourceId?.startsWith("cover-"))) && (() => {
-                    const targetBox = selectedOriginal
-                      ? { x: selectedOriginal.x, y: selectedOriginal.y, w: Math.max(selectedOriginal.w, 24), h: Math.max(selectedOriginal.h, selectedOriginal.size * 1.25) }
-                      : activeMark!.kind === "text"
-                      ? { x: activeMark!.x, y: activeMark!.y, ...getTextDimensions(activeMark!, previewFontMap) }
-                      : { x: activeMark!.x, y: activeMark!.y, w: activeMark!.w || 40, h: activeMark!.h || 24 };
-                    const rot = ((current?.rotation || 0) % 360 + 360) % 360;
-                    const vx = rot === 90 ? dimensions.baseHeight - (targetBox.y + targetBox.h) : rot === 180 ? dimensions.baseWidth - (targetBox.x + targetBox.w) : rot === 270 ? targetBox.y : targetBox.x;
-                    const vy = rot === 90 ? targetBox.x : rot === 180 ? dimensions.baseHeight - (targetBox.y + targetBox.h) : rot === 270 ? dimensions.baseWidth - (targetBox.x + targetBox.w) : targetBox.y;
-                    const barLeft = Math.min(Math.max(8, vx * zoom), Math.max(8, dimensions.width * zoom - 156));
-                    const barTop = vy * zoom > 44 ? vy * zoom - 38 : (vy + targetBox.h) * zoom + 10;
-                    const canInlineEdit = Boolean(selectedOriginal || (activeMark && activeMark.kind === "text"));
-                    return (
-                      <div
-                        className="floating-quick-bar"
-                        style={{ left: barLeft, top: barTop }}
-                        onPointerDown={(e) => e.stopPropagation()}
-                      >
-                        {canInlineEdit && (
-                          <button
-                            type="button"
-                            title="Doğrudan metni düzenle"
-                            onClick={() => {
-                              if (selectedOriginal) startInlineEditOriginal(selectedOriginal);
-                              else if (activeMark) startInlineEditMark(activeMark);
-                            }}
-                          >
-                            <Pencil size={12} />
-                            <span>Düzenle</span>
+
+                  {/* Floating Quick Bar for selected original text, mark (including draw/whiteout/shape), OR image */}
+                  {!compareOriginal &&
+                    tool === "select" &&
+                    !editingId &&
+                    !draft &&
+                    !rendering &&
+                    (selectedOriginal ||
+                      activeSelectedImage ||
+                      (activeMark && !activeMark.sourceId?.startsWith("cover-") && !activeMark.id.startsWith("cover-"))) &&
+                    (() => {
+                      const targetBox = activeSelectedImage
+                        ? { x: activeSelectedImage.x, y: activeSelectedImage.y, w: activeSelectedImage.w, h: activeSelectedImage.h }
+                        : selectedOriginal
+                        ? {
+                            x: selectedOriginal.x,
+                            y: selectedOriginal.y,
+                            w: Math.max(selectedOriginal.w, 24),
+                            h: Math.max(selectedOriginal.h, selectedOriginal.size * 1.25)
+                          }
+                        : getMarkBounds(activeMark!);
+                      const rot = ((current?.rotation || 0) % 360 + 360) % 360;
+                      const vx =
+                        rot === 90
+                          ? dimensions.baseHeight - (targetBox.y + targetBox.h)
+                          : rot === 180
+                          ? dimensions.baseWidth - (targetBox.x + targetBox.w)
+                          : rot === 270
+                          ? targetBox.y
+                          : targetBox.x;
+                      const vy =
+                        rot === 90
+                          ? targetBox.x
+                          : rot === 180
+                          ? dimensions.baseHeight - (targetBox.y + targetBox.h)
+                          : rot === 270
+                          ? dimensions.baseWidth - (targetBox.x + targetBox.w)
+                          : targetBox.y;
+                      const barLeft = Math.min(Math.max(8, vx * zoom), Math.max(8, dimensions.width * zoom - 210));
+                      const barTop = vy * zoom > 44 ? vy * zoom - 38 : (vy + targetBox.h) * zoom + 10;
+                      const canInlineEdit = Boolean(
+                        !activeSelectedImage && (selectedOriginal || (activeMark && activeMark.kind === "text" && !activeMark.locked))
+                      );
+                      const canReorder = Boolean(activeSelectedImage || activeMark);
+                      const targetId = activeSelectedImage ? activeSelectedImage.id : activeMark?.id || "";
+                      const targetType: LayerItemType = activeSelectedImage ? "image" : "mark";
+                      const isLocked = activeSelectedImage
+                        ? Boolean(activeSelectedImage.locked)
+                        : Boolean(activeMark?.locked);
+
+                      return (
+                        <div
+                          className="floating-quick-bar"
+                          style={{ left: barLeft, top: barTop }}
+                          onPointerDown={(e) => e.stopPropagation()}
+                        >
+                          {canInlineEdit && (
+                            <button
+                              type="button"
+                              title="Doğrudan metni düzenle"
+                              onClick={() => {
+                                if (selectedOriginal) startInlineEditOriginal(selectedOriginal);
+                                else if (activeMark) startInlineEditMark(activeMark);
+                              }}
+                            >
+                              <Pencil size={12} />
+                              <span>Düzenle</span>
+                            </button>
+                          )}
+                          {canReorder && (
+                            <>
+                              <button
+                                type="button"
+                                title="Öne getir (Katman yukarı)"
+                                onClick={() => handleReorderLayer(targetId, targetType, "forward")}
+                              >
+                                <ArrowUp size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                title="Arkaya gönder (Katman aşağı)"
+                                onClick={() => handleReorderLayer(targetId, targetType, "backward")}
+                              >
+                                <ArrowDown size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                title={isLocked ? "Kilidi aç" : "Kilitle"}
+                                onClick={() => handleToggleLayerLock(targetId, targetType)}
+                              >
+                                {isLocked ? <Lock size={12} className="text-amber-500" /> : <Unlock size={12} />}
+                              </button>
+                            </>
+                          )}
+                          <button type="button" title="Çoğalt (Ctrl+D)" onClick={duplicateSelected}>
+                            <Copy size={12} />
                           </button>
-                        )}
-                        <button type="button" title="Çoğalt (Ctrl+D)" onClick={duplicateSelected}>
-                          <Copy size={12} />
-                        </button>
-                        <button type="button" className="danger" title="Sil (Delete)" onClick={deleteSelected}>
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    );
-                  })()}
+                          <button type="button" className="danger" title="Sil (Delete)" onClick={deleteSelected}>
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      );
+                    })()}
+
                   {rendering && (
-                    <div className="rendering-label">
+                    <div className="rendering-label" style={{ zIndex: 110 }}>
                       <LoaderCircle className="spin" size={15} /> Sayfa yükleniyor
                     </div>
                   )}
-                  <ImageOverlay
-                    detectedImages={detectedImages.filter(img => img.page === active)}
-                    editedImages={imageEdits.filter(img => img.page === active && !img.deleted)}
-                    selectedId={selectedImageId}
-                    tool={tool}
-                    onSelect={(id) => {
-                      if (!id) {
-                        setSelectedImageId(null);
-                        return;
-                      }
-                      const edit = imageEdits.find(e => e.id === id);
-                      if (edit) {
-                        setSelectedImageId(id);
-                      } else {
-                        const det = detectedImages.find(d => d.id === id && d.page === active);
-                        if (det) void handleRequestEdit(det);
-                      }
-                    }}
-                    onRequestEdit={(det) => void handleRequestEdit(det)}
-                    onUpdate={(id, up) => {
-                      setImageEdits(prev => prev.map(i => i.id === id ? { ...i, ...up, isModified: true } : i));
-                      setDirty(true);
-                    }}
-                    onCommit={(id) => {
-                      setDirty(true);
-                      setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
-                      setFuture([]);
-                    }}
-                    onDragStateChange={setIsDraggingImage}
-                    pageWidth={dimensions.width}
-                    pageHeight={dimensions.height}
-                    baseWidth={dimensions.baseWidth}
-                    baseHeight={dimensions.baseHeight}
-                    rotation={current?.rotation || 0}
-                    zoom={zoom}
-                  />
+
                   {formMode === "design" && (
                     <FormDesignerOverlay
                       fields={formFields}
@@ -3814,7 +4889,174 @@ export default function Workspace({
                 </IconButton>
               </div>
             </div>
+
+            {/* Collapsible Right-Side Unified Layers Panel */}
+            <LayersPanel
+              open={showLayersPanel}
+              onClose={() => setShowLayersPanel(false)}
+              items={panelLayers}
+              selectedMarkId={selected}
+              selectedImageId={selectedImageId}
+              onSelect={(id, type) => {
+                setTool("select");
+                setCompareOriginal(false);
+                finishInlineEdit();
+                setSelectedOriginal(null);
+                if (type === "mark") {
+                  setSelectedImageId(null);
+                  setSelected(id);
+                } else {
+                  setSelected(null);
+                  setSelectedImageId(id);
+                }
+              }}
+              onReorder={handleReorderLayer}
+              onToggleHidden={handleToggleLayerHidden}
+              onToggleLock={handleToggleLayerLock}
+              onDelete={handleDeleteLayer}
+            />
           </div>
+
+          {/* Right-click Context Menu for Marks, Images, and Original Text */}
+          {contextMenu && (
+            <div
+              className="canvas-context-menu"
+              style={{
+                left: Math.min(contextMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1200) - 204),
+                top: Math.min(contextMenu.y, (typeof window !== "undefined" ? window.innerHeight : 800) - 290)
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {contextMenu.targetType === "original" && contextMenu.originalItem && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    startInlineEditOriginal(contextMenu.originalItem!);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Pencil size={13} />
+                  <span>Metni Düzenle</span>
+                </button>
+              )}
+              {contextMenu.targetType === "mark" && (() => {
+                const m = state.marks.find(item => item.id === contextMenu.targetId);
+                return m?.kind === "text" && !m.locked ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      startInlineEditMark(m);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <Pencil size={13} />
+                    <span>Metni Düzenle</span>
+                  </button>
+                ) : null;
+              })()}
+              {(contextMenu.targetType === "mark" || contextMenu.targetType === "image") && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleReorderLayer(contextMenu.targetId, contextMenu.targetType as LayerItemType, "forward");
+                      setContextMenu(null);
+                    }}
+                  >
+                    <ArrowUp size={13} />
+                    <span>Öne Getir</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleReorderLayer(contextMenu.targetId, contextMenu.targetType as LayerItemType, "front");
+                      setContextMenu(null);
+                    }}
+                  >
+                    <ArrowUpToLine size={13} />
+                    <span>En Öne Getir</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleReorderLayer(contextMenu.targetId, contextMenu.targetType as LayerItemType, "backward");
+                      setContextMenu(null);
+                    }}
+                  >
+                    <ArrowDown size={13} />
+                    <span>Arkaya Gönder</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleReorderLayer(contextMenu.targetId, contextMenu.targetType as LayerItemType, "back");
+                      setContextMenu(null);
+                    }}
+                  >
+                    <ArrowDownToLine size={13} />
+                    <span>En Arkaya Gönder</span>
+                  </button>
+                  <div className="canvas-context-menu-sep" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleToggleLayerLock(contextMenu.targetId, contextMenu.targetType as LayerItemType);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <Lock size={13} />
+                    <span>Kilitle / Kilidi Aç</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleToggleLayerHidden(contextMenu.targetId, contextMenu.targetType as LayerItemType);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <EyeOff size={13} />
+                    <span>Gizle</span>
+                  </button>
+                </>
+              )}
+              <div className="canvas-context-menu-sep" />
+              <button
+                type="button"
+                onClick={() => {
+                  copySelectedToClipboard();
+                  setContextMenu(null);
+                }}
+              >
+                <Copy size={13} />
+                <span>Kopyala (Ctrl+C)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  duplicateSelected();
+                  setContextMenu(null);
+                }}
+              >
+                <Copy size={13} />
+                <span>Çoğalt (Ctrl+D)</span>
+              </button>
+              <button
+                type="button"
+                className="danger"
+                onClick={() => {
+                  if (contextMenu.targetType === "original" && contextMenu.originalItem) {
+                    deleteOriginal(contextMenu.originalItem);
+                  } else {
+                    handleDeleteLayer(contextMenu.targetId, contextMenu.targetType as LayerItemType);
+                  }
+                  setContextMenu(null);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>Sil (Delete)</span>
+              </button>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -3902,6 +5144,20 @@ export default function Workspace({
         }}
       />
 
+      <input
+        type="file"
+        className="sr-only"
+        tabIndex={-1}
+        ref={insertImageInputRef}
+        accept="image/png,image/jpeg,image/jpg,image/webp"
+        aria-label="Sayfaya eklenecek görsel"
+        onChange={e => {
+          const f = e.target.files?.[0];
+          if (f) void insertImageFromFile(f);
+          e.target.value = "";
+        }}
+      />
+
       <SignatureDialog
         open={signOpen}
         onOpenChange={setSignOpen}
@@ -3961,8 +5217,25 @@ export default function Workspace({
                 onChange={e => setFlattenForms(e.target.checked)}
                 className="rounded accent-indigo-600"
               />
-              <label htmlFor="flattenCheck" className="text-xs text-slate-700 cursor-pointer">
+              <label htmlFor="flattenCheck" className="text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                 Form alanlarını düzleştir (AcroForm flatten - salt okunur/sabit yap)
+              </label>
+            </div>
+          )}
+          {kind === "pdf" && format === "pdf" && (
+            <div className="flex items-start gap-2 py-1">
+              <input
+                type="checkbox"
+                id="flattenPagesCheck"
+                checked={flattenExport}
+                onChange={e => setFlattenExport(e.target.checked)}
+                className="rounded accent-indigo-600 mt-0.5"
+              />
+              <label htmlFor="flattenPagesCheck" className="text-xs text-slate-700 dark:text-slate-300 cursor-pointer leading-snug">
+                <span>Sayfaları tek katmana düzleştir (Flatten PDF)</span>
+                <small className="block text-[10px] text-muted-foreground mt-0.5">
+                  Tüm metin, şekil ve görselleri sabitler; farklı telefon/PDF okuyucularda %100 aynı görünür.
+                </small>
               </label>
             </div>
           )}

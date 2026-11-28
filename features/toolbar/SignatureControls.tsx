@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { PenLine, Trash2, Check, RefreshCw, PlusCircle } from "lucide-react";
+import { PenLine, Trash2, Check, RefreshCw, ArrowUp, ArrowDown, Lock, Unlock } from "lucide-react";
 import type { Mark } from "@/lib/documents";
 
 export interface SignatureControlsProps {
@@ -9,6 +9,9 @@ export interface SignatureControlsProps {
   selectedSignatureMark: Mark | null;
   onOpenSignDialog: () => void;
   onUpdateFormat: (updates: Partial<Mark>) => void;
+  onBringForward?: () => void;
+  onSendBackward?: () => void;
+  onToggleLock?: () => void;
   onDeleteSignature: () => void;
   onDone?: () => void;
   disabled?: boolean;
@@ -19,6 +22,9 @@ export function SignatureControls({
   selectedSignatureMark,
   onOpenSignDialog,
   onUpdateFormat,
+  onBringForward,
+  onSendBackward,
+  onToggleLock,
   onDeleteSignature,
   onDone,
   disabled = false
@@ -68,6 +74,45 @@ export function SignatureControls({
           />
           <span className="w-7 text-[11px] font-mono text-slate-600 dark:text-slate-300 text-right">%{currentOpacity}</span>
         </div>
+
+        {/* Layer Order & Lock */}
+        {onBringForward && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onBringForward}
+            title="Öne getir"
+            className="h-8 w-8 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
+          >
+            <ArrowUp size={13} />
+          </button>
+        )}
+        {onSendBackward && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onSendBackward}
+            title="Arkaya gönder"
+            className="h-8 w-8 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md"
+          >
+            <ArrowDown size={13} />
+          </button>
+        )}
+        {onToggleLock && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onToggleLock}
+            title={selectedSignatureMark.locked ? "Kilidi aç" : "Kilitle"}
+            className={`h-8 w-8 flex items-center justify-center rounded-md ${
+              selectedSignatureMark.locked
+                ? "bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
+                : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            }`}
+          >
+            {selectedSignatureMark.locked ? <Lock size={13} /> : <Unlock size={13} />}
+          </button>
+        )}
 
         {/* Change Signature */}
         <button

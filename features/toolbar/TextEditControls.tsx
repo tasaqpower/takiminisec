@@ -12,7 +12,11 @@ import {
   AlignCenter,
   AlignRight,
   Copy,
-  Sparkles
+  Sparkles,
+  ArrowUp,
+  ArrowDown,
+  Lock,
+  Unlock
 } from "lucide-react";
 import { PDF_FONTS, type PdfFont } from "@/lib/pdf-fonts";
 import type { Mark } from "@/lib/documents";
@@ -21,6 +25,9 @@ export interface TextEditControlsProps {
   selectedMark: Mark | null;
   onUpdateFormat: (updates: Partial<Mark>) => void;
   onDuplicate?: () => void;
+  onBringForward?: () => void;
+  onSendBackward?: () => void;
+  onToggleLock?: () => void;
   onDelete: () => void;
   onDone: () => void;
   disabled?: boolean;
@@ -37,6 +44,9 @@ export function TextEditControls({
   selectedMark,
   onUpdateFormat,
   onDuplicate,
+  onBringForward,
+  onSendBackward,
+  onToggleLock,
   onDelete,
   onDone,
   disabled = false,
@@ -223,6 +233,48 @@ export function TextEditControls({
       </div>
 
       <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
+
+      {/* Layer Order & Lock */}
+      {onBringForward && (
+        <button
+          type="button"
+          aria-label="Öne getir"
+          title="Öne getir (Katman yukarı)"
+          disabled={disabled}
+          onClick={onBringForward}
+          className="h-8 w-7 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+        >
+          <ArrowUp size={13} />
+        </button>
+      )}
+      {onSendBackward && (
+        <button
+          type="button"
+          aria-label="Arkaya gönder"
+          title="Arkaya gönder (Katman aşağı)"
+          disabled={disabled}
+          onClick={onSendBackward}
+          className="h-8 w-7 flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-md transition-colors"
+        >
+          <ArrowDown size={13} />
+        </button>
+      )}
+      {onToggleLock && (
+        <button
+          type="button"
+          aria-label={selectedMark.locked ? "Kilidi aç" : "Kilitle"}
+          title={selectedMark.locked ? "Kilidi aç" : "Sabitle / Kilitle"}
+          disabled={disabled}
+          onClick={onToggleLock}
+          className={`h-8 w-7 flex items-center justify-center rounded-md transition-colors ${
+            selectedMark.locked
+              ? "bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300"
+              : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+          }`}
+        >
+          {selectedMark.locked ? <Lock size={13} /> : <Unlock size={13} />}
+        </button>
+      )}
 
       {/* Duplicate Mark */}
       {onDuplicate && (

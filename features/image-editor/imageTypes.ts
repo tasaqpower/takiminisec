@@ -41,6 +41,10 @@ export interface PdfImageItem {
   isModified?: boolean;
   deleted?: boolean;
   zIndex?: number;
+  locked?: boolean;
+  hidden?: boolean;
+  flipH?: boolean;
+  flipV?: boolean;
   originalBounds?: { left: number; bottom: number; right: number; top: number };
   originalViewport?: { x: number; y: number; w: number; h: number };
   previewUrl?: string;

@@ -8,8 +8,12 @@ import {
   degrees,
   rgb,
   StandardFonts,
+  LineCapStyle,
   pushGraphicsState,
   popGraphicsState,
+  translate,
+  rotateDegrees,
+  scale,
   setLineWidth,
   setStrokingRgbColor,
   setTextRenderingMode,
@@ -19,11 +23,12 @@ import fontkit from "@pdf-lib/fontkit";
 import DOMPurify from "dompurify";
 import { removePdfText, applyPdfTextReplacements, type PdfTextReplacement, removePdfImages, type TextRemoval } from "./pdf-text.ts";
 import { fontFile, normalizePdfFontKey, classifyPdfFontFamily, type PdfFont } from "./pdf-fonts.ts";
+import { sortUnifiedLayers } from "./pdf-layers.ts";
 
 export type Mark = {
   id: string;
   page: number;
-  kind: "text" | "draw" | "highlight" | "signature" | "stamp";
+  kind: "text" | "draw" | "highlight" | "whiteout" | "shape" | "signature" | "stamp";
   x: number;
   y: number;
   w: number;
@@ -41,6 +46,16 @@ export type Mark = {
   opacity?: number;
   align?: "left" | "center" | "right";
   bg?: string;
+  zIndex?: number;
+  locked?: boolean;
+  hidden?: boolean;
+  name?: string;
+  shapeType?: "rect" | "ellipse" | "line" | "arrow";
+  fillColor?: string;
+  strokeWidth?: number;
+  borderColor?: string;
+  x2?: number;
+  y2?: number;
   ocrSourceCropDataUrl?: string;
   ocrOriginalBounds?: { x: number; y: number; w: number; h: number };
   ocrTextDirty?: boolean;
@@ -254,9 +269,10 @@ export async function imagePdf(files:File[]){const out=await PDFDocument.create(
 export async function mergePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const doc=await PDFDocument.load(await file.arrayBuffer());for(const page of await out.copyPages(doc,doc.getPageIndices()))out.addPage(page)}return out.save()}
 function col(hex:string){const n=parseInt(hex.replace("#",""),16);return rgb(((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255)}
 export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],removals:TextRemoval[]=[],images:any[]=[]){
+  const visibleMarksInput = marks.filter(m => !m.hidden);
   const pageRemovals = removals.filter(r=>!r.id.startsWith("ocr-")&&pages.some(p=>p.index===r.page));
   const replacements: PdfTextReplacement[] = [];
-  for (const m of marks) {
+  for (const m of visibleMarksInput) {
     if (m.kind === "text" && m.sourceId) {
       const rem = pageRemovals.find(r => r.id === m.sourceId && r.page === m.page);
       if (rem && Array.isArray(rem.quad) && rem.quad.length === 8 && rem.quad.every(Number.isFinite)) {
@@ -288,7 +304,7 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
     replacements
   );
   bytes = updatedBytes;
-  marks = marks.filter(m => !appliedMarkIds.includes(m.id));
+  marks = visibleMarksInput.filter(m => !appliedMarkIds.includes(m.id));
  const imageRemovals = images
    .filter(img => (img.deleted || img.isModified) && img.isOriginal && img.originalBounds)
      .map(img => ({
@@ -423,10 +439,52 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
    }
    const renderer=marks.length||images.length?await loadPdf(bytes):null;
    try{for(const item of pages){const [page]=await out.copyPages(src,[item.index]);out.addPage(page);const originalRotation=page.getRotation().angle;
-    const annotations=marks.filter(m=>m.page===item.index);
-    const pageImgs=images.filter(img=>img.page===item.index&&!img.deleted&&(!img.isOriginal||img.isModified));
+    const annotations=marks.filter(m=>m.page===item.index && !m.hidden);
+    const pageImgs=images.filter(img=>img.page===item.index&&!img.deleted&&!img.hidden&&(!img.isOriginal||img.isModified));
     if((annotations.length||pageImgs.length)&&renderer){const original=await renderer.getPage(item.index+1);const unit=original.userUnit||1;const viewport=original.getViewport({scale:1});const point=(x:number,y:number)=>viewport.convertToPdfPoint(x,y);
-     for(const m of annotations){
+     const unifiedLayers = sortUnifiedLayers(annotations, pageImgs);
+     for(const layer of unifiedLayers){
+      if(layer.itemType==="image"){
+       const img = layer.image;
+       const url = img.dataUrl || img.previewUrl || "";
+       if(url&&!url.startsWith("data:image/svg")){
+        try{
+         let buf: Uint8Array | null = null;
+         if (url.startsWith("data:")) {
+           const b64=url.split(",")[1];
+           if(b64) buf=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
+         }
+         if(buf){
+          const isJpg = img.format==="jpeg"||/^data:image\/jpe?g/i.test(url);
+          const embedded=isJpg?await out.embedJpg(buf):await out.embedPng(buf);
+          const wPdf = img.w / unit;
+          const hPdf = img.h / unit;
+          if (img.rotation || img.flipH || img.flipV) {
+            const [cx, cy] = point(img.x + img.w / 2, img.y + img.h / 2);
+            page.pushOperators(
+              pushGraphicsState(),
+              translate(cx, cy),
+              rotateDegrees(originalRotation - (img.rotation || 0)),
+              scale(img.flipH ? -1 : 1, img.flipV ? -1 : 1)
+            );
+            page.drawImage(embedded, {
+              x: -wPdf / 2,
+              y: -hPdf / 2,
+              width: wPdf,
+              height: hPdf,
+              opacity: img.opacity ?? 1
+            });
+            page.pushOperators(popGraphicsState());
+          } else {
+            const [x,y]=point(img.x,img.y+img.h);
+            page.drawImage(embedded,{x,y,width:wPdf,height:hPdf,opacity:img.opacity??1,rotate:degrees(originalRotation)});
+          }
+         }
+        }catch(e){console.warn("Could not embed image:",e)}
+       }
+       continue;
+      }
+      const m = layer.mark;
       if(m.kind==="text"){
        if(m.ocrSourceCropDataUrl && !m.ocrTextDirty){
          try {
@@ -513,35 +571,127 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
            needsSyntheticBold = true;
          }
        }
-       const [x,y]=point(m.x,m.y+m.size);
-       const drawOpts: any = {
-         x,
-         y,
-         size: m.size / unit,
-         font: fontObj,
-         color: col(m.color),
-         rotate: degrees(originalRotation - (m.angle || 0)),
-         lineHeight: m.size * 1.25 / unit,
+       const fontSizePdf = m.size / unit;
+       const lineH = m.size * 1.25;
+       const drawTextLine = (lineStr: string, lx: number, ly: number) => {
+         const [px, py] = point(lx, ly);
+         const drawOpts: any = {
+           x: px,
+           y: py,
+           size: fontSizePdf,
+           font: fontObj,
+           color: col(m.color),
+           opacity: m.opacity ?? 1,
+           rotate: degrees(originalRotation - (m.angle || 0)),
+           lineHeight: lineH / unit,
+         };
+         if (needsObliqueItalic) {
+           drawOpts.ySkew = degrees(12);
+         }
+         if (needsSyntheticBold) {
+           const nCol = parseInt((m.color || "#000000").replace("#", ""), 16);
+           const cr = ((nCol >> 16) & 255) / 255;
+           const cg = ((nCol >> 8) & 255) / 255;
+           const cb = (nCol & 255) / 255;
+           page.pushOperators(
+             pushGraphicsState(),
+             setTextRenderingMode(TextRenderingMode.FillAndOutline),
+             setLineWidth(Math.max(0.2, fontSizePdf * 0.032)),
+             setStrokingRgbColor(cr, cg, cb)
+           );
+           page.drawText(lineStr, drawOpts);
+           page.pushOperators(popGraphicsState());
+         } else {
+           page.drawText(lineStr, drawOpts);
+         }
        };
-       if (needsObliqueItalic) {
-         drawOpts.ySkew = degrees(12);
-       }
-       if (needsSyntheticBold) {
-         const nCol = parseInt((m.color || "#000000").replace("#", ""), 16);
-         const cr = ((nCol >> 16) & 255) / 255;
-         const cg = ((nCol >> 8) & 255) / 255;
-         const cb = (nCol & 255) / 255;
-         page.pushOperators(
-           pushGraphicsState(),
-           setTextRenderingMode(TextRenderingMode.FillAndOutline),
-           setLineWidth(Math.max(0.2, (m.size / unit) * 0.032)),
-           setStrokingRgbColor(cr, cg, cb)
-         );
-         page.drawText(textVal, drawOpts);
-         page.pushOperators(popGraphicsState());
+
+       if (m.align === "center" || m.align === "right") {
+         const lines = textVal.split("\n");
+         const lineWidths = lines.map(l => {
+           try { return fontObj.widthOfTextAtSize(l || " ", fontSizePdf) * unit; }
+           catch { return (l.length || 1) * m.size * 0.55; }
+         });
+         const boxW = Math.max(m.w || 0, ...lineWidths);
+         lines.forEach((lineStr, idx) => {
+           const lw = lineWidths[idx] || 0;
+           const offsetX = m.align === "center" ? (boxW - lw) / 2 : (boxW - lw);
+           drawTextLine(lineStr, m.x + offsetX, m.y + m.size + idx * lineH);
+         });
        } else {
-         page.drawText(textVal, drawOpts);
+         drawTextLine(textVal, m.x, m.y + m.size);
        }
+      }
+      if(m.kind==="whiteout"){
+        const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
+        const bw = m.strokeWidth ? m.strokeWidth / unit : 0;
+        page.drawRectangle({
+          x:Math.min(a[0],b[0]),
+          y:Math.min(a[1],b[1]),
+          width:Math.abs(a[0]-b[0]),
+          height:Math.abs(a[1]-b[1]),
+          color:col(m.color||"#ffffff"),
+          opacity:m.opacity??1,
+          borderColor:bw>0 && m.borderColor ? col(m.borderColor) : undefined,
+          borderWidth:bw>0 ? bw : undefined,
+          borderOpacity:bw>0 ? (m.opacity??1) : undefined
+        });
+      }
+      if(m.kind==="shape"){
+        const st = m.shapeType || "rect";
+        const strokeW = (m.strokeWidth ?? m.size ?? 2) / unit;
+        const op = m.opacity ?? 1;
+        const hasFill = Boolean(m.fillColor && m.fillColor !== "transparent" && m.fillColor !== "none");
+        if (st === "rect") {
+          const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
+          page.drawRectangle({
+            x:Math.min(a[0],b[0]),
+            y:Math.min(a[1],b[1]),
+            width:Math.abs(a[0]-b[0]),
+            height:Math.abs(a[1]-b[1]),
+            color:hasFill ? col(m.fillColor!) : undefined,
+            borderColor:strokeW>0 ? col(m.color||"#30294d") : undefined,
+            borderWidth:strokeW>0 ? strokeW : undefined,
+            opacity:op,
+            borderOpacity:op
+          });
+        } else if (st === "ellipse") {
+          const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
+          page.drawEllipse({
+            x:(a[0]+b[0])/2,
+            y:(a[1]+b[1])/2,
+            xScale:Math.max(0.5, Math.abs(a[0]-b[0])/2),
+            yScale:Math.max(0.5, Math.abs(a[1]-b[1])/2),
+            color:hasFill ? col(m.fillColor!) : undefined,
+            borderColor:strokeW>0 ? col(m.color||"#30294d") : undefined,
+            borderWidth:strokeW>0 ? strokeW : undefined,
+            opacity:op,
+            borderOpacity:op
+          });
+        } else if (st === "line" || st === "arrow") {
+          const x2 = m.x2 ?? (m.x + m.w);
+          const y2 = m.y2 ?? (m.y + m.h);
+          const a = point(m.x, m.y), b = point(x2, y2);
+          const c = col(m.color || "#30294d");
+          const thick = Math.max(0.5, strokeW);
+          page.drawLine({
+            start:{x:a[0],y:a[1]},
+            end:{x:b[0],y:b[1]},
+            thickness:thick,
+            color:c,
+            opacity:op,
+            lineCap:LineCapStyle.Round
+          });
+          if (st === "arrow") {
+            const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
+            const headLen = Math.max(8, thick * 4.2);
+            const spread = Math.PI / 6.5;
+            const p1 = { x: b[0] - headLen * Math.cos(ang - spread), y: b[1] - headLen * Math.sin(ang - spread) };
+            const p2 = { x: b[0] - headLen * Math.cos(ang + spread), y: b[1] - headLen * Math.sin(ang + spread) };
+            page.drawLine({ start:{x:b[0],y:b[1]}, end:p1, thickness:thick, color:c, opacity:op, lineCap:LineCapStyle.Round });
+            page.drawLine({ start:{x:b[0],y:b[1]}, end:p2, thickness:thick, color:c, opacity:op, lineCap:LineCapStyle.Round });
+          }
+        }
       }
       if(m.kind==="highlight"){
         const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
@@ -574,32 +724,65 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
           }
         }
       }
-      if(m.kind==="draw"){const pts=m.points||[];for(let i=1;i<pts.length;i++){const a=point(pts[i-1].x,pts[i-1].y),b=point(pts[i].x,pts[i].y);page.drawLine({start:{x:a[0],y:a[1]},end:{x:b[0],y:b[1]},thickness:m.size/unit,color:col(m.color),opacity:m.opacity??1})}}
-      if((m.kind==="signature"||m.kind==="stamp")&&m.image){const image=await out.embedPng(m.image);const [x,y]=point(m.x,m.y+m.h);page.drawImage(image,{x,y,width:m.w/unit,height:m.h/unit,opacity:m.opacity??1,rotate:degrees(originalRotation)})}
-     }
-    for(const img of pageImgs){
-     const url = img.dataUrl || img.previewUrl || "";
-     if(url&&!url.startsWith("data:image/svg")){
-      try{
-       let buf: Uint8Array | null = null;
-       if (url.startsWith("data:")) {
-         const b64=url.split(",")[1];
-         if(b64) buf=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));
-       }
-       if(buf){
-        const isJpg = img.format==="jpeg"||/^data:image\/jpe?g/i.test(url);
-        const embedded=isJpg?await out.embedJpg(buf):await out.embedPng(buf);
-        const [x,y]=point(img.x,img.y+img.h);
-        page.drawImage(embedded,{x,y,width:img.w/unit,height:img.h/unit,opacity:img.opacity??1,rotate:degrees(originalRotation+(img.rotation||0))});
-       }
-      }catch(e){console.warn("Could not embed image:",e)}
+      if(m.kind==="draw"){const pts=m.points||[];for(let i=1;i<pts.length;i++){const a=point(pts[i-1].x,pts[i-1].y),b=point(pts[i].x,pts[i].y);page.drawLine({start:{x:a[0],y:a[1]},end:{x:b[0],y:b[1]},thickness:m.size/unit,color:col(m.color),opacity:m.opacity??1,lineCap:LineCapStyle.Round})}}
+      if((m.kind==="signature"||m.kind==="stamp")&&m.image){
+        const image=await out.embedPng(m.image);
+        const wPdf = m.w / unit;
+        const hPdf = m.h / unit;
+        if (m.angle) {
+          const [cx, cy] = point(m.x + m.w / 2, m.y + m.h / 2);
+          page.pushOperators(
+            pushGraphicsState(),
+            translate(cx, cy),
+            rotateDegrees(originalRotation - m.angle)
+          );
+          page.drawImage(image, { x: -wPdf / 2, y: -hPdf / 2, width: wPdf, height: hPdf, opacity: m.opacity ?? 1 });
+          page.pushOperators(popGraphicsState());
+        } else {
+          const [x,y]=point(m.x,m.y+m.h);
+          page.drawImage(image,{x,y,width:wPdf,height:hPdf,opacity:m.opacity??1,rotate:degrees(originalRotation)});
+        }
+      }
      }
     }
+    page.setRotation(degrees((originalRotation+(item.rotation||0))%360));
    }
-   page.setRotation(degrees((originalRotation+(item.rotation||0))%360));
+   return await out.save();
+  }finally{await renderer?.loadingTask.destroy()}
+ }
+
+/**
+ * Optional standard PDF flattening: rasterizes each page with all overlays baked into a
+ * crisp, non-editable single-layer PDF for universal mobile/viewer visual consistency.
+ */
+export async function flattenPdfPages(pdfBytes: Uint8Array, scaleFactor = 2.2): Promise<Uint8Array> {
+  if (typeof document === "undefined") return pdfBytes;
+  const doc = await loadPdf(pdfBytes);
+  try {
+    const out = await PDFDocument.create();
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const baseVp = page.getViewport({ scale: 1 });
+      const hiVp = page.getViewport({ scale: scaleFactor });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(hiVp.width);
+      canvas.height = Math.round(hiVp.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, canvas, viewport: hiVp }).promise;
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.94);
+      const b64 = dataUrl.split(",")[1];
+      const imgBytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+      const embedded = await out.embedJpg(imgBytes);
+      const outPage = out.addPage([baseVp.width, baseVp.height]);
+      outPage.drawImage(embedded, { x: 0, y: 0, width: baseVp.width, height: baseVp.height });
+    }
+    return await out.save();
+  } finally {
+    await doc.loadingTask.destroy();
   }
-  return await out.save();
- }finally{await renderer?.loadingTask.destroy()}
 }
 export async function extractPdfText(bytes:Uint8Array,pages?:PageItem[]){const doc=await loadPdf(bytes);try{const texts=[];for(const item of pages||Array.from({length:doc.numPages},(_,index)=>({index,rotation:0}))){const page=await doc.getPage(item.index+1);const text=await page.getTextContent();let value="",lastY:number|undefined;for(const t of text.items){if("str" in t){const y=t.transform[5];if(lastY!==undefined&&Math.abs(lastY-y)>4)value+="\n";value+=t.str+(t.hasEOL?"\n":" ");lastY=y}}texts.push(value.trim())}return texts.join("\n\n")}finally{await doc.loadingTask.destroy()}}
 export async function importWord(file:File){if(/\.txt$/i.test(file.name)){const node=document.createElement("div");node.textContent=await file.text();return node.innerHTML.split(/\r?\n/).map(s=>`<p>${s||"<br>"}</p>`).join("")||"<p><br></p>"}const mammoth=await import("mammoth");const result=await mammoth.convertToHtml({arrayBuffer:await file.arrayBuffer()},{styleMap:["u => u"],ignoreEmptyParagraphs:false});return safeHtml(result.value)||"<p><br></p>"}

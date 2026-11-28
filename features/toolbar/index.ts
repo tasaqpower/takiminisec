@@ -5,3 +5,6 @@ export { DrawControls, type DrawControlsProps } from "./DrawControls";
 export { SignatureControls, type SignatureControlsProps } from "./SignatureControls";
 export { ImageControls, type ImageControlsProps } from "./ImageControls";
 export { PageActionsMenu, type PageActionsMenuProps } from "./PageActionsMenu";
+export { WhiteoutControls, type WhiteoutControlsProps } from "./WhiteoutControls";
+export { ShapeControls, type ShapeControlsProps, type ShapeKind } from "./ShapeControls";
+export { MarkSelectionControls, type MarkSelectionControlsProps } from "./MarkSelectionControls";

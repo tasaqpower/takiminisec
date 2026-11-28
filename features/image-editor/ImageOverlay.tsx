@@ -14,6 +14,7 @@ interface ImageOverlayProps {
   onUpdate: (id: string, updated: Partial<PdfImageItem>) => void;
   onCommit?: (id: string) => void;
   onDragStateChange?: (isDragging: boolean) => void;
+  onContextMenu?: (id: string, e: React.MouseEvent) => void;
   pageWidth: number;
   pageHeight: number;
   baseWidth?: number;
@@ -21,6 +22,8 @@ interface ImageOverlayProps {
   rotation?: number;
   zoom?: number;
   tool?: string;
+  mode?: "all" | "detected" | "edits";
+  containerZIndex?: number;
 }
 
 const HANDLE_SIZE = 10;
@@ -35,23 +38,32 @@ export function ImageOverlay({
   onUpdate,
   onCommit,
   onDragStateChange,
+  onContextMenu,
   pageWidth,
   pageHeight,
   baseWidth,
   baseHeight,
   rotation = 0,
   zoom = 1,
-  tool = "select"
+  tool = "select",
+  mode = "all",
+  containerZIndex = 20
 }: ImageOverlayProps) {
   // Use editedImages if provided, otherwise fallback to images that are modified or selected
-  const activeEdits: PdfImageEdit[] = editedImages.length > 0
-    ? editedImages.filter((img) => !img.deleted)
-    : images.filter((img) => !img.deleted && (img.isModified || !img.isOriginal || img.id === selectedId));
+  const activeEdits: PdfImageEdit[] =
+    mode === "detected"
+      ? []
+      : (editedImages.length > 0
+          ? editedImages.filter((img) => !img.deleted && !img.hidden)
+          : images.filter((img) => !img.deleted && !img.hidden && (img.isModified || !img.isOriginal || img.id === selectedId)));
 
   // Detected images that are not yet being actively edited
-  const activeDetected: PdfDetectedImage[] = detectedImages.filter(
-    (det) => !activeEdits.some((ed) => ed.id === det.id)
-  );
+  const activeDetected: PdfDetectedImage[] =
+    mode === "edits"
+      ? []
+      : detectedImages.filter(
+          (det) => !activeEdits.some((ed) => ed.id === det.id)
+        );
 
   const selectedImage = activeEdits.find((i) => i.id === selectedId) || null;
   const imageElementRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -92,6 +104,7 @@ export function ImageOverlay({
   }, [isDragging]);
 
   useEffect(() => {
+    if (!selectedImage || selectedImage.locked) return;
     const handlePointerMove = (e: PointerEvent) => {
       const state = dragStateRef.current;
       if (!state || !selectedImage) return;
@@ -223,8 +236,9 @@ export function ImageOverlay({
 
   return (
     <div
-      className="absolute top-0 left-0 pointer-events-none z-20"
+      className="absolute top-0 left-0 pointer-events-none"
       style={{
+        zIndex: containerZIndex,
         width: `${pageWidth}px`,
         height: `${pageHeight}px`,
         transform: `scale(${zoom || 1})`,
@@ -289,7 +303,13 @@ export function ImageOverlay({
       {/* 2. Actively edited images with visible <img> (canvas pixels already removed underneath) */}
       {activeEdits.map((img) => {
         const isSelected = img.id === selectedId;
-        const isNonMovable = img.isMovable === false;
+        const isLocked = Boolean(img.locked);
+        const isNonMovable = img.isMovable === false || isLocked;
+        const canInteract = tool === "select";
+        const flipTransform =
+          img.flipH || img.flipV
+            ? `scale(${img.flipH ? -1 : 1}, ${img.flipV ? -1 : 1})`
+            : undefined;
 
         return (
           <div
@@ -301,8 +321,16 @@ export function ImageOverlay({
               else imageElementRefs.current.delete(img.id);
             }}
             onClick={(e) => {
+              if (!canInteract) return;
               e.stopPropagation();
               onSelect(img.id);
+            }}
+            onContextMenu={(e) => {
+              if (!canInteract || !onContextMenu) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onSelect(img.id);
+              onContextMenu(img.id, e);
             }}
             style={{
               position: "absolute",
@@ -312,21 +340,28 @@ export function ImageOverlay({
               height: `${img.h}px`,
               transform: `rotate(${img.rotation || 0}deg)`,
               opacity: img.opacity ?? 1,
-              pointerEvents: "auto",
-              cursor: isNonMovable ? "not-allowed" : isSelected ? "move" : "pointer",
+              pointerEvents: canInteract ? "auto" : "none",
+              cursor: !canInteract ? "default" : isLocked ? "default" : isNonMovable ? "not-allowed" : isSelected ? "move" : "pointer",
               touchAction: "none",
               userSelect: "none"
             }}
             className={`transition-shadow ${
               isSelected
-                ? isNonMovable
+                ? isLocked
+                  ? "ring-2 ring-amber-500/90 ring-offset-1 shadow-md"
+                  : isNonMovable
                   ? "ring-2 ring-amber-500 ring-offset-1 shadow-lg"
                   : "ring-2 ring-indigo-500 ring-offset-1 shadow-lg"
-                : "hover:ring-1 hover:ring-indigo-300"
+                : canInteract
+                ? "hover:ring-1 hover:ring-indigo-300"
+                : ""
             }`}
             onPointerDown={(e) => {
+              if (!canInteract) return;
+              if (e.button === 2) return;
               if (isNonMovable) {
                 e.stopPropagation();
+                onSelect(img.id);
                 return;
               }
               if (!isSelected) {
@@ -359,6 +394,7 @@ export function ImageOverlay({
             <img
               src={img.previewUrl || img.dataUrl}
               alt={img.name || "Görsel"}
+              style={flipTransform ? { transform: flipTransform } : undefined}
               className="w-full h-full object-fill pointer-events-none select-none block"
               draggable={false}
             />
