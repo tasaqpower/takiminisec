@@ -1,8 +1,24 @@
-import { PDFDocument, degrees, rgb, StandardFonts } from "pdf-lib";
+import {
+  PDFDocument,
+  PDFName,
+  PDFDict,
+  PDFArray,
+  PDFStream,
+  decodePDFRawStream,
+  degrees,
+  rgb,
+  StandardFonts,
+  pushGraphicsState,
+  popGraphicsState,
+  setLineWidth,
+  setStrokingRgbColor,
+  setTextRenderingMode,
+  TextRenderingMode,
+} from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import DOMPurify from "dompurify";
 import { removePdfText, applyPdfTextReplacements, type PdfTextReplacement, removePdfImages, type TextRemoval } from "./pdf-text.ts";
-import { fontFile, type PdfFont } from "./pdf-fonts.ts";
+import { fontFile, normalizePdfFontKey, classifyPdfFontFamily, type PdfFont } from "./pdf-fonts.ts";
 
 export type Mark = {
   id: string;
@@ -33,7 +49,93 @@ export type Mark = {
   fontName?: string;
   fontMatchQuality?: string;
   originalText?: string;
+  fontOverridden?: boolean;
 };
+
+type ExtractedPdfFont = {
+  rawName: string;
+  key: string;
+  bytes: Uint8Array;
+  isSubset: boolean;
+};
+
+/**
+ * Extracts embedded TrueType/OpenType (`/FontFile2`) font programs from a loaded `PDFDocument`
+ * so text edits can reuse the document's exact original typeface when all glyphs are present.
+ */
+export function extractEmbeddedPdfFonts(pdfDoc: PDFDocument): Map<string, ExtractedPdfFont> {
+  const result = new Map<string, ExtractedPdfFont>();
+  try {
+    for (const page of pdfDoc.getPages()) {
+      const res = page.node.Resources?.();
+      const fontDict = res?.lookupMaybe?.(PDFName.of("Font"), PDFDict);
+      if (!fontDict) continue;
+      for (const [, val] of fontDict.entries()) {
+        try {
+          const fObj = pdfDoc.context.lookupMaybe(val, PDFDict);
+          if (!fObj) continue;
+          const baseFont = fObj.lookup?.(PDFName.of("BaseFont"))?.toString() || "";
+          const descFonts = fObj.lookupMaybe?.(PDFName.of("DescendantFonts"), PDFArray);
+          let fdObj: PDFDict | undefined = fObj.lookupMaybe?.(PDFName.of("FontDescriptor"), PDFDict);
+          let descBaseFont = "";
+          if (!fdObj && descFonts && descFonts.size() > 0) {
+            const cidFont = pdfDoc.context.lookupMaybe(descFonts.get(0), PDFDict);
+            descBaseFont = cidFont?.lookup?.(PDFName.of("BaseFont"))?.toString() || "";
+            fdObj = cidFont?.lookupMaybe?.(PDFName.of("FontDescriptor"), PDFDict);
+          }
+          const rawName = (descBaseFont || baseFont).replace(/^\//, "");
+          const key = normalizePdfFontKey(rawName);
+          if (!key || !fdObj) continue;
+          const ff2Ref = fdObj.get(PDFName.of("FontFile2"));
+          if (!ff2Ref) continue;
+          const ff2Stream = pdfDoc.context.lookup(ff2Ref);
+          if (!(ff2Stream instanceof PDFStream)) continue;
+          const decoded = decodePDFRawStream(ff2Stream as any).decode();
+          if (!decoded || decoded.length < 256) continue;
+          const isSubset = /^[A-Z]{6}\+/.test(rawName);
+          const prev = result.get(key);
+          // Prefer non-subset or larger font program if the same font name appears multiple times
+          if (!prev || (prev.isSubset && !isSubset) || decoded.length > prev.bytes.length) {
+            result.set(key, { rawName, key, bytes: decoded, isSubset });
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+  return result;
+}
+
+/**
+ * Checks whether an embedded `PDFFont` supports every non-whitespace character in `text`
+ * with valid non-zero and distinct glyph IDs (rejects subset fonts with missing or colliding cmap entries).
+ */
+function embeddedFontSupportsText(font: any, text: string, isSubset: boolean): boolean {
+  try {
+    const fkFont = font?.embedder?.font;
+    if (!fkFont || typeof fkFont.glyphForCodePoint !== "function") return false;
+    const seen = new Map<number, number>();
+    for (const ch of text) {
+      if (/\s/.test(ch)) continue;
+      const cp = ch.codePointAt(0);
+      if (cp === undefined) return false;
+      const glyph = fkFont.glyphForCodePoint(cp);
+      if (!glyph || !glyph.id || glyph.id === 0) return false;
+      if (isSubset) {
+        const prevCp = seen.get(glyph.id);
+        if (prevCp !== undefined && prevCp !== cp) {
+          return false;
+        }
+        seen.set(glyph.id, cp);
+      }
+    }
+    if (typeof font.widthOfTextAtSize === "function") {
+      font.widthOfTextAtSize(text || " ", 12);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function canEncodeWinAnsi(str: string): boolean {
   for (let i = 0; i < str.length; i++) {
@@ -172,7 +274,9 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
           bold: m.bold,
           italic: m.italic,
           color: m.color,
-          bg: (m as any).bg
+          bg: (m as any).bg,
+          angle: m.angle,
+          fontOverridden: m.fontOverridden
         });
       }
     }
@@ -201,29 +305,68 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
    bytes = await removePdfImages(bytes, imageRemovals);
  }
   const src=await PDFDocument.load(bytes),out=await PDFDocument.create();out.registerFontkit(fontkit);
+  const embeddedOrigFontStreams = extractEmbeddedPdfFonts(src);
+  const embeddedOrigFontCache = new Map<string, Awaited<ReturnType<typeof out.embedFont>> | null>();
   const fonts=new Map<string,Awaited<ReturnType<typeof out.embedFont>>>();
+
+  const resolveMarkStyle = (m: Mark) => {
+    const useOrigName = !m.fontOverridden;
+    const origStr = useOrigName ? (m.originalFontName || m.fontName || "") : "";
+    const isBold = Boolean(
+      m.bold !== undefined
+        ? m.bold
+        : (typeof (m as any).fontWeight === "number" && (m as any).fontWeight >= 600) ||
+          /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(origStr)
+    );
+    const isItalic = Boolean(
+      m.italic !== undefined
+        ? m.italic
+        : /italic|oblique|slanted|(?:-|,)it\b/i.test(origStr)
+    );
+    const category = m.fontOverridden
+      ? (m.font || "sans")
+      : (origStr ? classifyPdfFontFamily(origStr) : (m.font || "sans"));
+    const effectiveFontCat = m.fontOverridden ? (m.font || "sans") : (m.font || category);
+    return { isBold, isItalic, origStr, category, effectiveFontCat };
+  };
+
    for(const m of marks.filter(m=>m.kind==="text")){
      if (m.ocrSourceCropDataUrl && !m.ocrTextDirty) {
        continue; // Rendered via PNG crop image
      }
-     const isBold = Boolean(
-       m.bold ||
-       (typeof (m as any).fontWeight === "number" && (m as any).fontWeight >= 600) ||
-       /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(m.originalFontName || "") ||
-       /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(m.fontName || "")
-     );
-     const isItalic = Boolean(
-       m.italic ||
-       /italic|oblique|slanted/i.test(m.originalFontName || "") ||
-       /italic|oblique|slanted/i.test(m.fontName || "")
-     );
+     const { isBold, isItalic, origStr, effectiveFontCat } = resolveMarkStyle(m);
+     const textVal = m.text || "";
+
+     // 1. Try reusing the original PDF's embedded font stream directly when not overridden
+     if (!m.fontOverridden && origStr) {
+       const origKey = normalizePdfFontKey(origStr);
+       const candidate = embeddedOrigFontStreams.get(origKey);
+       if (candidate) {
+         // Prefer our complete static TTFs when the PDF only embedded a subset of the exact same bundled font
+         const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|roboto|couriernew)/.test(origKey);
+         if (!isBundledEquiv) {
+           let cached = embeddedOrigFontCache.get(candidate.key);
+           if (cached === undefined) {
+             try {
+               cached = await out.embedFont(candidate.bytes, { subset: true });
+             } catch {
+               cached = null;
+             }
+             embeddedOrigFontCache.set(candidate.key, cached);
+           }
+           if (cached && embeddedFontSupportsText(cached, textVal, candidate.isSubset)) {
+             fonts.set("ORIG_" + candidate.key, cached);
+             continue;
+           }
+         }
+       }
+     }
 
      const isCourier = Boolean(
-       (m.originalFontName && /courier|couriernew/i.test(m.originalFontName)) ||
-       (m.fontName && /courier|couriernew/i.test(m.fontName)) ||
-       (m.font === "courier" && (!m.originalFontName || /courier|couriernew/i.test(m.originalFontName)))
+       (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "courier") ||
+       (m.font === "courier" && (m.fontOverridden || !origStr))
      );
-     if (isCourier && canEncodeWinAnsi(m.text || "")) {
+     if (isCourier && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
          ? (isItalic ? StandardFonts.CourierBoldOblique : StandardFonts.CourierBold)
          : (isItalic ? StandardFonts.CourierOblique : StandardFonts.Courier);
@@ -234,8 +377,11 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
        continue;
      }
 
-     const isTimes = Boolean(m.originalFontName?.toLowerCase().includes("times") || m.fontName?.toLowerCase().includes("times"));
-     if (isTimes && canEncodeWinAnsi(m.text || "")) {
+     const isTimes = Boolean(
+       (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "serif") ||
+       (m.font === "serif" && m.fontOverridden)
+     );
+     if (isTimes && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
          ? (isItalic ? StandardFonts.TimesRomanBoldItalic : StandardFonts.TimesRomanBold)
          : (isItalic ? StandardFonts.TimesRomanItalic : StandardFonts.TimesRoman);
@@ -245,15 +391,11 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
        }
        continue;
      }
-     const isLiberation = Boolean(
-       m.originalFontName?.toLowerCase().includes("liberation") ||
-       m.fontName?.toLowerCase().includes("liberation")
-     );
+     const isLiberation = Boolean(!m.fontOverridden && origStr.toLowerCase().includes("liberation"));
      const isHelvetica = !isLiberation && Boolean(
-       m.originalFontName?.toLowerCase().includes("helvetica") ||
-       m.fontName?.toLowerCase().includes("helvetica")
+       (!m.fontOverridden && /helvetica/i.test(origStr))
      );
-     if (isHelvetica && canEncodeWinAnsi(m.text || "")) {
+     if (isHelvetica && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
          ? (isItalic ? StandardFonts.HelveticaBoldOblique : StandardFonts.HelveticaBold)
          : (isItalic ? StandardFonts.HelveticaOblique : StandardFonts.Helvetica);
@@ -263,7 +405,7 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
        }
        continue;
      }
-     const file = fontFile(m.font, isBold, isItalic);
+     const file = fontFile(effectiveFontCat, isBold, isItalic);
      if(!fonts.has(file)){
        let fontBuffer: ArrayBuffer | Uint8Array;
        if (typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node))) {
@@ -310,17 +452,8 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
          const a=point(m.x - 2, m.y - 1), b=point(m.x + m.w + 2, m.y + m.h + 1);
          page.drawRectangle({x:Math.min(a[0],b[0]),y:Math.min(a[1],b[1]),width:Math.abs(a[0]-b[0]),height:Math.abs(a[1]-b[1]),color:col(m.bg),opacity:1});
        }
-       const isBold = Boolean(
-         m.bold ||
-         (typeof (m as any).fontWeight === "number" && (m as any).fontWeight >= 600) ||
-         /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(m.originalFontName || "") ||
-         /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(m.fontName || "")
-       );
-       const isItalic = Boolean(
-         m.italic ||
-         /italic|oblique|slanted/i.test(m.originalFontName || "") ||
-         /italic|oblique|slanted/i.test(m.fontName || "")
-       );
+       const { isBold, isItalic, origStr, effectiveFontCat } = resolveMarkStyle(m);
+       const textVal = m.text || "";
 
        const stdHelvName = isBold
          ? (isItalic ? StandardFonts.HelveticaBoldOblique : StandardFonts.HelveticaBold)
@@ -332,33 +465,84 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
          ? (isItalic ? StandardFonts.CourierBoldOblique : StandardFonts.CourierBold)
          : (isItalic ? StandardFonts.CourierOblique : StandardFonts.Courier);
 
-       const isLiberation = Boolean(
-         m.originalFontName?.toLowerCase().includes("liberation") ||
-         m.fontName?.toLowerCase().includes("liberation")
+       const origKey = (!m.fontOverridden && origStr) ? normalizePdfFontKey(origStr) : "";
+       const origCandidate = origKey ? embeddedOrigFontStreams.get(origKey) : undefined;
+       const cachedOrigFont = origCandidate ? embeddedOrigFontCache.get(origCandidate.key) : null;
+       const useOrigFont = Boolean(
+         !m.fontOverridden &&
+         origCandidate &&
+         cachedOrigFont &&
+         fonts.has("ORIG_" + origCandidate.key) &&
+         embeddedFontSupportsText(cachedOrigFont, textVal, origCandidate.isSubset)
        );
-       const isTimes = Boolean(m.originalFontName?.toLowerCase().includes("times") || m.fontName?.toLowerCase().includes("times"));
+
        const isCourier = Boolean(
-        (m.originalFontName && /courier|couriernew/i.test(m.originalFontName)) ||
-        (m.fontName && /courier|couriernew/i.test(m.fontName)) ||
-        (m.font === "courier" && (!m.originalFontName || /courier|couriernew/i.test(m.originalFontName)))
-      );
-       const isHelv = !isLiberation && Boolean(
-         m.originalFontName?.toLowerCase().includes("helvetica") ||
-         m.fontName?.toLowerCase().includes("helvetica")
+         (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "courier") ||
+         (m.font === "courier" && (m.fontOverridden || !origStr))
        );
+       const isTimes = Boolean(
+         (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "serif") ||
+         (m.font === "serif" && m.fontOverridden)
+       );
+       const isLiberation = Boolean(!m.fontOverridden && origStr.toLowerCase().includes("liberation"));
+       const isHelv = !isLiberation && Boolean(!m.fontOverridden && /helvetica/i.test(origStr));
 
-       const isTimesAllowed = isTimes && canEncodeWinAnsi(m.text || "");
-       const isCourierAllowed = isCourier && canEncodeWinAnsi(m.text || "");
-       const isHelvAllowed = isHelv && canEncodeWinAnsi(m.text || "");
+       const isTimesAllowed = isTimes && canEncodeWinAnsi(textVal);
+       const isCourierAllowed = isCourier && canEncodeWinAnsi(textVal);
+       const isHelvAllowed = isHelv && canEncodeWinAnsi(textVal);
 
-       const fontObj = isCourierAllowed && fonts.has("Courier_" + stdCourierName)
-         ? fonts.get("Courier_" + stdCourierName)!
-         : (isTimesAllowed && fonts.has("Times_" + stdTimesName)
-           ? fonts.get("Times_" + stdTimesName)!
-           : (isHelvAllowed && fonts.has("Helvetica_" + stdHelvName)
-             ? fonts.get("Helvetica_" + stdHelvName)!
-             : fonts.get(fontFile(m.font, isBold, isItalic))!));
-       const [x,y]=point(m.x,m.y+m.size);page.drawText(m.text||"",{x,y,size:m.size/unit,font:fontObj,color:col(m.color),rotate:degrees(originalRotation-(m.angle||0)),lineHeight:m.size*1.25/unit})}
+       let fontObj: Awaited<ReturnType<typeof out.embedFont>>;
+       let needsObliqueItalic = false;
+       let needsSyntheticBold = false;
+       if (useOrigFont && origCandidate) {
+         fontObj = fonts.get("ORIG_" + origCandidate.key)!;
+       } else if (isCourierAllowed && fonts.has("Courier_" + stdCourierName)) {
+         fontObj = fonts.get("Courier_" + stdCourierName)!;
+       } else if (isTimesAllowed && fonts.has("Times_" + stdTimesName)) {
+         fontObj = fonts.get("Times_" + stdTimesName)!;
+       } else if (isHelvAllowed && fonts.has("Helvetica_" + stdHelvName)) {
+         fontObj = fonts.get("Helvetica_" + stdHelvName)!;
+       } else {
+         const file = fontFile(effectiveFontCat, isBold, isItalic);
+         fontObj = fonts.get(file)!;
+         // CourierNew and Lora lack separate Italic/Bold TTF files in /fonts: simulate cleanly
+         if (isItalic && (effectiveFontCat === "courier" || effectiveFontCat === "serif")) {
+           needsObliqueItalic = true;
+         }
+         if (isBold && effectiveFontCat === "serif") {
+           needsSyntheticBold = true;
+         }
+       }
+       const [x,y]=point(m.x,m.y+m.size);
+       const drawOpts: any = {
+         x,
+         y,
+         size: m.size / unit,
+         font: fontObj,
+         color: col(m.color),
+         rotate: degrees(originalRotation - (m.angle || 0)),
+         lineHeight: m.size * 1.25 / unit,
+       };
+       if (needsObliqueItalic) {
+         drawOpts.ySkew = degrees(12);
+       }
+       if (needsSyntheticBold) {
+         const nCol = parseInt((m.color || "#000000").replace("#", ""), 16);
+         const cr = ((nCol >> 16) & 255) / 255;
+         const cg = ((nCol >> 8) & 255) / 255;
+         const cb = (nCol & 255) / 255;
+         page.pushOperators(
+           pushGraphicsState(),
+           setTextRenderingMode(TextRenderingMode.FillAndOutline),
+           setLineWidth(Math.max(0.2, (m.size / unit) * 0.032)),
+           setStrokingRgbColor(cr, cg, cb)
+         );
+         page.drawText(textVal, drawOpts);
+         page.pushOperators(popGraphicsState());
+       } else {
+         page.drawText(textVal, drawOpts);
+       }
+      }
       if(m.kind==="highlight"){
         const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
         page.drawRectangle({

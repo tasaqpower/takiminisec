@@ -16,7 +16,7 @@ import {
   type SearchMatch,
   type SearchOptions
 } from "./searchEngine";
-import { isFontCharacterSupported, canEncodeWinAnsi } from "@/lib/documents";
+import { canEncodeWinAnsi } from "@/lib/documents";
 import { calculateSubstringGlyphMetricsSync } from "@/lib/pdf-text";
 import { toast } from "sonner";
 
@@ -30,6 +30,26 @@ interface FindReplaceBarProps {
   onReplace?: (payload: { updatedMarks: any[]; newMarks: any[]; newRemovals: any[] }) => void;
   currentPage: number;
   onNavigatePage: (pageIndex: number) => void;
+}
+
+function doesReplacementFitInWidth(replacement: string, fontFamily: string, isBold: boolean, fontSize: number, maxWidth: number): boolean {
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    try {
+      const ctx = document.createElement("canvas").getContext("2d");
+      if (ctx) {
+        const fam = fontFamily === "courier"
+          ? "'Courier New', Courier, monospace"
+          : fontFamily === "serif"
+          ? "Lora, Georgia, serif"
+          : fontFamily === "roboto"
+          ? "Roboto, Arial, sans-serif"
+          : "Liberation Sans, Helvetica, Arial, sans-serif";
+        ctx.font = `${isBold ? "bold " : ""}${fontSize}px ${fam}`;
+        return ctx.measureText(replacement).width <= maxWidth + 1.5;
+      }
+    } catch {}
+  }
+  return false;
 }
 
 function computeFontMatchQuality(
@@ -177,13 +197,6 @@ export function FindReplaceBar({
     if (currentMatch.editableText) {
       const et = currentMatch.editableText;
       const isOcr = Boolean((et as any).isOcr || et.id.startsWith("ocr-"));
-      if (!allowApproximateFont) {
-        const support = isFontCharacterSupported(replacement, et.originalFontName || et.fontName, isOcr);
-        if (!support.supported) {
-          toast.error(`Bu karakter mevcut yazı tipiyle yazılamıyor ("${replacement}" içerisindeki '${support.unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor). Yaklaşık font kullanmak isterseniz "Kaynak font desteklemiyorsa yaklaşık fonta izin ver" seçeneğini aktif ediniz.`);
-          return;
-        }
-      }
       const newText = replaceMatchInText(
         et.text,
         currentMatch.matchStart,
@@ -195,7 +208,7 @@ export function FindReplaceBar({
       let markY = et.y;
       let markW = Math.max(10, et.w);
       let markText = newText;
-      let markSize = Math.round((et.size || 12) * 10) / 10;
+      let markSize = Math.round((et.size || 12) * 100) / 100;
       let fontVal = et.fontFamily === 'serif' ? 'serif' : et.fontFamily === 'courier' ? 'courier' : et.fontFamily === 'roboto' ? 'roboto' : 'sans';
       let isItemBold = Boolean(et.bold || et.originalFontName?.toLowerCase().includes("bold") || et.fontName?.toLowerCase().includes("bold"));
       let isItemItalic = Boolean(et.italic || et.originalFontName?.toLowerCase().includes("italic") || et.originalFontName?.toLowerCase().includes("oblique"));
@@ -204,26 +217,30 @@ export function FindReplaceBar({
       let fontMatchQuality = computeFontMatchQuality(markFontName, fontVal, newText, isOcr);
       const additionalMarks: any[] = [];
 
-      // Surgical Substring Replacement for Vector PDFs:
+      // Surgical Substring Replacement for Vector PDFs (only when suffix doesn't collide):
       if (!isOcr && (currentMatch.matchStart > 0 || currentMatch.matchLength < et.text.length)) {
+        const hasSuffix = (currentMatch.matchStart + currentMatch.matchLength) < et.text.length;
         const metrics = calculateSubstringGlyphMetricsSync(
           et,
           currentMatch.matchStart,
           currentMatch.matchLength,
           replacement
         );
-        removalQuad = metrics.targetQuad;
-        markX = metrics.startX;
-        markY = metrics.startY;
-        markW = metrics.width;
-        markText = replacement;
-        markSize = Math.round(metrics.fontSize * 10) / 10;
-        fontVal = metrics.fontFamily;
-        isItemBold = metrics.isBold;
-        isItemItalic = metrics.isItalic;
-        markColor = metrics.color;
-        markFontName = metrics.originalFontName;
-        fontMatchQuality = computeFontMatchQuality(metrics.originalFontName, metrics.fontFamily, replacement, false);
+        const fitsBeforeSuffix = !hasSuffix || doesReplacementFitInWidth(replacement, metrics.fontFamily, metrics.isBold, metrics.fontSize, metrics.width);
+        if (fitsBeforeSuffix) {
+          removalQuad = metrics.targetQuad;
+          markX = metrics.startX;
+          markY = metrics.startY;
+          markW = metrics.width;
+          markText = replacement;
+          markSize = Math.round(metrics.fontSize * 100) / 100;
+          fontVal = metrics.fontFamily;
+          isItemBold = metrics.isBold;
+          isItemItalic = metrics.isItalic;
+          markColor = metrics.color;
+          markFontName = metrics.originalFontName;
+          fontMatchQuality = computeFontMatchQuality(metrics.originalFontName, metrics.fontFamily, replacement, false);
+        }
       } else if (isOcr) {
         const origBounds = (et as any).ocrOriginalBounds || { x: et.x, y: et.y, w: et.w, h: et.h };
         const labelMatch = et.text.match(/^([A-Za-zÇĞİÖŞÜçğıöşü0-9_\-\.]+\s*:\s*)/);
@@ -298,13 +315,6 @@ export function FindReplaceBar({
       const items = currentMatch.splitEditableTexts;
       const first = items[0];
       const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
-      if (!allowApproximateFont) {
-        const support = isFontCharacterSupported(replacement, first.originalFontName || first.fontName, isOcr);
-        if (!support.supported) {
-          toast.error(`Bu karakter mevcut yazı tipiyle yazılamıyor ("${replacement}" içerisindeki '${support.unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor). Yaklaşık font kullanmak isterseniz "Kaynak font desteklemiyorsa yaklaşık fonta izin ver" seçeneğini aktif ediniz.`);
-          return;
-        }
-      }
       const removals = items.map((et: any) => ({ id: et.id, page: et.page, quad: et.quad }));
       const isItemBold = Boolean(first.bold || first.originalFontName?.toLowerCase().includes("bold") || first.fontName?.toLowerCase().includes("bold"));
       const isItemItalic = Boolean(first.italic || first.originalFontName?.toLowerCase().includes("italic") || first.originalFontName?.toLowerCase().includes("oblique"));
@@ -318,7 +328,7 @@ export function FindReplaceBar({
         x: currentMatch.bounds?.x ?? first.x,
         y: currentMatch.bounds?.y ?? first.y,
         text: replacement,
-        size: Math.round((first.size || 12) * 10) / 10,
+        size: Math.round((first.size || 12) * 100) / 100,
         font: fontVal,
         color: first.color || "#1e293b",
         bold: isItemBold,
@@ -365,28 +375,6 @@ export function FindReplaceBar({
       }
     }
 
-    if (!allowApproximateFont) {
-      for (const [, hitList] of byOrig.entries()) {
-        const et = hitList[0].editableText;
-        const isOcr = Boolean((et as any).isOcr || et.id.startsWith("ocr-"));
-        const support = isFontCharacterSupported(replacement, et.originalFontName || et.fontName, isOcr);
-        if (!support.supported) {
-          toast.error(`Bu karakter mevcut yazı tipiyle yazılamıyor ("${replacement}" içerisindeki '${support.unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor). Yaklaşık font kullanmak isterseniz "Kaynak font desteklemiyorsa yaklaşık fonta izin ver" seçeneğini aktif ediniz.`);
-          return;
-        }
-      }
-      for (const sm of splitMatches) {
-        if (!sm.splitEditableTexts || sm.splitEditableTexts.length === 0) continue;
-        const first = sm.splitEditableTexts[0];
-        const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
-        const support = isFontCharacterSupported(replacement, first.originalFontName || first.fontName, isOcr);
-        if (!support.supported) {
-          toast.error(`Bu karakter mevcut yazı tipiyle yazılamıyor ("${replacement}" içerisindeki '${support.unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor). Yaklaşık font kullanmak isterseniz "Kaynak font desteklemiyorsa yaklaşık fonta izin ver" seçeneğini aktif ediniz.`);
-          return;
-        }
-      }
-    }
-
     // 1. Process marks
     for (const [mId, hitList] of byMark.entries()) {
       const idx = updatedMarks.findIndex((m) => m.id === mId);
@@ -407,59 +395,72 @@ export function FindReplaceBar({
       const isOcr = Boolean((et as any).isOcr || et.id.startsWith("ocr-"));
 
       if (!isOcr) {
-        // Vector PDF: perform surgical replacement per match
-        for (const h of hitList) {
+        const single = hitList.length === 1 ? hitList[0] : null;
+        const singleIsSubstring = Boolean(single && (single.matchStart > 0 || single.matchLength < et.text.length));
+        const singleHasSuffix = Boolean(single && (single.matchStart + single.matchLength) < et.text.length);
+        const singleMetrics = singleIsSubstring && single
+          ? calculateSubstringGlyphMetricsSync(et, single.matchStart, single.matchLength, replacement)
+          : null;
+        const canUseSurgical = Boolean(
+          singleMetrics &&
+          (!singleHasSuffix || doesReplacementFitInWidth(replacement, singleMetrics.fontFamily, singleMetrics.isBold, singleMetrics.fontSize, singleMetrics.width))
+        );
+
+        if (canUseSurgical && single && singleMetrics) {
           count++;
-          const isSubstring = h.matchStart > 0 || h.matchLength < et.text.length;
-          if (isSubstring) {
-            const metrics = calculateSubstringGlyphMetricsSync(et, h.matchStart, h.matchLength, replacement);
-            newRemovals.push({
-              id: `${et.id}-sub-${h.matchStart}`,
-              page: et.page,
-              quad: metrics.targetQuad
-            });
-            newMarks.push({
-              id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              kind: "text",
-              page: et.page,
-              x: metrics.startX,
-              y: metrics.startY,
-              text: replacement,
-              size: Math.round(metrics.fontSize * 10) / 10,
-              font: metrics.fontFamily,
-              color: metrics.color,
-              bold: metrics.isBold,
-              italic: metrics.isItalic,
-              angle: et.angle || 0,
-              originalFontName: metrics.originalFontName,
-              fontMatchQuality: computeFontMatchQuality(metrics.originalFontName, metrics.fontFamily, replacement, false),
-              sourceId: et.id
-            });
-          } else {
-            // Full item match
-            const isItemBold = Boolean(et.bold || et.originalFontName?.toLowerCase().includes("bold") || et.fontName?.toLowerCase().includes("bold"));
-            const isItemItalic = Boolean(et.italic || et.originalFontName?.toLowerCase().includes("italic") || et.originalFontName?.toLowerCase().includes("oblique"));
-            const fontVal = et.fontFamily === 'serif' ? 'serif' : et.fontFamily === 'courier' ? 'courier' : et.fontFamily === 'roboto' ? 'roboto' : 'sans';
-            newRemovals.push({ id: et.id, page: et.page, quad: et.quad });
-            newMarks.push({
-              id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              kind: "text",
-              page: et.page,
-              x: et.x,
-              y: et.y,
-              text: replacement,
-              originalText: et.text,
-              size: Math.round((et.size || 12) * 10) / 10,
-              font: fontVal,
-              color: et.color || "#1e293b",
-              bold: isItemBold,
-              italic: isItemItalic,
-              angle: et.angle || 0,
-              originalFontName: et.originalFontName || et.fontName,
-              fontMatchQuality: computeFontMatchQuality(et.originalFontName || et.fontName, fontVal, replacement, false),
-              sourceId: et.id
-            });
+          newRemovals.push({
+            id: et.id,
+            page: et.page,
+            quad: singleMetrics.targetQuad
+          });
+          newMarks.push({
+            id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: "text",
+            page: et.page,
+            x: singleMetrics.startX,
+            y: singleMetrics.startY,
+            text: replacement,
+            originalText: et.text,
+            size: Math.round(singleMetrics.fontSize * 100) / 100,
+            font: singleMetrics.fontFamily,
+            color: singleMetrics.color,
+            bold: singleMetrics.isBold,
+            italic: singleMetrics.isItalic,
+            angle: et.angle || 0,
+            originalFontName: singleMetrics.originalFontName,
+            fontMatchQuality: computeFontMatchQuality(singleMetrics.originalFontName, singleMetrics.fontFamily, replacement, false),
+            sourceId: et.id
+          });
+        } else {
+          // Full item replacement (also merges multiple hits on the same line cleanly!)
+          let text = et.text;
+          const sortedHits = [...hitList].sort((a, b) => b.matchStart - a.matchStart);
+          for (const h of sortedHits) {
+            text = replaceMatchInText(text, h.matchStart, h.matchLength, replacement);
+            count++;
           }
+          const isItemBold = Boolean(et.bold || et.originalFontName?.toLowerCase().includes("bold") || et.fontName?.toLowerCase().includes("bold"));
+          const isItemItalic = Boolean(et.italic || et.originalFontName?.toLowerCase().includes("italic") || et.originalFontName?.toLowerCase().includes("oblique"));
+          const fontVal = et.fontFamily === 'serif' ? 'serif' : et.fontFamily === 'courier' ? 'courier' : et.fontFamily === 'roboto' ? 'roboto' : 'sans';
+          newRemovals.push({ id: et.id, page: et.page, quad: et.quad });
+          newMarks.push({
+            id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            kind: "text",
+            page: et.page,
+            x: et.x,
+            y: et.y,
+            text,
+            originalText: et.text,
+            size: Math.round((et.size || 12) * 100) / 100,
+            font: fontVal,
+            color: et.color || "#1e293b",
+            bold: isItemBold,
+            italic: isItemItalic,
+            angle: et.angle || 0,
+            originalFontName: et.originalFontName || et.fontName,
+            fontMatchQuality: computeFontMatchQuality(et.originalFontName || et.fontName, fontVal, text, false),
+            sourceId: et.id
+          });
         }
       } else {
         // OCR branch

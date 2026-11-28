@@ -53,9 +53,11 @@ import {
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { toast } from "sonner";
+import { PDFDocument } from "pdf-lib";
 import {
   download,
   exportPdf,
+  extractEmbeddedPdfFonts,
   extractPdfText,
   imagePdf,
   importWord,
@@ -66,12 +68,11 @@ import {
   wordDocx,
   wordPdf,
   canEncodeWinAnsi,
-  isFontCharacterSupported,
   type Mark,
   type PageItem
 } from "@/lib/documents";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
-import { PDF_FONTS, pdfFont, type PdfFont } from "@/lib/pdf-fonts";
+import { PDF_FONTS, pdfFont, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
 import { useAutosave } from "@/features/autosave/useAutosave";
 import { AutosaveIndicator } from "@/features/autosave/AutosaveIndicator";
 import type { FormaDraft } from "@/features/autosave/db";
@@ -133,7 +134,7 @@ function getMeasureContext(): CanvasRenderingContext2D | null {
   return measureCanvasCtx;
 }
 
-function getTextDimensions(m: Mark) {
+function getTextDimensions(m: Mark, previewFontMap?: Map<string, string>) {
   if (m.ocrSourceCropDataUrl && !m.ocrTextDirty && m.w && m.h) {
     return { w: m.w, h: m.h };
   }
@@ -145,7 +146,10 @@ function getTextDimensions(m: Mark) {
   if (ctx) {
     const fontStyle = m.italic ? "italic " : "";
     const fontWeight = m.bold ? "bold " : "normal ";
-    const family = m.font === "serif" ? "'Times New Roman', Georgia, serif" : (m.font === "courier" ? "'Courier New', Courier, monospace" : "sans-serif");
+    const regFam = (!m.fontOverridden && m.originalFontName && previewFontMap)
+      ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
+      : undefined;
+    const family = resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFam);
     ctx.font = `${fontStyle}${fontWeight}${m.size}px ${family}`;
     let maxW = 0;
     for (const l of lines) {
@@ -585,7 +589,46 @@ export default function Workspace({
   }, [pdf, dimensions, ocrItemsByPage, active]);
   const [viewPdf, setViewPdf] = useState<any>(null);
   const [previewError, setPreviewError] = useState("");
+  const [previewFontMap, setPreviewFontMap] = useState<Map<string, string>>(new Map());
+  const previewFontMapRef = useRef<Map<string, string>>(new Map());
+  previewFontMapRef.current = previewFontMap;
   const cleanCache = useRef(new WeakMap<TextRemoval[], { source: Uint8Array; result: Uint8Array }>());
+
+  // Register non-subset embedded PDF TrueType fonts as live browser FontFaces so preview matches the PDF
+  useEffect(() => {
+    if (!bytes || kind !== "pdf") {
+      setPreviewFontMap(new Map());
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const doc = await PDFDocument.load(bytes);
+        const extracted = extractEmbeddedPdfFonts(doc);
+        const nextMap = new Map<string, string>();
+        for (const [key, entry] of extracted.entries()) {
+          if (entry.isSubset) continue;
+          const faceName = `FormaPdf_${key}`;
+          try {
+            if (typeof FontFace !== "undefined" && document?.fonts) {
+              const face = new FontFace(faceName, entry.bytes.slice());
+              await face.load();
+              if (!cancelled) {
+                document.fonts.add(face);
+                nextMap.set(key, faceName);
+              }
+            }
+          } catch {}
+        }
+        if (!cancelled) {
+          setPreviewFontMap(nextMap);
+        }
+      } catch {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bytes, kind]);
   const stateRef = useRef(state);
   stateRef.current = state;
   const selectedRef = useRef(selected);
@@ -1519,20 +1562,28 @@ export default function Workspace({
     // Whole item is targeted: remove entire original item quad to prevent prefix duplication ("Name: Name:")
     let removalQuad = item.quad;
 
-    const isUnicodeApprox = updates.text !== undefined && !canEncodeWinAnsi(updates.text);
+    const origNameLower = (item.originalFontName || item.fontName || "").toLowerCase();
+    const hasNativeUnicodeFont = Boolean(
+      origNameLower.includes("liberation") ||
+      origNameLower.includes("roboto") ||
+      origNameLower.includes("lora") ||
+      origNameLower.includes("couriernew") ||
+      (item.originalFontName && previewFontMapRef.current.has(normalizePdfFontKey(item.originalFontName)))
+    );
+    const isUnicodeApprox = updates.text !== undefined && !canEncodeWinAnsi(updates.text) && !hasNativeUnicodeFont;
     // Taranmış PDF'de gerçek font bilgisi bulunmadığından daima "görsel eşleştirme" olarak adlandır
     const fontQuality = isOcr ? "görsel eşleştirme" : (isUnicodeApprox ? "yaklaşık eşleşme" : "aynı font korundu");
     const isItemBold = Boolean(
       item.bold ||
       (typeof item.fontWeight === "number" && item.fontWeight >= 600) ||
       (typeof item.fontWeight === "string" && /bold|700|800|900/i.test(item.fontWeight)) ||
-      /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(item.originalFontName || "") ||
-      /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(item.fontName || "")
+      /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(item.originalFontName || "") ||
+      /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(item.fontName || "")
     );
     const isItemItalic = Boolean(
       item.italic ||
-      /italic|oblique|slanted/i.test(item.originalFontName || "") ||
-      /italic|oblique|slanted/i.test(item.fontName || "")
+      /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "") ||
+      /italic|oblique|slanted|(?:-|,)it\b/i.test(item.fontName || "")
     );
 
     const rawTargetText = updates.text !== undefined ? updates.text : item.text;
@@ -1542,7 +1593,7 @@ export default function Workspace({
     let surgicalMarkY = item.y;
     let surgicalMarkW = item.w;
     let surgicalMarkText = rawTargetText;
-    let surgicalFontSize = Math.round(item.size * 10) / 10;
+    let surgicalFontSize = Math.round(item.size * 100) / 100;
     let surgicalFont: PdfFont = fontVal;
     let surgicalBold = isItemBold;
     let surgicalItalic = isItemItalic;
@@ -1583,18 +1634,40 @@ export default function Workspace({
 
       if ((prefixLen > 0 || suffixLen > 0) && matchLength > 0) {
         const metrics = calculateSubstringGlyphMetricsSync(item, matchStart, matchLength, replacement);
-        removalQuad = metrics.targetQuad;
-        surgicalMarkX = metrics.startX;
-        surgicalMarkY = metrics.startY;
-        surgicalMarkW = metrics.width;
-        surgicalMarkText = replacement;
-        surgicalFontSize = Math.round(metrics.fontSize * 10) / 10;
-        surgicalFont = metrics.fontFamily;
-        surgicalBold = metrics.isBold;
-        surgicalItalic = metrics.isItalic;
-        surgicalColor = metrics.color;
-        surgicalOriginalFontName = metrics.originalFontName;
-        isSurgical = true;
+        // Only apply substring-only replacement when editing the end of the line (no suffix to collide with)
+        // or when the replacement fits comfortably inside the original substring width!
+        let fitsBeforeSuffix = suffixLen === 0;
+        if (!fitsBeforeSuffix) {
+          let estNewW = (replacement.length / Math.max(1, matchLength)) * metrics.width;
+          if (typeof document !== "undefined" && typeof document.createElement === "function") {
+            try {
+              const mc = document.createElement("canvas").getContext("2d");
+              if (mc) {
+                const regFam = metrics.originalFontName
+                  ? previewFontMapRef.current.get(normalizePdfFontKey(metrics.originalFontName))
+                  : undefined;
+                const fam = resolvePreviewCssFontFamily(metrics.fontFamily, metrics.originalFontName, false, regFam);
+                mc.font = `${metrics.isItalic ? "italic " : ""}${metrics.isBold ? "bold " : ""}${metrics.fontSize}px ${fam}`;
+                estNewW = mc.measureText(replacement).width || estNewW;
+              }
+            } catch {}
+          }
+          fitsBeforeSuffix = estNewW <= metrics.width + 1.5;
+        }
+        if (fitsBeforeSuffix) {
+          removalQuad = metrics.targetQuad;
+          surgicalMarkX = metrics.startX;
+          surgicalMarkY = metrics.startY;
+          surgicalMarkW = metrics.width;
+          surgicalMarkText = replacement;
+          surgicalFontSize = Math.round(metrics.fontSize * 100) / 100;
+          surgicalFont = metrics.fontFamily;
+          surgicalBold = metrics.isBold;
+          surgicalItalic = metrics.isItalic;
+          surgicalColor = metrics.color;
+          surgicalOriginalFontName = metrics.originalFontName;
+          isSurgical = true;
+        }
       }
     }
 
@@ -1650,7 +1723,7 @@ export default function Workspace({
     const markW = isSurgical ? surgicalMarkW : (isOcr && preservedPrefix ? Math.max(10, item.w - prefixWidth) : Math.max(10, item.w));
     const markText = isSurgical ? surgicalMarkText : (isOcr && preservedPrefix ? effectiveTargetText : rawTargetText);
     const markY = isSurgical ? surgicalMarkY : (isOcr ? (origBounds.y + origBounds.h - item.size) : item.y);
-    const markSize = isSurgical ? surgicalFontSize : (updates.size ?? Math.round(item.size * 10) / 10);
+    const markSize = isSurgical ? surgicalFontSize : (updates.size ?? (Math.round(item.size * 100) / 100));
     const markFont = isSurgical ? surgicalFont : (updates.font ?? fontVal);
     const markBold = isSurgical ? surgicalBold : (updates.bold ?? isItemBold);
     const markItalic = isSurgical ? surgicalItalic : (updates.italic ?? isItemItalic);
@@ -1681,6 +1754,7 @@ export default function Workspace({
           font: updates.font ?? existing.font ?? markFont,
           color: updates.color ?? existing.color ?? markColor,
           originalFontName: existing.originalFontName || markOrigFontName,
+          fontOverridden: existing.fontOverridden || Boolean(updates.font),
           fontMatchQuality: fontQuality,
           ocrTextDirty: isTextDirty,
           originalText: (existing as any).originalText || item.text,
@@ -1705,6 +1779,7 @@ export default function Workspace({
           ocrTextDirty: isTextDirty,
           ocrBackgroundColor: item.ocrBackgroundColor || "#f8f6f0",
           originalFontName: markOrigFontName,
+          fontOverridden: Boolean(updates.font),
           fontMatchQuality: fontQuality,
           originalText: item.text,
           ...updates,
@@ -1780,7 +1855,7 @@ export default function Workspace({
   function finishInlineEditOriginal() {
     const orig = editingOriginalRef.current || editingOriginal;
     const domVal = inlineTextareaRef.current?.value;
-    const draftText = (domVal !== undefined && domVal !== "") ? domVal : editingOriginalDraftText;
+    const draftText = domVal !== undefined ? domVal : editingOriginalDraftText;
     const isDirty = Boolean((editingOriginalDirty || (domVal !== undefined && orig && domVal !== orig.text)) && orig && draftText !== orig.text);
 
     editingOriginalRef.current = null;
@@ -1795,10 +1870,8 @@ export default function Workspace({
       return;
     }
 
-    const isOcr = Boolean((orig as any).isOcr || orig.id.startsWith("ocr-"));
-    const charSupport = isFontCharacterSupported(draftText, orig.originalFontName || orig.fontName, isOcr);
-    if (!charSupport.supported) {
-      toast.error(`Bu karakter mevcut yazı tipiyle yazılamıyor ("${draftText}" içerisindeki '${charSupport.unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor)`);
+    if (!draftText.trim()) {
+      deleteOriginal(orig);
       return;
     }
 
@@ -1974,11 +2047,16 @@ export default function Workspace({
   }
 
   function updateActiveFormat(updates: Partial<Mark>) {
+    const withOverride: Partial<Mark> = updates.font !== undefined
+      ? { ...updates, fontOverridden: true }
+      : updates;
     if (editingOriginal) {
+      const sizeDelta = withOverride.size !== undefined ? (editingOriginal.size - withOverride.size) : 0;
       const mark = convertOriginalToMark(editingOriginal, {
         text: editingOriginalDraftText,
         ocrTextDirty: true,
-        ...updates
+        ...withOverride,
+        ...(sizeDelta !== 0 ? { y: editingOriginal.y + sizeDelta } : {}),
       }, false);
       setEditingOriginal(null);
       setEditingId(null);
@@ -1986,14 +2064,30 @@ export default function Workspace({
       return;
     }
     if (selectedOriginal) {
-      convertOriginalToMark(selectedOriginal, { ...updates, ocrTextDirty: true }, false);
+      const sizeDelta = withOverride.size !== undefined ? (selectedOriginal.size - withOverride.size) : 0;
+      convertOriginalToMark(selectedOriginal, {
+        ...withOverride,
+        ocrTextDirty: true,
+        ...(sizeDelta !== 0 ? { y: selectedOriginal.y + sizeDelta } : {}),
+      }, false);
       return;
     }
     if (selected) {
       const cur = stateRef.current;
       change({
         ...cur,
-        marks: cur.marks.map(m => (m.id === selected ? { ...m, ...updates, ocrTextDirty: true } : m))
+        marks: cur.marks.map(m => {
+          if (m.id !== selected) return m;
+          const sizeDelta = (withOverride.size !== undefined && withOverride.y === undefined)
+            ? (m.size - withOverride.size)
+            : 0;
+          return {
+            ...m,
+            ...withOverride,
+            ...(sizeDelta !== 0 ? { y: m.y + sizeDelta } : {}),
+            ocrTextDirty: true,
+          };
+        })
       });
     } else {
       if (updates.text !== undefined) setText(updates.text);
@@ -2659,8 +2753,12 @@ export default function Workspace({
     const isSelected = selected === m.id;
     const isEditing = editingId === m.id;
     const isText = m.kind === "text";
-    const box = isText ? getTextDimensions(m) : { w: m.w, h: m.h };
+    const box = isText ? getTextDimensions(m, previewFontMap) : { w: m.w, h: m.h };
     const isCover = Boolean(m.sourceId?.startsWith("cover-"));
+    const regFace = (!m.fontOverridden && m.originalFontName)
+      ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
+      : undefined;
+    const markFontFamily = resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFace);
 
     return (
       <g
@@ -2708,7 +2806,7 @@ export default function Workspace({
                   width: `${Math.max(box.w + 30, 120)}px`,
                   minHeight: `${box.h + 4}px`,
                   fontSize: `${m.size}px`,
-                  fontFamily: pdfFont(m.font).family,
+                  fontFamily: markFontFamily,
                   fontWeight: m.bold ? 700 : 400,
                   fontStyle: m.italic ? "italic" : "normal",
                   color: m.color,
@@ -2758,7 +2856,7 @@ export default function Workspace({
                   textAnchor={m.align === "center" ? "middle" : m.align === "right" ? "end" : "start"}
                   y={m.y + m.size}
                   fontSize={m.size}
-                  fontFamily={pdfFont(m.font).family}
+                  fontFamily={markFontFamily}
                   fontWeight={m.bold ? 700 : 400}
                   fontStyle={m.italic ? "italic" : "normal"}
                   fill={m.color}
@@ -2851,10 +2949,11 @@ export default function Workspace({
         y: selectedOriginal.y,
         w: selectedOriginal.w,
         h: selectedOriginal.h,
-        size: Math.round(selectedOriginal.size * 10) / 10,
+        size: Math.round(selectedOriginal.size * 100) / 100,
         color: selectedOriginal.color || "#222222",
         text: selectedOriginal.text,
         font: selectedOriginal.fontFamily === "serif" ? "serif" : selectedOriginal.fontFamily === "courier" ? "courier" : selectedOriginal.fontFamily === "roboto" ? "roboto" : "sans",
+        originalFontName: selectedOriginal.originalFontName || selectedOriginal.fontName,
         bold: Boolean(selectedOriginal.bold),
         italic: Boolean(selectedOriginal.italic),
         angle: selectedOriginal.angle
@@ -3249,9 +3348,14 @@ export default function Workspace({
                                         width: `${Math.max(box.w + 30, 120)}px`,
                                         minHeight: `${box.h + 4}px`,
                                         fontSize: `${item.size}px`,
-                                        fontFamily: pdfFont(item.fontFamily as any).family,
-                                        fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
-                                        fontStyle: (item.italic || /italic|oblique|slanted/i.test(item.originalFontName || "")) ? "italic" : "normal",
+                                        fontFamily: resolvePreviewCssFontFamily(
+                                          item.fontFamily as PdfFont,
+                                          item.originalFontName || item.fontName,
+                                          false,
+                                          previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
+                                        ),
+                                        fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
+                                        fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
                                         color: item.color || "#000000",
                                         lineHeight: 1.25,
                                         caretColor: "#6552df",
