@@ -43,7 +43,7 @@ export function DrawControls({
   return (
     <div className="flex items-center gap-2.5 shrink-0 animate-in fade-in duration-100">
       {/* Pen / Eraser Mode Toggle */}
-      <div className="flex items-center bg-slate-50 border border-slate-200 rounded p-0.5 h-8">
+      <div className="flex items-center bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md p-0.5 h-8">
         <button
           type="button"
           aria-label="Kalem"
@@ -52,7 +52,7 @@ export function DrawControls({
           disabled={disabled}
           onClick={() => isEraser && onToggleEraser()}
           className={`flex items-center gap-1 px-2 h-7 rounded text-xs font-medium transition-colors ${
-            !isEraser ? "bg-white text-indigo-700 shadow-xs border border-slate-200/60" : "text-slate-500 hover:text-slate-800"
+            !isEraser ? "bg-white dark:bg-indigo-500/30 text-indigo-700 dark:text-indigo-200 shadow-xs border border-slate-200/60 dark:border-indigo-400/40" : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
           }`}
         >
           <Pen size={13} />
@@ -67,7 +67,7 @@ export function DrawControls({
           disabled={disabled}
           onClick={() => !isEraser && onToggleEraser()}
           className={`flex items-center gap-1 px-2 h-7 rounded text-xs font-medium transition-colors ${
-            isEraser ? "bg-rose-50 text-rose-700 shadow-xs border border-rose-200" : "text-slate-500 hover:text-slate-800"
+            isEraser ? "bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 shadow-xs border border-rose-200 dark:border-rose-800/60" : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
           }`}
         >
           <Eraser size={13} />
@@ -77,7 +77,7 @@ export function DrawControls({
 
       {/* Color Selection (hidden if in eraser mode) */}
       {!isEraser && (
-        <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded px-1.5 h-8">
+        <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 h-8">
           {COMMON_PEN_COLORS.map((c) => (
             <button
               key={c.value}
@@ -89,7 +89,7 @@ export function DrawControls({
               style={{ backgroundColor: c.value }}
               className={`w-4 h-4 rounded-full transition-transform ${
                 color.toLowerCase() === c.value.toLowerCase()
-                  ? "ring-2 ring-indigo-600 ring-offset-1 scale-110"
+                  ? "ring-2 ring-indigo-500 ring-offset-1 dark:ring-offset-slate-900 scale-110"
                   : "hover:scale-105 opacity-80 hover:opacity-100"
               }`}
             />
@@ -107,7 +107,7 @@ export function DrawControls({
       )}
 
       {/* Line Thickness Slider with Clear Numerical Value */}
-      <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+      <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
         <span className="text-[11px] text-muted-foreground">{isEraser ? "Silgi boyutu" : "Kalınlık"}</span>
         <input
           type="range"
@@ -118,16 +118,16 @@ export function DrawControls({
           value={size}
           disabled={disabled}
           onChange={(e) => onSizeChange(Number(e.target.value))}
-          className="w-18 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+          className="w-18 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
         />
-        <span className="w-9 font-mono text-[11px] font-semibold text-slate-700 text-right">
+        <span className="w-9 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200 text-right">
           {size} px
         </span>
       </div>
 
       {/* Opacity Control */}
       {!isEraser && (
-        <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+        <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
           <span className="text-[11px] text-muted-foreground">Opaklık</span>
           <input
             type="range"
@@ -138,9 +138,9 @@ export function DrawControls({
             value={opacityPercent}
             disabled={disabled}
             onChange={(e) => onOpacityChange(Number(e.target.value) / 100)}
-            className="w-14 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+            className="w-14 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
           />
-          <span className="w-7 text-[11px] font-mono text-slate-600 text-right">%{opacityPercent}</span>
+          <span className="w-7 text-[11px] font-mono text-slate-600 dark:text-slate-300 text-right">%{opacityPercent}</span>
         </div>
       )}
 
@@ -151,7 +151,7 @@ export function DrawControls({
         title="Bu sayfadaki tüm çizimleri sil"
         disabled={disabled || !hasDrawings}
         onClick={onClearPageDrawings}
-        className="h-8 px-2 flex items-center gap-1 text-xs text-slate-600 hover:text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded transition-colors"
+        className="h-8 px-2 flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 hover:border-rose-200 dark:hover:border-rose-800/60 rounded-md transition-colors"
       >
         <Trash2 size={13} />
         <span className="hidden sm:inline">Temizle</span>

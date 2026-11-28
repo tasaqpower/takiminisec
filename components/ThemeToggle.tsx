@@ -30,12 +30,21 @@ export function useTheme() {
       setTheme(initial);
       applyTheme(initial);
     }
+    const onThemeSync = (e: Event) => {
+      const next = (e as CustomEvent<"light" | "dark">).detail;
+      if (next === "light" || next === "dark") {
+        setTheme(next);
+      }
+    };
+    window.addEventListener("forma-theme-change", onThemeSync);
+    return () => window.removeEventListener("forma-theme-change", onThemeSync);
   }, []);
 
   const changeTheme = (newTheme: "light" | "dark") => {
     setTheme(newTheme);
     localStorage.setItem("forma_theme", newTheme);
     applyTheme(newTheme);
+    window.dispatchEvent(new CustomEvent("forma-theme-change", { detail: newTheme }));
   };
 
   const toggleTheme = () => {

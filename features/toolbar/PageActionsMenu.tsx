@@ -58,10 +58,10 @@ export function PageActionsMenu({
             aria-label="Sayfa işlemleri"
             disabled={disabled}
             onClick={() => setMenuOpen((o) => !o)}
-            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded transition-colors select-none"
+            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-md transition-colors select-none"
             title="Aktif sayfa işlemleri"
           >
-            <Layers size={14} className="text-indigo-600" />
+            <Layers size={14} className="text-indigo-600 dark:text-indigo-400" />
             <span>Sayfa {activePage + 1}</span>
             <ChevronDown size={12} className="text-slate-400 ml-0.5" />
           </button>

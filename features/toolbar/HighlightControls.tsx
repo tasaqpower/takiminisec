@@ -35,7 +35,7 @@ export function HighlightControls({
   return (
     <div className="flex items-center gap-2.5 shrink-0 animate-in fade-in duration-100">
       {/* Preset Swatches */}
-      <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded px-1.5 h-8">
+      <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 h-8">
         {PRESET_COLORS.map((c) => (
           <button
             key={c.value}
@@ -47,7 +47,7 @@ export function HighlightControls({
             style={{ backgroundColor: c.value }}
             className={`w-5 h-5 rounded-full transition-transform ${
               color.toLowerCase() === c.value.toLowerCase()
-                ? "ring-2 ring-indigo-600 ring-offset-1 scale-110"
+                ? "ring-2 ring-indigo-500 ring-offset-1 dark:ring-offset-slate-900 scale-110"
                 : "hover:scale-105 opacity-80 hover:opacity-100"
             }`}
           />
@@ -65,7 +65,7 @@ export function HighlightControls({
       </div>
 
       {/* Opacity Control */}
-      <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+      <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
         <span className="text-[11px] text-muted-foreground">Opaklık</span>
         <input
           type="range"
@@ -76,25 +76,25 @@ export function HighlightControls({
           value={opacityPercent}
           disabled={disabled}
           onChange={(e) => onOpacityChange(Number(e.target.value) / 100)}
-          className="w-16 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+          className="w-16 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
         />
-        <span className="w-7 text-[11px] font-mono text-slate-600 text-right">%{opacityPercent}</span>
+        <span className="w-7 text-[11px] font-mono text-slate-600 dark:text-slate-300 text-right">%{opacityPercent}</span>
       </div>
 
       {/* Height / Thickness */}
-      <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+      <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
         <span className="text-[11px] text-muted-foreground">Kalınlık</span>
         <select
           aria-label="Vurgu kalınlığı"
-          className="h-6 text-xs bg-transparent font-medium text-slate-700 outline-none cursor-pointer"
+          className="h-6 text-xs bg-transparent font-medium text-slate-700 dark:text-slate-100 outline-none cursor-pointer"
           value={height}
           disabled={disabled}
           onChange={(e) => onHeightChange(Number(e.target.value))}
         >
-          <option value={14}>14 px (İnce)</option>
-          <option value={20}>20 px (Standart)</option>
-          <option value={26}>26 px (Geniş)</option>
-          <option value={36}>36 px (Başlık)</option>
+          <option value={14} className="bg-white dark:bg-slate-900">14 px (İnce)</option>
+          <option value={20} className="bg-white dark:bg-slate-900">20 px (Standart)</option>
+          <option value={26} className="bg-white dark:bg-slate-900">26 px (Geniş)</option>
+          <option value={36} className="bg-white dark:bg-slate-900">36 px (Başlık)</option>
         </select>
       </div>
 

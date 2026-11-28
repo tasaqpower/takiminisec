@@ -29,10 +29,10 @@ export function SignatureControls({
 
     return (
       <div className="flex items-center gap-2.5 shrink-0 animate-in fade-in duration-100">
-        <span className="text-xs font-semibold text-slate-700 select-none">İmza Düzenle:</span>
+        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 select-none">İmza Düzenle:</span>
 
         {/* Width Slider */}
-        <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+        <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
           <span className="text-[11px] text-muted-foreground">Boyut</span>
           <input
             type="range"
@@ -47,13 +47,13 @@ export function SignatureControls({
               const aspect = selectedSignatureMark.h / selectedSignatureMark.w || 0.375;
               onUpdateFormat({ w: newW, h: Math.round(newW * aspect) });
             }}
-            className="w-18 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+            className="w-18 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
           />
-          <span className="w-10 font-mono text-[11px] font-semibold text-slate-700 text-right">{currentW} px</span>
+          <span className="w-10 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200 text-right">{currentW} px</span>
         </div>
 
         {/* Opacity Slider */}
-        <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded px-2 h-8 text-xs text-slate-700">
+        <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">
           <span className="text-[11px] text-muted-foreground">Opaklık</span>
           <input
             type="range"
@@ -64,9 +64,9 @@ export function SignatureControls({
             value={currentOpacity}
             disabled={disabled}
             onChange={(e) => onUpdateFormat({ opacity: Number(e.target.value) / 100 })}
-            className="w-14 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+            className="w-14 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
           />
-          <span className="w-7 text-[11px] font-mono text-slate-600 text-right">%{currentOpacity}</span>
+          <span className="w-7 text-[11px] font-mono text-slate-600 dark:text-slate-300 text-right">%{currentOpacity}</span>
         </div>
 
         {/* Change Signature */}
@@ -74,7 +74,7 @@ export function SignatureControls({
           type="button"
           onClick={onOpenSignDialog}
           disabled={disabled}
-          className="h-8 px-2 flex items-center gap-1 text-xs bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded transition-colors"
+          className="h-8 px-2 flex items-center gap-1 text-xs bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
           title="İmzayı yeniden çiz veya değiştir"
         >
           <RefreshCw size={13} />
@@ -86,7 +86,7 @@ export function SignatureControls({
           type="button"
           onClick={onDeleteSignature}
           disabled={disabled}
-          className="h-8 px-2 flex items-center gap-1 text-xs text-rose-600 hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded transition-colors"
+          className="h-8 px-2 flex items-center gap-1 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 border border-slate-200 dark:border-slate-700 hover:border-rose-200 dark:hover:border-rose-800/60 rounded-md transition-colors"
           title="İmzayı sil"
         >
           <Trash2 size={13} />
@@ -99,7 +99,7 @@ export function SignatureControls({
             type="button"
             onClick={onDone}
             disabled={disabled}
-            className="h-8 px-2.5 flex items-center gap-1 text-xs bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 rounded font-medium transition-colors"
+            className="h-8 px-2.5 flex items-center gap-1 text-xs bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/30 border border-indigo-200 dark:border-indigo-400/40 rounded-md font-medium transition-colors"
           >
             <Check size={13} />
             <span>Bitti</span>

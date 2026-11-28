@@ -38,7 +38,10 @@ import {
   Eraser,
   Loader2,
   Stamp as StampIcon,
-  EyeOff
+  EyeOff,
+  Copy,
+  Maximize2,
+  Pencil
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
@@ -73,6 +76,8 @@ import {
 } from "@/lib/documents";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
 import { PDF_FONTS, pdfFont, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
+import { sampleCanvasBackgroundColor, computeSnapPosition, type SnapGuide } from "@/lib/pdf-workspace-helpers";
+import { PdfPageThumb } from "@/components/PdfPageThumb";
 import { useAutosave } from "@/features/autosave/useAutosave";
 import { AutosaveIndicator } from "@/features/autosave/AutosaveIndicator";
 import type { FormaDraft } from "@/features/autosave/db";
@@ -429,6 +434,9 @@ export default function Workspace({
   const [editingOriginal, setEditingOriginal] = useState<EditableText | null>(null);
   const [editingOriginalDraftText, setEditingOriginalDraftText] = useState("");
   const [editingOriginalDirty, setEditingOriginalDirty] = useState(false);
+  const [editingOriginalBg, setEditingOriginalBg] = useState("#ffffff");
+  const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+  const [dragCoords, setDragCoords] = useState<{ x: number; y: number } | null>(null);
 
   const [zoom, setZoom] = useState(1);
   if (typeof window !== "undefined" && import.meta.env?.DEV && process.env.NEXT_PUBLIC_ENABLE_TEST_API === "true") {
@@ -479,6 +487,7 @@ export default function Workspace({
 
   const canvas = useRef<HTMLCanvasElement>(null);
   const surface = useRef<HTMLDivElement>(null);
+  const pageScrollRef = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLDivElement>(null);
   const mergeInput = useRef<HTMLInputElement>(null);
   const htmlRef = useRef("<p><br></p>");
@@ -685,19 +694,66 @@ export default function Workspace({
     isDragging: isDraggingImage
   });
 
+  const fitToWidth = useCallback(() => {
+    const scroller = pageScrollRef.current;
+    if (!scroller || !dimensions.width) return;
+    const avail = Math.max(260, scroller.clientWidth - 48);
+    const nextZoom = Math.max(0.4, Math.min(2.5, Math.round((avail / dimensions.width) * 20) / 20));
+    setZoom(nextZoom);
+  }, [dimensions.width]);
+
+  useEffect(() => {
+    const el = pageScrollRef.current;
+    if (!el || kind !== "pdf") return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.1 : -0.1;
+      setZoom((z) => Math.max(0.4, Math.min(3, Math.round((z + step) * 20) / 20)));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [kind]);
+
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      const target = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      );
+
+      if (key === "f") {
         e.preventDefault();
         setShowFindReplace(true);
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      } else if (key === "k") {
         e.preventDefault();
         setShowToolHub((v) => !v);
+      } else if (kind === "pdf" && !inEditable && key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+      } else if (kind === "pdf" && !inEditable && (key === "y" || (key === "z" && e.shiftKey))) {
+        e.preventDefault();
+        redo();
+      } else if (kind === "pdf" && !inEditable && key === "d" && (selectedRef.current || selectedOriginalRef.current)) {
+        e.preventDefault();
+        duplicateSelected();
+      } else if (kind === "pdf" && !inEditable && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setZoom((z) => Math.min(3, Math.round((z + 0.15) * 20) / 20));
+      } else if (kind === "pdf" && !inEditable && e.key === "-") {
+        e.preventDefault();
+        setZoom((z) => Math.max(0.4, Math.round((z - 0.15) * 20) / 20));
+      } else if (kind === "pdf" && !inEditable && e.key === "0") {
+        e.preventDefault();
+        fitToWidth();
       }
     };
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, []);
+  }, [kind, fitToWidth, state, history, future, pageImages]);
 
   const handleApplyProfessionalPdf = async (newPdfBytes: Uint8Array) => {
     try {
@@ -1794,7 +1850,16 @@ export default function Workspace({
     ];
     if (isOcr) {
       const coverId = `cover-${item.id}`;
-      const coverColor = item.ocrBackgroundColor || "#f8f6f0";
+      const sampledCover = sampleCanvasBackgroundColor(
+        canvas.current,
+        origBounds,
+        dimensions,
+        current?.rotation || 0,
+        item.ocrBackgroundColor || "#f8f6f0"
+      );
+      const coverColor = item.ocrBackgroundColor && item.ocrBackgroundColor !== "#ffffff"
+        ? item.ocrBackgroundColor
+        : sampledCover;
       // Ensure all ascenders, descenders, and scanner anti-aliasing pixels are fully enveloped
       const padTop = Math.max(4, Math.round(origBounds.h * 0.35));
       const padBottom = Math.max(5, Math.round(origBounds.h * 0.50));
@@ -1841,6 +1906,19 @@ export default function Workspace({
   }
 
   function startInlineEditOriginal(item: EditableText) {
+    const sampledBg = item.ocrBackgroundColor || sampleCanvasBackgroundColor(
+      canvas.current,
+      {
+        x: item.x,
+        y: item.y,
+        w: Math.max(12, item.w || (item.text?.length || 1) * item.size * 0.58),
+        h: Math.max(12, item.h || item.size * 1.25)
+      },
+      dimensions,
+      current?.rotation || 0,
+      "#ffffff"
+    );
+    setEditingOriginalBg(sampledBg);
     editingOriginalRef.current = item;
     editingIdRef.current = `inline-orig-${item.id}`;
     selectedOriginalRef.current = item;
@@ -2107,6 +2185,15 @@ export default function Workspace({
     const isOcr = Boolean((item as any).isOcr || item.id.startsWith("ocr-"));
     if (isOcr) {
       const coverId = `cover-${item.id}`;
+      const sampledBg = item.ocrBackgroundColor && item.ocrBackgroundColor !== "#ffffff"
+        ? item.ocrBackgroundColor
+        : sampleCanvasBackgroundColor(
+            canvas.current,
+            { x: item.x, y: item.y, w: item.w, h: Math.max(item.h, item.size * 1.25) },
+            dimensions,
+            current?.rotation || 0,
+            "#ffffff"
+          );
       const coverMark: Mark = {
         id: coverId,
         page: item.page,
@@ -2115,7 +2202,7 @@ export default function Workspace({
         y: item.y - 1,
         w: item.w + 4,
         h: Math.max(item.h, item.size * 1.25) + 2,
-        color: "#ffffff",
+        color: sampledBg,
         size: 1,
         opacity: 1,
         sourceId: coverId
@@ -2141,6 +2228,13 @@ export default function Workspace({
         const coverId = `cover-${targetMark.sourceId}`;
         const box = getTextDimensions(targetMark);
         if (!nextMarks.some(m => m.id === coverId || m.sourceId === coverId)) {
+          const sampledBg = targetMark.ocrBackgroundColor || sampleCanvasBackgroundColor(
+            canvas.current,
+            { x: targetMark.x, y: targetMark.y, w: box.w, h: box.h },
+            dimensions,
+            current?.rotation || 0,
+            "#ffffff"
+          );
           const coverMark: Mark = {
             id: coverId,
             page: targetMark.page,
@@ -2149,7 +2243,7 @@ export default function Workspace({
             y: targetMark.y - 1,
             w: box.w + 4,
             h: box.h + 2,
-            color: "#ffffff",
+            color: sampledBg,
             size: 1,
             opacity: 1,
             sourceId: coverId
@@ -2161,6 +2255,55 @@ export default function Workspace({
       setSelected(null);
       setEditingId(null);
       toast.success("Öğe silindi.");
+    }
+  }
+
+  function duplicateSelected() {
+    if (editingIdRef.current) return;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    const selOrig = selectedOriginalRef.current || selectedOriginal;
+    if (selOrig) {
+      const cloned: Mark = {
+        id: crypto.randomUUID(),
+        page: selOrig.page,
+        kind: "text",
+        x: Math.min(Math.max(0, baseW - 24), selOrig.x + 14),
+        y: Math.min(Math.max(0, baseH - 24), selOrig.y + 14),
+        w: selOrig.w,
+        h: selOrig.h,
+        size: Math.round(selOrig.size * 100) / 100,
+        color: selOrig.color || "#1e293b",
+        text: selOrig.text,
+        font: selOrig.fontFamily === "serif" ? "serif" : selOrig.fontFamily === "courier" ? "courier" : selOrig.fontFamily === "roboto" ? "roboto" : "sans",
+        originalFontName: selOrig.originalFontName || selOrig.fontName,
+        bold: Boolean(selOrig.bold),
+        italic: Boolean(selOrig.italic),
+        angle: selOrig.angle,
+        opacity: 1
+      };
+      change({ ...stateRef.current, marks: [...stateRef.current.marks, cloned] });
+      setSelectedOriginal(null);
+      setSelected(cloned.id);
+      toast.success("Metin kopyalandı.");
+      return;
+    }
+    const selId = selectedRef.current || selected;
+    if (selId) {
+      const cur = stateRef.current;
+      const orig = cur.marks.find(m => m.id === selId);
+      if (!orig) return;
+      const cloned: Mark = {
+        ...orig,
+        id: crypto.randomUUID(),
+        sourceId: undefined,
+        x: Math.min(Math.max(0, baseW - 24), orig.x + 14),
+        y: Math.min(Math.max(0, baseH - 24), orig.y + 14),
+        points: orig.points?.map(pt => ({ x: pt.x + 14, y: pt.y + 14 }))
+      };
+      change({ ...cur, marks: [...cur.marks, cloned] });
+      setSelected(cloned.id);
+      toast.success("Öğe çoğaltıldı.");
     }
   }
 
@@ -2407,8 +2550,10 @@ export default function Workspace({
       return;
     }
     if (tool === "text") {
-      addMark(newMark("text", p.x, p.y));
+      const created = newMark("text", p.x, p.y);
+      addMark(created);
       setTool("select");
+      startInlineEditMark(created);
     } else if (tool === "signature") {
       if (!sig) {
         setSignOpen(true);
@@ -2499,11 +2644,43 @@ export default function Workspace({
     if (g.move) {
       const dx = p.x - g.start.x;
       const dy = p.y - g.start.y;
+      if (g.mark.kind === "draw") {
+        setSnapGuides([]);
+        setDragCoords(null);
+        applyDraft({
+          ...g.mark,
+          x: Math.max(0, g.mark.x + dx),
+          y: Math.max(0, g.mark.y + dy),
+          points: g.mark.points?.map((pt: { x: number; y: number }) => ({ x: pt.x + dx, y: pt.y + dy }))
+        });
+        return;
+      }
+      const box = g.mark.kind === "text" ? getTextDimensions(g.mark, previewFontMapRef.current) : { w: g.mark.w || 40, h: g.mark.h || 24 };
+      const pageW = dimensions.baseWidth || dimensions.width || 595;
+      const pageH = dimensions.baseHeight || dimensions.height || 842;
+      const curPageMarks = stateRef.current.marks.filter(m => m.page === current?.index);
+      const activeTextItems = textItems.filter(
+        t => !stateRef.current.removals.some(r => r.id === t.id || (typeof r.id === "string" && r.id.startsWith(`${t.id}-sub-`)))
+      );
+      const snapped = computeSnapPosition({
+        targetX: g.mark.x + dx,
+        targetY: g.mark.y + dy,
+        targetW: box.w,
+        targetH: box.h,
+        pageWidth: pageW,
+        pageHeight: pageH,
+        otherMarks: curPageMarks,
+        otherTexts: activeTextItems,
+        ignoreMarkId: g.mark.id,
+        ignoreSourceId: g.mark.sourceId,
+        disabled: Boolean(e.altKey)
+      });
+      setSnapGuides(snapped.guides);
+      setDragCoords({ x: Math.round(snapped.x), y: Math.round(snapped.y) });
       applyDraft({
         ...g.mark,
-        x: Math.max(0, g.mark.x + dx),
-        y: Math.max(0, g.mark.y + dy),
-        points: g.mark.points?.map((pt: { x: number; y: number }) => ({ x: pt.x + dx, y: pt.y + dy }))
+        x: snapped.x,
+        y: snapped.y
       });
       return;
     }
@@ -2557,6 +2734,8 @@ export default function Workspace({
         addMark(m);
       }
     }
+    setSnapGuides([]);
+    setDragCoords(null);
     applyDraft(null);
     gesture.current = null;
   }
@@ -3095,114 +3274,7 @@ export default function Workspace({
               ))}
             </div>
 
-            <div className="toolbar-divider shrink-0" />
-
-            {/* Contextual tool controls */}
-            <div className="toolbar-contextual flex-1 flex items-center min-w-0 overflow-x-auto">
-              {activeSelectedImage ? (
-                <ImageControls
-                  image={activeSelectedImage}
-                  onUpdate={(up) => {
-                    setImageEdits(prev => prev.map(i => i.id === activeSelectedImage.id ? { ...i, ...up, isModified: true } : i));
-                    setDirty(true);
-                    setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
-                    setFuture([]);
-                  }}
-                  onDelete={(id) => {
-                    setImageEdits(prev => prev.map(i => i.id === id ? { ...i, deleted: true } : i));
-                    setSelectedImageId(null);
-                    setDirty(true);
-                    setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
-                    setFuture([]);
-                  }}
-                  onDeselect={() => setSelectedImageId(null)}
-                />
-              ) : tool === "select" ? (
-                panelMark?.kind === "signature" ? (
-                  <SignatureControls
-                    hasSignature={!!sig}
-                    selectedSignatureMark={panelMark}
-                    onOpenSignDialog={() => setSignOpen(true)}
-                    onUpdateFormat={updateActiveFormat}
-                    onDeleteSignature={deleteSelected}
-                    onDone={() => {
-                      finishInlineEdit();
-                      setSelected(null);
-                      setSelectedOriginal(null);
-                    }}
-                  />
-                ) : (
-                  <TextEditControls
-                    selectedMark={panelMark}
-                    onUpdateFormat={updateActiveFormat}
-                    onDelete={deleteSelected}
-                    onDone={() => {
-                      finishInlineEdit();
-                      setSelected(null);
-                      setSelectedOriginal(null);
-                    }}
-                    hasSelectableText={textItems.length > 0}
-                    onStartOcr={() => setShowOcr(true)}
-                  />
-                )
-              ) : tool === "text" ? (
-                <TextAddControls
-                  font={font}
-                  onFontChange={setFont}
-                  size={size}
-                  onSizeChange={setSize}
-                  bold={bold}
-                  onBoldChange={setBold}
-                  italic={italic}
-                  onItalicChange={setItalic}
-                  color={color}
-                  onColorChange={setColor}
-                  align={textAlign}
-                  onAlignChange={setTextAlign}
-                  onQuickAdd={() => {
-                    addMark(newMark("text", 50, 80));
-                    setTool("select");
-                  }}
-                />
-              ) : tool === "highlight" ? (
-                <HighlightControls
-                  color={highlightColor}
-                  onColorChange={setHighlightColor}
-                  opacity={highlightOpacity}
-                  onOpacityChange={setHighlightOpacity}
-                  height={highlightHeight}
-                  onHeightChange={setHighlightHeight}
-                />
-              ) : tool === "draw" ? (
-                <DrawControls
-                  color={drawColor}
-                  onColorChange={setDrawColor}
-                  size={drawSize}
-                  onSizeChange={setDrawSize}
-                  opacity={drawOpacity}
-                  onOpacityChange={setDrawOpacity}
-                  isEraser={isEraser}
-                  onToggleEraser={() => setIsEraser(e => !e)}
-                  onClearPageDrawings={clearPageDrawings}
-                  hasDrawings={state.marks.some(m => m.page === active && m.kind === "draw")}
-                />
-              ) : tool === "signature" ? (
-                <SignatureControls
-                  hasSignature={!!sig}
-                  selectedSignatureMark={panelMark?.kind === "signature" ? panelMark : null}
-                  onOpenSignDialog={() => setSignOpen(true)}
-                  onUpdateFormat={updateActiveFormat}
-                  onDeleteSignature={deleteSelected}
-                  onDone={() => {
-                    finishInlineEdit();
-                    setSelected(null);
-                    setSelectedOriginal(null);
-                  }}
-                />
-              ) : null}
-            </div>
-
-            <div className="toolbar-divider shrink-0" />
+            <div className="toolbar-spacer" />
 
             {/* Page Actions dropdown */}
             <PageActionsMenu
@@ -3222,23 +3294,141 @@ export default function Workspace({
             <div className="toolbar-divider shrink-0" />
 
             {/* Undo / Redo */}
-            <IconButton label="Geri al" onClick={undo} disabled={!history.length}>
+            <IconButton label="Geri al (Ctrl+Z)" onClick={undo} disabled={!history.length}>
               <Undo2 size={17} />
             </IconButton>
-            <IconButton label="Yinele" onClick={redo} disabled={!future.length}>
+            <IconButton label="Yinele (Ctrl+Y)" onClick={redo} disabled={!future.length}>
               <Redo2 size={17} />
             </IconButton>
 
             <div className="toolbar-divider shrink-0" />
 
             {/* Zoom controls */}
-            <IconButton label="Uzaklaştır" onClick={() => setZoom(z => Math.max(0.4, z - 0.15))}>
+            <IconButton label="Uzaklaştır (Ctrl+-)" onClick={() => setZoom(z => Math.max(0.4, Math.round((z - 0.15) * 20) / 20))}>
               <ZoomOut size={17} />
             </IconButton>
-            <span className="zoom-label">%{Math.round(zoom * 100)}</span>
-            <IconButton label="Yakınlaştır" onClick={() => setZoom(z => Math.min(2, z + 0.15))}>
+            <button
+              type="button"
+              className="zoom-label zoom-pill"
+              title="Genişliğe sığdır / %100 sıfırla (Ctrl+0)"
+              onClick={() => (Math.abs(zoom - 1) < 0.04 ? fitToWidth() : setZoom(1))}
+            >
+              %{Math.round(zoom * 100)}
+            </button>
+            <IconButton label="Yakınlaştır (Ctrl++)" onClick={() => setZoom(z => Math.min(3, Math.round((z + 0.15) * 20) / 20))}>
               <ZoomIn size={17} />
             </IconButton>
+            <IconButton label="Sayfayı genişliğe sığdır (Ctrl+0)" onClick={fitToWidth}>
+              <Maximize2 size={15} />
+            </IconButton>
+          </fieldset>
+
+          {/* Dedicated full-width Contextual Formatting Ribbon (zero clipping!) */}
+          <fieldset disabled={!!busy} className="editor-subbar">
+            {activeSelectedImage ? (
+              <ImageControls
+                image={activeSelectedImage}
+                onUpdate={(up) => {
+                  setImageEdits(prev => prev.map(i => i.id === activeSelectedImage.id ? { ...i, ...up, isModified: true } : i));
+                  setDirty(true);
+                  setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
+                  setFuture([]);
+                }}
+                onDelete={(id) => {
+                  setImageEdits(prev => prev.map(i => i.id === id ? { ...i, deleted: true } : i));
+                  setSelectedImageId(null);
+                  setDirty(true);
+                  setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
+                  setFuture([]);
+                }}
+                onDeselect={() => setSelectedImageId(null)}
+              />
+            ) : tool === "select" ? (
+              panelMark?.kind === "signature" ? (
+                <SignatureControls
+                  hasSignature={!!sig}
+                  selectedSignatureMark={panelMark}
+                  onOpenSignDialog={() => setSignOpen(true)}
+                  onUpdateFormat={updateActiveFormat}
+                  onDeleteSignature={deleteSelected}
+                  onDone={() => {
+                    finishInlineEdit();
+                    setSelected(null);
+                    setSelectedOriginal(null);
+                  }}
+                />
+              ) : (
+                <TextEditControls
+                  selectedMark={panelMark}
+                  onUpdateFormat={updateActiveFormat}
+                  onDuplicate={duplicateSelected}
+                  onDelete={deleteSelected}
+                  onDone={() => {
+                    finishInlineEdit();
+                    setSelected(null);
+                    setSelectedOriginal(null);
+                  }}
+                  hasSelectableText={textItems.length > 0}
+                  onStartOcr={() => setShowOcr(true)}
+                />
+              )
+            ) : tool === "text" ? (
+              <TextAddControls
+                font={font}
+                onFontChange={setFont}
+                size={size}
+                onSizeChange={setSize}
+                bold={bold}
+                onBoldChange={setBold}
+                italic={italic}
+                onItalicChange={setItalic}
+                color={color}
+                onColorChange={setColor}
+                align={textAlign}
+                onAlignChange={setTextAlign}
+                onQuickAdd={() => {
+                  const created = newMark("text", 50, 80);
+                  addMark(created);
+                  setTool("select");
+                  startInlineEditMark(created);
+                }}
+              />
+            ) : tool === "highlight" ? (
+              <HighlightControls
+                color={highlightColor}
+                onColorChange={setHighlightColor}
+                opacity={highlightOpacity}
+                onOpacityChange={setHighlightOpacity}
+                height={highlightHeight}
+                onHeightChange={setHighlightHeight}
+              />
+            ) : tool === "draw" ? (
+              <DrawControls
+                color={drawColor}
+                onColorChange={setDrawColor}
+                size={drawSize}
+                onSizeChange={setDrawSize}
+                opacity={drawOpacity}
+                onOpacityChange={setDrawOpacity}
+                isEraser={isEraser}
+                onToggleEraser={() => setIsEraser(e => !e)}
+                onClearPageDrawings={clearPageDrawings}
+                hasDrawings={state.marks.some(m => m.page === active && m.kind === "draw")}
+              />
+            ) : tool === "signature" ? (
+              <SignatureControls
+                hasSignature={!!sig}
+                selectedSignatureMark={panelMark?.kind === "signature" ? panelMark : null}
+                onOpenSignDialog={() => setSignOpen(true)}
+                onUpdateFormat={updateActiveFormat}
+                onDeleteSignature={deleteSelected}
+                onDone={() => {
+                  finishInlineEdit();
+                  setSelected(null);
+                  setSelectedOriginal(null);
+                }}
+              />
+            ) : null}
           </fieldset>
 
           <div className="pdf-workarea">
@@ -3249,22 +3439,20 @@ export default function Workspace({
               </div>
               <div className="page-list">
                 {state.pages.map((p, i) => (
-                  <button
+                  <PdfPageThumb
                     key={`${p.index}-${i}`}
-                    className={`page-thumb ${active === i ? "active" : ""}`}
-                    aria-label={`Sayfa ${i + 1}`}
-                    aria-current={active === i ? "page" : undefined}
-                    onClick={() => {
+                    pdf={pdf}
+                    pageIndex={p.index}
+                    displayNumber={i + 1}
+                    rotation={p.rotation}
+                    active={active === i}
+                    onSelect={() => {
                       setActive(i);
                       finishInlineEdit();
                       setSelected(null);
                       setSelectedOriginal(null);
                     }}
-                  >
-                    <FileText size={30} />
-                    <span>{i + 1}</span>
-                    {p.rotation !== 0 && <small>{p.rotation}°</small>}
-                  </button>
+                  />
                 ))}
               </div>
               <button className="add-pages" disabled={!!busy} onClick={() => mergeInput.current?.click()}>
@@ -3276,14 +3464,14 @@ export default function Workspace({
             <div className="page-viewer">
               <div className="page-hint">
                 {tool === "text"
-                  ? "Metin eklemek istediğin yere tıkla."
+                  ? "Metin eklemek istediğin yere tıkla ve hemen yaz."
                   : tool === "highlight"
                   ? "Vurgulamak istediğin alanı sürükleyerek seç."
                   : tool === "draw"
                   ? "Sayfanın üzerinde çizim yap."
                   : tool === "signature"
                   ? "İmzayı yerleştirmek istediğin yere tıkla."
-                  : "Metni seç, çift tıklayıp doğrudan düzenle veya sürükleyerek taşı."}
+                  : "Metni seç, çift tıklayıp doğrudan düzenle veya sürükle (serbest taşıma için Alt, yakınlaştırma için Ctrl+Tekerlek)."}
               </div>
               <FindReplaceBar
                 open={showFindReplace}
@@ -3302,7 +3490,7 @@ export default function Workspace({
                   });
                 }}
               />
-              <div className="page-scroll">
+              <div className="page-scroll" ref={pageScrollRef}>
                 <div
                   className={`pdf-surface tool-${tool}`}
                   ref={surface}
@@ -3311,6 +3499,8 @@ export default function Workspace({
                   onPointerMove={pointerMove}
                   onPointerUp={pointerUp}
                   onPointerCancel={() => {
+                    setSnapGuides([]);
+                    setDragCoords(null);
                     gesture.current = null;
                     applyDraft(null);
                   }}
@@ -3359,7 +3549,7 @@ export default function Workspace({
                                         color: item.color || "#000000",
                                         lineHeight: 1.25,
                                         caretColor: "#6552df",
-                                        backgroundColor: item.ocrBackgroundColor || "#ffffff"
+                                        backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
                                       }}
                                       value={editingOriginalDraftText}
                                       onChange={e => {
@@ -3442,8 +3632,86 @@ export default function Workspace({
                             );
                           })}
                       {visibleMarks.map(drawMark)}
+                      {snapGuides.map((g, idx) =>
+                        g.axis === "x" ? (
+                          <line
+                            key={`snap-x-${idx}`}
+                            x1={g.pos}
+                            y1={g.start}
+                            x2={g.pos}
+                            y2={g.end}
+                            stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
+                            strokeWidth={1 / Math.max(0.5, zoom)}
+                            strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
+                            pointerEvents="none"
+                          />
+                        ) : (
+                          <line
+                            key={`snap-y-${idx}`}
+                            x1={g.start}
+                            y1={g.pos}
+                            x2={g.end}
+                            y2={g.pos}
+                            stroke={g.kind === "center" ? "#ec4899" : "#7c3aed"}
+                            strokeWidth={1 / Math.max(0.5, zoom)}
+                            strokeDasharray={`${4 / Math.max(0.5, zoom)} ${3 / Math.max(0.5, zoom)}`}
+                            pointerEvents="none"
+                          />
+                        )
+                      )}
                     </g>
                   </svg>
+                  {dragCoords && (
+                    <div
+                      className="drag-coords-pill"
+                      style={{
+                        left: Math.min(dimensions.width * zoom - 92, Math.max(8, dragCoords.x * zoom)),
+                        top: Math.max(6, dragCoords.y * zoom - 28)
+                      }}
+                    >
+                      X:{dragCoords.x} · Y:{dragCoords.y}
+                    </div>
+                  )}
+                  {tool === "select" && !editingId && !draft && !rendering && (selectedOriginal || (activeMark && activeMark.kind !== "draw" && !activeMark.sourceId?.startsWith("cover-"))) && (() => {
+                    const targetBox = selectedOriginal
+                      ? { x: selectedOriginal.x, y: selectedOriginal.y, w: Math.max(selectedOriginal.w, 24), h: Math.max(selectedOriginal.h, selectedOriginal.size * 1.25) }
+                      : activeMark!.kind === "text"
+                      ? { x: activeMark!.x, y: activeMark!.y, ...getTextDimensions(activeMark!, previewFontMap) }
+                      : { x: activeMark!.x, y: activeMark!.y, w: activeMark!.w || 40, h: activeMark!.h || 24 };
+                    const rot = ((current?.rotation || 0) % 360 + 360) % 360;
+                    const vx = rot === 90 ? dimensions.baseHeight - (targetBox.y + targetBox.h) : rot === 180 ? dimensions.baseWidth - (targetBox.x + targetBox.w) : rot === 270 ? targetBox.y : targetBox.x;
+                    const vy = rot === 90 ? targetBox.x : rot === 180 ? dimensions.baseHeight - (targetBox.y + targetBox.h) : rot === 270 ? dimensions.baseWidth - (targetBox.x + targetBox.w) : targetBox.y;
+                    const barLeft = Math.min(Math.max(8, vx * zoom), Math.max(8, dimensions.width * zoom - 156));
+                    const barTop = vy * zoom > 44 ? vy * zoom - 38 : (vy + targetBox.h) * zoom + 10;
+                    const canInlineEdit = Boolean(selectedOriginal || (activeMark && activeMark.kind === "text"));
+                    return (
+                      <div
+                        className="floating-quick-bar"
+                        style={{ left: barLeft, top: barTop }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                      >
+                        {canInlineEdit && (
+                          <button
+                            type="button"
+                            title="Doğrudan metni düzenle"
+                            onClick={() => {
+                              if (selectedOriginal) startInlineEditOriginal(selectedOriginal);
+                              else if (activeMark) startInlineEditMark(activeMark);
+                            }}
+                          >
+                            <Pencil size={12} />
+                            <span>Düzenle</span>
+                          </button>
+                        )}
+                        <button type="button" title="Çoğalt (Ctrl+D)" onClick={duplicateSelected}>
+                          <Copy size={12} />
+                        </button>
+                        <button type="button" className="danger" title="Sil (Delete)" onClick={deleteSelected}>
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })()}
                   {rendering && (
                     <div className="rendering-label">
                       <LoaderCircle className="spin" size={15} /> Sayfa yükleniyor
