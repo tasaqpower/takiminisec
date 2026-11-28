@@ -58,7 +58,7 @@ export function PageActionsMenu({
             aria-label="Sayfa işlemleri"
             disabled={disabled}
             onClick={() => setMenuOpen((o) => !o)}
-            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-md transition-colors select-none"
+            className="h-8 px-2.5 flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-md transition-colors select-none"
             title="Aktif sayfa işlemleri"
           >
             <Layers size={14} className="text-indigo-600 dark:text-indigo-400" />

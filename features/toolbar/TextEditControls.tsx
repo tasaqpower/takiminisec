@@ -16,10 +16,13 @@ import {
   ArrowUp,
   ArrowDown,
   Lock,
-  Unlock
+  Unlock,
+  Pipette,
+  Upload
 } from "lucide-react";
 import { PDF_FONTS, type PdfFont } from "@/lib/pdf-fonts";
 import type { Mark } from "@/lib/documents";
+import type { CustomFontEntry } from "@/lib/custom-fonts";
 
 export interface TextEditControlsProps {
   selectedMark: Mark | null;
@@ -33,6 +36,10 @@ export interface TextEditControlsProps {
   disabled?: boolean;
   hasSelectableText?: boolean;
   onStartOcr?: () => void;
+  customFonts?: CustomFontEntry[];
+  onUploadCustomFont?: () => void;
+  onPickEyedropper?: () => void;
+  eyedropperActive?: boolean;
 }
 
 function cleanDisplayFontName(raw?: string): string {
@@ -51,7 +58,11 @@ export function TextEditControls({
   onDone,
   disabled = false,
   hasSelectableText,
-  onStartOcr
+  onStartOcr,
+  customFonts = [],
+  onUploadCustomFont,
+  onPickEyedropper,
+  eyedropperActive = false
 }: TextEditControlsProps) {
   if (!selectedMark) {
     if (hasSelectableText === false && onStartOcr) {
@@ -80,8 +91,11 @@ export function TextEditControls({
   }
 
   const currentFont = selectedMark.font || "roboto";
+  const selectFontValue = selectedMark.customFontId ? `custom:${selectedMark.customFontId}` : currentFont;
   const rawSize = Number(selectedMark.size || 16);
   const currentSize = Math.max(6, Math.min(120, Math.round(rawSize * 2) / 2));
+  const currentLineHeight = Number(selectedMark.lineHeight ?? 1.25);
+  const currentLetterSpacing = Number(selectedMark.letterSpacing ?? 0);
   const isBold = Boolean(selectedMark.bold);
   const isItalic = Boolean(selectedMark.italic);
   const currentColor = selectedMark.color || "#222222";
@@ -89,24 +103,56 @@ export function TextEditControls({
   const originalFontLabel = cleanDisplayFontName(selectedMark.originalFontName);
   const isOcrSource = Boolean(selectedMark.sourceId?.startsWith("ocr-") || selectedMark.fontMatchQuality === "görsel eşleştirme");
   const isApprox = Boolean((selectedMark as any).isApproximateFont || selectedMark.fontMatchQuality === "yaklaşık eşleşme");
-  const isOriginalPreserved = Boolean(originalFontLabel && !selectedMark.fontOverridden && !isOcrSource && !isApprox);
+  const isOriginalPreserved = Boolean(originalFontLabel && !selectedMark.fontOverridden && !selectedMark.customFontId && !isOcrSource && !isApprox);
 
   return (
     <div className="flex items-center gap-1.5 shrink-0 animate-in fade-in duration-100">
-      {/* Font Family Dropdown */}
+      {/* Font Family Dropdown (Built-in + User Custom TTF/OTF) */}
       <select
         aria-label="Yazı tipi"
-        className="h-8 text-xs bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 font-medium text-slate-700 dark:text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer"
-        value={currentFont}
+        className="h-8 text-xs bg-slate-50 dark:bg-slate-800/80 hover:bg-slate-100 dark:hover:bg-slate-700/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 font-medium text-slate-700 dark:text-slate-100 outline-none focus:ring-1 focus:ring-indigo-500 cursor-pointer max-w-[140px]"
+        value={selectFontValue}
         disabled={disabled}
-        onChange={(e) => onUpdateFormat({ font: e.target.value as PdfFont })}
+        onChange={(e) => {
+          const v = e.target.value;
+          if (v.startsWith("custom:")) {
+            onUpdateFormat({ customFontId: v.slice(7), fontOverridden: true });
+          } else {
+            onUpdateFormat({ font: v as PdfFont, customFontId: undefined });
+          }
+        }}
       >
-        {PDF_FONTS.map((f) => (
-          <option key={f.value} value={f.value} className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">
-            {f.label}
-          </option>
-        ))}
+        <optgroup label="Standart Yazı Tipleri" className="bg-white dark:bg-slate-900">
+          {PDF_FONTS.map((f) => (
+            <option key={f.value} value={f.value} className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">
+              {f.label}
+            </option>
+          ))}
+        </optgroup>
+        {customFonts.length > 0 && (
+          <optgroup label="Özel Fontlarım (.ttf/.otf)" className="bg-white dark:bg-slate-900">
+            {customFonts.map((cf) => (
+              <option key={cf.id} value={`custom:${cf.id}`} className="bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100">
+                ★ {cf.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
       </select>
+
+      {onUploadCustomFont && (
+        <button
+          type="button"
+          aria-label="Özel font yükle"
+          title="Bilgisayarından özel .ttf / .otf yazı tipi yükle"
+          disabled={disabled}
+          onClick={onUploadCustomFont}
+          className="h-8 px-1.5 flex items-center gap-1 text-[11px] font-medium bg-slate-50 dark:bg-slate-800/80 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-300 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+        >
+          <Upload size={12} />
+          <span className="hidden 2xl:inline">Font</span>
+        </button>
+      )}
 
       {/* Font Match Quality Badge */}
       {isOcrSource ? (
@@ -214,9 +260,51 @@ export function TextEditControls({
         ))}
       </div>
 
-      {/* Color Picker */}
+      {/* Line Height & Letter Spacing */}
       <div
-        className="flex items-center gap-1.5 px-1.5 h-8 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-700/80 transition-colors"
+        className="hidden lg:flex items-center gap-1 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 h-8"
+        title="Satır aralığı (1.0 – 2.5)"
+      >
+        <span className="text-[10px] text-muted-foreground font-semibold">Satır</span>
+        <input
+          type="number"
+          aria-label="Satır aralığı"
+          className="w-11 text-xs bg-transparent text-slate-800 dark:text-slate-100 font-semibold text-center outline-none"
+          min={0.9}
+          max={2.5}
+          step={0.05}
+          value={Math.round(currentLineHeight * 100) / 100}
+          disabled={disabled}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            if (Number.isFinite(v)) onUpdateFormat({ lineHeight: Math.max(0.9, Math.min(2.5, Math.round(v * 20) / 20)) });
+          }}
+        />
+      </div>
+      <div
+        className="hidden xl:flex items-center gap-1 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 h-8"
+        title="Harf aralığı (px)"
+      >
+        <span className="text-[10px] text-muted-foreground font-semibold">Aralık</span>
+        <input
+          type="number"
+          aria-label="Harf aralığı"
+          className="w-11 text-xs bg-transparent text-slate-800 dark:text-slate-100 font-semibold text-center outline-none"
+          min={-2}
+          max={12}
+          step={0.25}
+          value={Math.round(currentLetterSpacing * 100) / 100}
+          disabled={disabled}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            if (Number.isFinite(v)) onUpdateFormat({ letterSpacing: Math.max(-2, Math.min(12, Math.round(v * 4) / 4)) });
+          }}
+        />
+      </div>
+
+      {/* Color Picker + Eyedropper */}
+      <div
+        className="flex items-center gap-1 px-1.5 h-8 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-700/80 transition-colors"
         title="Metin rengi"
       >
         <input
@@ -231,6 +319,23 @@ export function TextEditControls({
           {currentColor.slice(0, 7)}
         </span>
       </div>
+      {onPickEyedropper && (
+        <button
+          type="button"
+          aria-label="Sayfadan renk al (Damlalık)"
+          aria-pressed={eyedropperActive}
+          title="Damlalık: PDF sayfasından piksel rengi kopyala"
+          disabled={disabled}
+          onClick={onPickEyedropper}
+          className={`w-8 h-8 flex items-center justify-center rounded-md border transition-colors ${
+            eyedropperActive
+              ? "bg-indigo-600 text-white border-indigo-500 shadow-xs"
+              : "bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700"
+          }`}
+        >
+          <Pipette size={14} />
+        </button>
+      )}
 
       <div className="h-4 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
 

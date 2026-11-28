@@ -10,7 +10,8 @@ import {
   Unlock,
   Copy,
   Trash2,
-  Check
+  Check,
+  Pipette
 } from "lucide-react";
 import type { Mark } from "@/lib/documents";
 
@@ -23,6 +24,8 @@ export interface WhiteoutControlsProps {
   onOpacityChange: (opacity: number) => void;
   withBorder: boolean;
   onWithBorderChange: (v: boolean) => void;
+  onPickEyedropper?: () => void;
+  eyedropperActive?: boolean;
   selectedMark?: Mark | null;
   onUpdateMark?: (updates: Partial<Mark>) => void;
   onBringForward?: () => void;
@@ -50,6 +53,8 @@ export function WhiteoutControls({
   onOpacityChange,
   withBorder,
   onWithBorderChange,
+  onPickEyedropper,
+  eyedropperActive = false,
   selectedMark,
   onUpdateMark,
   onBringForward,
@@ -157,6 +162,23 @@ export function WhiteoutControls({
           onChange={(e) => handleColor(e.target.value)}
         />
       </div>
+      {onPickEyedropper && (
+        <button
+          type="button"
+          aria-label="Damlalık ile sayfadan zemin rengi al"
+          aria-pressed={eyedropperActive}
+          title="Damlalık: PDF sayfasından renk kopyala"
+          disabled={disabled}
+          onClick={onPickEyedropper}
+          className={`w-8 h-8 flex items-center justify-center rounded-md border transition-colors ${
+            eyedropperActive
+              ? "bg-indigo-600 text-white border-indigo-500 shadow-xs"
+              : "bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700"
+          }`}
+        >
+          <Pipette size={14} />
+        </button>
+      )}
 
       {/* Opacity */}
       <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-2 h-8 text-xs text-slate-700 dark:text-slate-200">

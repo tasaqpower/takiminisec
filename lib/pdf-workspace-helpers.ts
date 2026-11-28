@@ -272,3 +272,119 @@ export function computeSnapPosition(params: {
     guides
   };
 }
+
+/**
+ * Samples the exact pixel color at viewport coordinates `(viewX, viewY)` on the rendered PDF canvas
+ * (using the center pixel with graceful bounds clamping) for the Eyedropper tool.
+ */
+export function sampleCanvasPixelColor(
+  canvasEl: HTMLCanvasElement | null,
+  viewX: number,
+  viewY: number,
+  viewWidth: number,
+  viewHeight: number
+): string | null {
+  if (!canvasEl || !canvasEl.width || !canvasEl.height || !viewWidth || !viewHeight) {
+    return null;
+  }
+  try {
+    const ctx = canvasEl.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+    const px = Math.max(0, Math.min(canvasEl.width - 1, Math.round((viewX / viewWidth) * canvasEl.width)));
+    const py = Math.max(0, Math.min(canvasEl.height - 1, Math.round((viewY / viewHeight) * canvasEl.height)));
+    const d = ctx.getImageData(px, py, 1, 1).data;
+    const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0");
+    return `#${toHex(d[0])}${toHex(d[1])}${toHex(d[2])}`;
+  } catch {
+    return null;
+  }
+}
+
+export type MultiAlignAction =
+  | "left"
+  | "centerH"
+  | "right"
+  | "top"
+  | "centerV"
+  | "bottom"
+  | "distributeH"
+  | "distributeV";
+
+/**
+ * Aligns or evenly distributes a group of selected marks cleanly, preserving relative geometry
+ * for freehand drawings (`points`) and directed lines/arrows (`x2, y2`).
+ */
+export function computeMultiAlignMarks(
+  marks: Mark[],
+  selectedIds: string[],
+  getBounds: (m: Mark) => { x: number; y: number; w: number; h: number },
+  action: MultiAlignAction
+): Mark[] {
+  const idSet = new Set(selectedIds);
+  const targets = marks
+    .filter((m) => idSet.has(m.id) && !m.locked)
+    .map((m) => ({ mark: m, box: getBounds(m) }));
+
+  if (targets.length < 2) return marks;
+
+  const deltas = new Map<string, { dx: number; dy: number }>();
+
+  const minX = Math.min(...targets.map((t) => t.box.x));
+  const maxX = Math.max(...targets.map((t) => t.box.x + t.box.w));
+  const minY = Math.min(...targets.map((t) => t.box.y));
+  const maxY = Math.max(...targets.map((t) => t.box.y + t.box.h));
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+
+  if (action === "left") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: minX - t.box.x, dy: 0 }));
+  } else if (action === "centerH") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: midX - (t.box.x + t.box.w / 2), dy: 0 }));
+  } else if (action === "right") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: maxX - (t.box.x + t.box.w), dy: 0 }));
+  } else if (action === "top") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: 0, dy: minY - t.box.y }));
+  } else if (action === "centerV") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: 0, dy: midY - (t.box.y + t.box.h / 2) }));
+  } else if (action === "bottom") {
+    targets.forEach((t) => deltas.set(t.mark.id, { dx: 0, dy: maxY - (t.box.y + t.box.h) }));
+  } else if (action === "distributeH" && targets.length >= 3) {
+    const sorted = [...targets].sort((a, b) => a.box.x - b.box.x);
+    const totalW = sorted.reduce((acc, t) => acc + t.box.w, 0);
+    const span = sorted[sorted.length - 1].box.x + sorted[sorted.length - 1].box.w - sorted[0].box.x;
+    const gap = (span - totalW) / (sorted.length - 1);
+    let cursor = sorted[0].box.x;
+    sorted.forEach((t) => {
+      deltas.set(t.mark.id, { dx: cursor - t.box.x, dy: 0 });
+      cursor += t.box.w + gap;
+    });
+  } else if (action === "distributeV" && targets.length >= 3) {
+    const sorted = [...targets].sort((a, b) => a.box.y - b.box.y);
+    const totalH = sorted.reduce((acc, t) => acc + t.box.h, 0);
+    const span = sorted[sorted.length - 1].box.y + sorted[sorted.length - 1].box.h - sorted[0].box.y;
+    const gap = (span - totalH) / (sorted.length - 1);
+    let cursor = sorted[0].box.y;
+    sorted.forEach((t) => {
+      deltas.set(t.mark.id, { dx: 0, dy: cursor - t.box.y });
+      cursor += t.box.h + gap;
+    });
+  }
+
+  return marks.map((m) => {
+    const d = deltas.get(m.id);
+    if (!d || (Math.abs(d.dx) < 0.01 && Math.abs(d.dy) < 0.01)) return m;
+    const rdx = Math.round(d.dx * 10) / 10;
+    const rdy = Math.round(d.dy * 10) / 10;
+    return {
+      ...m,
+      x: Math.round((m.x + rdx) * 10) / 10,
+      y: Math.round((m.y + rdy) * 10) / 10,
+      x2: m.x2 !== undefined ? Math.round((m.x2 + rdx) * 10) / 10 : m.x2,
+      y2: m.y2 !== undefined ? Math.round((m.y2 + rdy) * 10) / 10 : m.y2,
+      points: m.points?.map((p) => ({
+        x: Math.round((p.x + rdx) * 10) / 10,
+        y: Math.round((p.y + rdy) * 10) / 10
+      }))
+    };
+  });
+}

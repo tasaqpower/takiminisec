@@ -48,7 +48,9 @@ import {
   Lock,
   Unlock,
   ArrowUpToLine,
-  ArrowDownToLine
+  ArrowDownToLine,
+  Bookmark,
+  Pipette
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
@@ -94,7 +96,25 @@ import {
 } from "@/lib/pdf-layers";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
 import { PDF_FONTS, pdfFont, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
-import { sampleCanvasBackgroundColor, computeSnapPosition, type SnapGuide } from "@/lib/pdf-workspace-helpers";
+import {
+  sampleCanvasBackgroundColor,
+  sampleCanvasPixelColor,
+  computeSnapPosition,
+  computeMultiAlignMarks,
+  type SnapGuide,
+  type MultiAlignAction
+} from "@/lib/pdf-workspace-helpers";
+import {
+  loadCustomFonts,
+  saveCustomFontFile,
+  type CustomFontEntry
+} from "@/lib/custom-fonts";
+import {
+  loadVaultAssets,
+  saveVaultAsset,
+  deleteVaultAsset,
+  type VaultAsset
+} from "@/lib/asset-vault";
 import { PdfPageThumb } from "@/components/PdfPageThumb";
 import { useAutosave } from "@/features/autosave/useAutosave";
 import { AutosaveIndicator } from "@/features/autosave/AutosaveIndicator";
@@ -115,9 +135,12 @@ import {
   WhiteoutControls,
   ShapeControls,
   MarkSelectionControls,
+  MultiSelectControls,
   type ShapeKind
 } from "@/features/toolbar";
 import { LayersPanel } from "@/features/layers/LayersPanel";
+import { AssetVaultPanel } from "@/features/vault/AssetVaultPanel";
+import { ImageCropModal } from "@/features/image-editor/ImageCropModal";
 import { detectImagesOnPage } from "@/features/image-editor/imageDetector";
 import type { PdfImageItem, PdfDetectedImage, PdfImageEdit } from "@/features/image-editor/imageTypes";
 import { FindReplaceBar } from "@/features/find-replace/FindReplaceBar";
@@ -162,26 +185,38 @@ function getMeasureContext(): CanvasRenderingContext2D | null {
   return measureCanvasCtx;
 }
 
-function getTextDimensions(m: Mark, previewFontMap?: Map<string, string>) {
+function getTextDimensions(
+  m: Mark,
+  previewFontMap?: Map<string, string>,
+  customFontCssMap?: Map<string, string>
+) {
   if (m.ocrSourceCropDataUrl && !m.ocrTextDirty && m.w && m.h) {
     return { w: m.w, h: m.h };
   }
   const lines = (m.text || "").split("\n");
   const ctx = getMeasureContext();
-  const lineHeight = m.size * 1.25;
+  const lineMult = (typeof m.lineHeight === "number" && Number.isFinite(m.lineHeight) && m.lineHeight >= 0.7 && m.lineHeight <= 4)
+    ? m.lineHeight
+    : 1.25;
+  const letterSp = (typeof m.letterSpacing === "number" && Number.isFinite(m.letterSpacing)) ? m.letterSpacing : 0;
+  const lineHeight = m.size * lineMult;
   const totalH = Math.max(Math.ceil(lines.length * lineHeight) + 4, m.size * 1.2);
 
   if (ctx) {
     const fontStyle = m.italic ? "italic " : "";
     const fontWeight = m.bold ? "bold " : "normal ";
+    const customFam = m.customFontId && customFontCssMap ? customFontCssMap.get(m.customFontId) : undefined;
     const regFam = (!m.fontOverridden && m.originalFontName && previewFontMap)
       ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
       : undefined;
-    const family = resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFam);
+    const family = customFam
+      ? `"${customFam}", sans-serif`
+      : resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFam);
     ctx.font = `${fontStyle}${fontWeight}${m.size}px ${family}`;
     let maxW = 0;
     for (const l of lines) {
-      const w = ctx.measureText(l || " ").width;
+      const charCount = Array.from(l || " ").length;
+      const w = ctx.measureText(l || " ").width + Math.max(0, charCount - 1) * letterSp;
       if (w > maxW) maxW = w;
     }
     return {
@@ -192,7 +227,7 @@ function getTextDimensions(m: Mark, previewFontMap?: Map<string, string>) {
 
   const maxLen = Math.max(...lines.map(l => l.length), 1);
   const charW = m.font === "serif" ? 0.52 : (m.font === "courier" ? 0.60 : 0.58);
-  const textW = Math.ceil(maxLen * m.size * charW) + 8;
+  const textW = Math.ceil(maxLen * m.size * charW + Math.max(0, maxLen - 1) * letterSp) + 8;
   const w = Math.max(textW, 25);
   return { w, h: Math.ceil(totalH) };
 }
@@ -493,8 +528,20 @@ export default function Workspace({
   const [shapeStrokeWidth, setShapeStrokeWidth] = useState(2);
   const [shapeOpacity, setShapeOpacity] = useState(1);
   const [showLayersPanel, setShowLayersPanel] = useState(false);
+  const [showVaultPanel, setShowVaultPanel] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
   const [flattenExport, setFlattenExport] = useState(false);
+  const [customFonts, setCustomFonts] = useState<CustomFontEntry[]>([]);
+  const [customFontId, setCustomFontId] = useState<string | undefined>(undefined);
+  const [textLineHeight, setTextLineHeight] = useState<number>(1.25);
+  const [textLetterSpacing, setTextLetterSpacing] = useState<number>(0);
+  const [vaultAssets, setVaultAssets] = useState<VaultAsset[]>([]);
+  const [croppingImageId, setCroppingImageId] = useState<string | null>(null);
+  const [eyedropperTarget, setEyedropperTarget] = useState<"selected" | "text" | "whiteout" | "shape" | "draw" | null>(null);
+  const [eyedropperPreview, setEyedropperPreview] = useState<{ x: number; y: number; hex: string } | null>(null);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
+  const [marqueeRect, setMarqueeRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [groupDragDelta, setGroupDragDelta] = useState<{ dx: number; dy: number } | null>(null);
   const [isSpaceHeld, setIsSpaceHeld] = useState(false);
   const [isPanningActive, setIsPanningActive] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
@@ -535,6 +582,12 @@ export default function Workspace({
   const editor = useRef<HTMLDivElement>(null);
   const mergeInput = useRef<HTMLInputElement>(null);
   const insertImageInputRef = useRef<HTMLInputElement>(null);
+  const customFontInputRef = useRef<HTMLInputElement>(null);
+  const multiSelectedIdsRef = useRef<string[]>(multiSelectedIds);
+  multiSelectedIdsRef.current = multiSelectedIds;
+  const customFontCssMap = new Map<string, string>(customFonts.map((f) => [f.id, f.cssFamily]));
+  const customFontCssMapRef = useRef<Map<string, string>>(customFontCssMap);
+  customFontCssMapRef.current = customFontCssMap;
   const imageEditsRef = useRef<PdfImageEdit[]>(imageEdits);
   imageEditsRef.current = imageEdits;
   const selectedImageIdRef = useRef<string | null>(selectedImageId);
@@ -655,6 +708,20 @@ export default function Workspace({
   const previewFontMapRef = useRef<Map<string, string>>(new Map());
   previewFontMapRef.current = previewFontMap;
   const cleanCache = useRef(new WeakMap<TextRemoval[], { source: Uint8Array; result: Uint8Array }>());
+
+  // Load user-uploaded custom fonts (.ttf/.otf) & Asset Vault items from IndexedDB
+  useEffect(() => {
+    let activeLoad = true;
+    void loadCustomFonts().then((fonts) => {
+      if (activeLoad) setCustomFonts(fonts);
+    }).catch(() => {});
+    void loadVaultAssets().then((assets) => {
+      if (activeLoad) setVaultAssets(assets);
+    }).catch(() => {});
+    return () => {
+      activeLoad = false;
+    };
+  }, []);
 
   // Register non-subset embedded PDF TrueType fonts as live browser FontFaces so preview matches the PDF
   useEffect(() => {
@@ -811,9 +878,10 @@ export default function Workspace({
           e.preventDefault();
           copySelectedToClipboard();
         }
-      } else if (kind === "pdf" && !inEditable && key === "d" && (selectedRef.current || selectedOriginalRef.current || selectedImageIdRef.current)) {
+      } else if (kind === "pdf" && !inEditable && key === "d" && (multiSelectedIdsRef.current.length > 0 || selectedRef.current || selectedOriginalRef.current || selectedImageIdRef.current)) {
         e.preventDefault();
-        duplicateSelected();
+        if (multiSelectedIdsRef.current.length >= 2) duplicateMultiSelected();
+        else duplicateSelected();
       } else if (kind === "pdf" && !inEditable && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
         setZoom((z) => Math.min(3, Math.round((z + 0.15) * 20) / 20));
@@ -1350,8 +1418,15 @@ export default function Workspace({
         setDimensions({ width: view.width, height: view.height, baseWidth: base.width, baseHeight: base.height });
         const c = canvas.current;
         if (!c || cancelled) return;
+        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5);
+        let renderScale = desiredDpr * zoom;
+        const estPixels = view.width * view.height * renderScale * renderScale;
+        const MAX_CANVAS_PIXELS = 16_777_216;
+        if (estPixels > MAX_CANVAS_PIXELS) {
+          renderScale = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, view.width * view.height));
+        }
         const viewport = page.getViewport({
-          scale: Math.min(window.devicePixelRatio || 1, 2) * zoom,
+          scale: renderScale,
           rotation: (page.rotate + current.rotation) % 360
         });
         // Offscreen-first rendering: avoids white flash and flickering
@@ -1392,6 +1467,9 @@ export default function Workspace({
     finishInlineEdit();
     setSelected(null);
     setSelectedOriginal(null);
+    setMultiSelectedIds([]);
+    setEyedropperTarget(null);
+    setEyedropperPreview(null);
   }, [active, tool]);
 
   useEffect(() => {
@@ -2223,7 +2301,7 @@ export default function Workspace({
         });
       },
       exportPdfCurrent: async () => {
-        return await exportPdf(bytes!, state.pages, state.marks, state.removals, pageImages);
+        return await exportPdf(bytes!, state.pages, state.marks, state.removals, pageImages, customFonts);
       },
       applyOcrResults: (res: any) => handleApplyOcr(res)
     };
@@ -2558,6 +2636,7 @@ export default function Workspace({
       setTool("select");
       setSelected(null);
       setSelectedOriginal(null);
+      setMultiSelectedIds([]);
       setSelectedImageId(newImg.id);
       toast.success("Görsel sayfaya eklendi.");
     } catch {
@@ -2781,6 +2860,287 @@ export default function Workspace({
     }
   }
 
+  async function handleUploadCustomFontFile(file: File) {
+    try {
+      const entry = await saveCustomFontFile(file);
+      setCustomFonts((prev) => [...prev, entry]);
+      if (selectedRef.current || selectedOriginalRef.current || editingOriginalRef.current) {
+        updateActiveFormat({ customFontId: entry.id, fontOverridden: true });
+      } else {
+        setCustomFontId(entry.id);
+      }
+      toast.success(`Özel yazı tipi yüklendi: ${entry.name}`);
+    } catch (err) {
+      toast.error((err as Error).message || "Yazı tipi yüklenemedi.");
+    }
+  }
+
+  function applyEyedropperColor(hex: string) {
+    const target = eyedropperTarget;
+    setEyedropperTarget(null);
+    setEyedropperPreview(null);
+    if (!target) return;
+    if (target === "selected") {
+      updateActiveFormat({ color: hex });
+    } else if (target === "text") {
+      setColor(hex);
+    } else if (target === "whiteout") {
+      setWhiteoutMode("solid");
+      setWhiteoutColor(hex);
+    } else if (target === "shape") {
+      setShapeStrokeColor(hex);
+    } else if (target === "draw") {
+      setDrawColor(hex);
+    }
+    toast.success(`Renk alındı: ${hex.toUpperCase()}`);
+  }
+
+  async function handleSaveSelectedImageToVault() {
+    const img = activeSelectedImage;
+    if (!img) return;
+    const saved = await saveVaultAsset({
+      kind: "logo",
+      name: img.name || "Kayıtlı Logo",
+      dataUrl: img.dataUrl || img.previewUrl,
+      format: img.format || "png",
+      width: img.w,
+      height: img.h
+    });
+    setVaultAssets((prev) => [saved, ...prev]);
+    toast.success("Görsel Kasaya kaydedildi.");
+  }
+
+  async function handleSaveSelectedSignatureToVault() {
+    const m = panelMark;
+    if (!m || !m.image) return;
+    const saved = await saveVaultAsset({
+      kind: "signature",
+      name: m.name || `İmza (${new Date().toLocaleDateString("tr-TR")})`,
+      dataUrl: m.image,
+      format: "png",
+      width: m.w,
+      height: m.h
+    });
+    setVaultAssets((prev) => [saved, ...prev]);
+    toast.success("İmza Kasaya kaydedildi.");
+  }
+
+  async function handleUploadLogoToVault(file: File) {
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error("Görsel en fazla 15 MB olabilir.");
+      return;
+    }
+    try {
+      const rawDataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => (typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Okunamadı")));
+        reader.onerror = () => reject(new Error("Okunamadı"));
+        reader.readAsDataURL(file);
+      });
+      const imgEl = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Geçersiz görsel"));
+        el.src = rawDataUrl;
+      });
+      let finalUrl = rawDataUrl;
+      let fmt: "png" | "jpeg" = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name) ? "jpeg" : "png";
+      if (fmt !== "jpeg" && file.type !== "image/png") {
+        const c = document.createElement("canvas");
+        c.width = imgEl.naturalWidth || 300;
+        c.height = imgEl.naturalHeight || 200;
+        c.getContext("2d")?.drawImage(imgEl, 0, 0);
+        finalUrl = c.toDataURL("image/png");
+        fmt = "png";
+      }
+      const saved = await saveVaultAsset({
+        kind: "logo",
+        name: file.name.replace(/\.[^.]+$/, "").slice(0, 32) || "Logo",
+        dataUrl: finalUrl,
+        format: fmt,
+        width: imgEl.naturalWidth || 160,
+        height: imgEl.naturalHeight || 100
+      });
+      setVaultAssets((prev) => [saved, ...prev]);
+      toast.success("Logo Kasaya eklendi.");
+    } catch {
+      toast.error("Logo Kasaya eklenemedi.");
+    }
+  }
+
+  async function handleSaveTextToVault(title: string, textBody: string) {
+    const saved = await saveVaultAsset({
+      kind: "text",
+      name: title,
+      text: textBody,
+      fontSize: size,
+      color,
+      bold
+    });
+    setVaultAssets((prev) => [saved, ...prev]);
+    toast.success("Hazır metin Kasaya kaydedildi.");
+  }
+
+  async function handleDeleteVaultAsset(id: string) {
+    await deleteVaultAsset(id);
+    setVaultAssets((prev) => prev.filter((a) => a.id !== id));
+    toast.success("Öğe Kasadan silindi.");
+  }
+
+  function handleInsertVaultAsset(asset: VaultAsset) {
+    if (!current || kind !== "pdf") return;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    const pageIdx = current.index;
+
+    if (asset.kind === "text" && asset.text) {
+      const m: Mark = {
+        id: crypto.randomUUID(),
+        page: pageIdx,
+        kind: "text",
+        x: Math.round(baseW * 0.25),
+        y: Math.round(baseH * 0.35),
+        w: 220,
+        h: 28,
+        color: asset.color || color,
+        size: asset.fontSize || size,
+        text: asset.text,
+        font,
+        customFontId,
+        bold: Boolean(asset.bold),
+        italic: false,
+        lineHeight: textLineHeight,
+        letterSpacing: textLetterSpacing,
+        opacity: 1,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx),
+        name: asset.name
+      };
+      addMark(m);
+      setTool("select");
+      toast.success("Hazır metin sayfaya eklendi.");
+      return;
+    }
+
+    if (asset.kind === "signature" && asset.dataUrl) {
+      const w = Math.min(200, asset.width || 160);
+      const h = asset.width && asset.height ? Math.round((w / asset.width) * asset.height) : 64;
+      const m: Mark = {
+        id: crypto.randomUUID(),
+        page: pageIdx,
+        kind: "signature",
+        x: Math.max(20, Math.round((baseW - w) / 2)),
+        y: Math.max(20, Math.round((baseH - h) / 2)),
+        w,
+        h,
+        color: "#1e293b",
+        size: 16,
+        image: asset.dataUrl,
+        opacity: 1,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx),
+        name: asset.name
+      };
+      addMark(m);
+      setTool("select");
+      toast.success("Kayıtlı imza sayfaya eklendi.");
+      return;
+    }
+
+    if (asset.dataUrl) {
+      const natW = Math.max(24, asset.width || 180);
+      const natH = Math.max(24, asset.height || 120);
+      const maxW = Math.min(240, baseW * 0.42);
+      const maxH = Math.min(220, baseH * 0.35);
+      const sc = Math.min(1, maxW / natW, maxH / natH);
+      const drawW = Math.max(24, Math.round(natW * sc));
+      const drawH = Math.max(24, Math.round(natH * sc));
+      const newImg: PdfImageEdit = {
+        id: `img_${crypto.randomUUID()}`,
+        page: pageIdx,
+        x: Math.max(16, Math.round((baseW - drawW) / 2)),
+        y: Math.max(16, Math.round((baseH - drawH) / 2)),
+        w: drawW,
+        h: drawH,
+        rotation: 0,
+        opacity: 1,
+        dataUrl: asset.dataUrl,
+        previewUrl: asset.dataUrl,
+        format: asset.format || "png",
+        name: asset.name,
+        isOriginal: false,
+        isModified: true,
+        deleted: false,
+        isMovable: true,
+        pixelWidth: natW,
+        pixelHeight: natH,
+        zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, pageIdx)
+      };
+      setHistory((h) => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+      setFuture([]);
+      const nextImages = [...imageEditsRef.current, newImg];
+      imageEditsRef.current = nextImages;
+      setImageEdits(nextImages);
+      setDirty(true);
+      setTool("select");
+      setSelected(null);
+      setSelectedOriginal(null);
+      setMultiSelectedIds([]);
+      setSelectedImageId(newImg.id);
+      toast.success("Kayıtlı logo sayfaya eklendi.");
+    }
+  }
+
+  function handleMultiAlign(action: MultiAlignAction) {
+    const ids = multiSelectedIdsRef.current;
+    if (ids.length < 2) return;
+    const cur = stateRef.current;
+    const nextMarks = computeMultiAlignMarks(cur.marks, ids, getMarkBounds, action);
+    change({ ...cur, marks: nextMarks });
+    toast.success("Seçili öğeler hizalandı.");
+  }
+
+  function duplicateMultiSelected() {
+    const ids = multiSelectedIdsRef.current;
+    if (ids.length < 2) return;
+    const cur = stateRef.current;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    let nextZ = getNextZIndex(cur.marks, imageEditsRef.current, current?.index ?? active);
+    const clones: Mark[] = [];
+    for (const id of ids) {
+      const orig = cur.marks.find((m) => m.id === id);
+      if (!orig) continue;
+      clones.push({
+        ...orig,
+        id: crypto.randomUUID(),
+        sourceId: undefined,
+        locked: false,
+        x: Math.min(Math.max(0, baseW - 24), orig.x + 16),
+        y: Math.min(Math.max(0, baseH - 24), orig.y + 16),
+        x2: orig.x2 !== undefined ? Math.min(Math.max(0, baseW), orig.x2 + 16) : undefined,
+        y2: orig.y2 !== undefined ? Math.min(Math.max(0, baseH), orig.y2 + 16) : undefined,
+        points: orig.points?.map((pt) => ({ x: pt.x + 16, y: pt.y + 16 })),
+        zIndex: nextZ
+      });
+      nextZ += 10;
+    }
+    if (!clones.length) return;
+    change({ ...cur, marks: [...cur.marks, ...clones] });
+    setMultiSelectedIds(clones.map((c) => c.id));
+    setSelected(null);
+    toast.success(`${clones.length} öğe çoğaltıldı.`);
+  }
+
+  function deleteMultiSelected() {
+    const ids = multiSelectedIdsRef.current;
+    if (!ids.length) return;
+    const idSet = new Set(ids);
+    const cur = stateRef.current;
+    change({ ...cur, marks: cur.marks.filter((m) => !idSet.has(m.id)) });
+    setMultiSelectedIds([]);
+    setSelected(null);
+    toast.success(`${ids.length} öğe silindi.`);
+  }
+
   function clearPageDrawings() {
     const nextMarks = state.marks.filter(m => !(m.page === active && m.kind === "draw"));
     if (nextMarks.length !== state.marks.length) {
@@ -2800,6 +3160,11 @@ export default function Workspace({
       }
 
       if (e.key === "Escape") {
+        if (eyedropperTarget) {
+          setEyedropperTarget(null);
+          setEyedropperPreview(null);
+          return;
+        }
         if (contextMenu) {
           setContextMenu(null);
           return;
@@ -2807,7 +3172,8 @@ export default function Workspace({
         if (isEditingInline) {
           e.preventDefault();
           cancelInlineEdit();
-        } else if (selected || selectedOriginal || selectedImageId) {
+        } else if (multiSelectedIds.length > 0 || selected || selectedOriginal || selectedImageId) {
+          setMultiSelectedIds([]);
           setSelected(null);
           setSelectedOriginal(null);
           setSelectedImageId(null);
@@ -2819,13 +3185,14 @@ export default function Workspace({
         return;
       }
 
-      if ((e.key === "Delete" || e.key === "Backspace") && (selected || selectedOriginal || selectedImageId)) {
+      if ((e.key === "Delete" || e.key === "Backspace") && (multiSelectedIds.length > 0 || selected || selectedOriginal || selectedImageId)) {
         e.preventDefault();
-        deleteSelected();
+        if (multiSelectedIds.length >= 2) deleteMultiSelected();
+        else deleteSelected();
         return;
       }
 
-      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (selected || selectedOriginal || selectedImageId)) {
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && (multiSelectedIds.length > 0 || selected || selectedOriginal || selectedImageId)) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
         let dx = 0;
@@ -2835,7 +3202,24 @@ export default function Workspace({
         if (e.key === "ArrowLeft") dx = -step;
         if (e.key === "ArrowRight") dx = step;
 
-        if (selectedImageId) {
+        if (multiSelectedIds.length >= 2) {
+          const idSet = new Set(multiSelectedIds);
+          change({
+            ...state,
+            marks: state.marks.map(item =>
+              idSet.has(item.id) && !item.locked
+                ? {
+                    ...item,
+                    x: Math.max(0, Math.min(dimensions.baseWidth, item.x + dx)),
+                    y: Math.max(0, Math.min(dimensions.baseHeight, item.y + dy)),
+                    x2: item.x2 !== undefined ? Math.max(0, Math.min(dimensions.baseWidth, item.x2 + dx)) : item.x2,
+                    y2: item.y2 !== undefined ? Math.max(0, Math.min(dimensions.baseHeight, item.y2 + dy)) : item.y2,
+                    points: item.kind === "draw" ? item.points?.map(p => ({ x: p.x + dx, y: p.y + dy })) : item.points
+                  }
+                : item
+            )
+          });
+        } else if (selectedImageId) {
           const img = imageEditsRef.current.find(item => item.id === selectedImageId && !item.deleted);
           if (img && !img.locked && img.isMovable !== false) {
             const nextX = Math.max(0, Math.min(dimensions.baseWidth - img.w, img.x + dx));
@@ -2876,7 +3260,7 @@ export default function Workspace({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selected, selectedOriginal, selectedImageId, editingId, contextMenu, state, dimensions]);
+  }, [selected, selectedOriginal, selectedImageId, multiSelectedIds, eyedropperTarget, editingId, contextMenu, state, dimensions]);
 
   function addMark(mark: Mark) {
     const withZ: Mark =
@@ -2931,8 +3315,11 @@ export default function Workspace({
       size: kind === "draw" ? drawSize : kind === "shape" ? shapeStrokeWidth : size,
       text,
       font,
+      customFontId: kind === "text" ? customFontId : undefined,
       bold,
       italic,
+      lineHeight: kind === "text" ? textLineHeight : undefined,
+      letterSpacing: kind === "text" ? textLetterSpacing : undefined,
       image: sig || undefined,
       opacity:
         kind === "highlight"
@@ -3056,12 +3443,32 @@ export default function Workspace({
   function pointerDown(e: React.PointerEvent) {
     if (busy || rendering || !current || compareOriginal || isSpaceHeld) return;
     if (e.button === 2) return;
+    if (eyedropperTarget) {
+      e.preventDefault();
+      e.stopPropagation();
+      const box = surface.current?.getBoundingClientRect();
+      if (box && box.width && box.height) {
+        const vx = e.clientX - box.left;
+        const vy = e.clientY - box.top;
+        const hex = sampleCanvasPixelColor(canvas.current, vx, vy, box.width, box.height);
+        if (hex) {
+          applyEyedropperColor(hex);
+          return;
+        }
+      }
+      setEyedropperTarget(null);
+      setEyedropperPreview(null);
+      return;
+    }
     setContextMenu(null);
     if (tool === "select") {
       if (editingId) finishInlineEdit();
       setSelected(null);
       setSelectedOriginal(null);
       setSelectedImageId(null);
+      setMultiSelectedIds([]);
+      const p = basePoint(e);
+      gesture.current = { marquee: true, start: p };
       return;
     }
     e.preventDefault();
@@ -3107,6 +3514,20 @@ export default function Workspace({
   }
 
   function pointerMove(e: React.PointerEvent) {
+    if (eyedropperTarget) {
+      const box = surface.current?.getBoundingClientRect();
+      if (box && box.width && box.height) {
+        const vx = e.clientX - box.left;
+        const vy = e.clientY - box.top;
+        if (vx >= 0 && vy >= 0 && vx <= box.width && vy <= box.height) {
+          const hex = sampleCanvasPixelColor(canvas.current, vx, vy, box.width, box.height);
+          if (hex) {
+            setEyedropperPreview({ x: vx, y: vy, hex });
+          }
+        }
+      }
+      return;
+    }
     if (tool === "draw" && isEraser && e.buttons === 1) {
       const p = basePoint(e);
       const hitRadius = Math.max(12, drawSize * 2);
@@ -3122,6 +3543,28 @@ export default function Workspace({
     const g = gesture.current;
     if (!g) return;
     const p = basePoint(e);
+
+    if (g.marquee) {
+      const rx = Math.min(p.x, g.start.x);
+      const ry = Math.min(p.y, g.start.y);
+      const rw = Math.abs(p.x - g.start.x);
+      const rh = Math.abs(p.y - g.start.y);
+      if (rw > 4 || rh > 4) {
+        const rect = { x: rx, y: ry, w: rw, h: rh };
+        g.rect = rect;
+        setMarqueeRect(rect);
+      }
+      return;
+    }
+
+    if (g.groupMove) {
+      const dx = Math.round((p.x - g.start.x) * 10) / 10;
+      const dy = Math.round((p.y - g.start.y) * 10) / 10;
+      g.dx = dx;
+      g.dy = dy;
+      setGroupDragDelta({ dx, dy });
+      return;
+    }
 
     // If pending conversion of original text, check if movement threshold exceeded!
     if (g.pendingOriginal) {
@@ -3263,6 +3706,57 @@ export default function Workspace({
   function pointerUp() {
     const g = gesture.current;
     if (!g) return;
+    if (g.marquee) {
+      const r = g.rect as { x: number; y: number; w: number; h: number } | undefined;
+      if (r && r.w > 6 && r.h > 6) {
+        const pageIdx = current?.index ?? active;
+        const hits = stateRef.current.marks
+          .filter((m) => m.page === pageIdx && !m.hidden && !m.locked && !m.sourceId?.startsWith("cover-") && !m.id.startsWith("cover-"))
+          .filter((m) => {
+            const b = getMarkBounds(m);
+            return b.x < r.x + r.w && b.x + b.w > r.x && b.y < r.y + r.h && b.y + b.h > r.y;
+          })
+          .map((m) => m.id);
+        if (hits.length >= 2) {
+          setMultiSelectedIds(hits);
+          setSelected(null);
+        } else if (hits.length === 1) {
+          setSelected(hits[0]);
+          setMultiSelectedIds([]);
+        }
+      }
+      setMarqueeRect(null);
+      gesture.current = null;
+      return;
+    }
+    if (g.groupMove) {
+      const dx = g.dx || 0;
+      const dy = g.dy || 0;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        const idSet = new Set<string>(g.ids || []);
+        const cur = stateRef.current;
+        const pageW = dimensions.baseWidth || dimensions.width || 595;
+        const pageH = dimensions.baseHeight || dimensions.height || 842;
+        commitSession(g.initialSnapshot, {
+          ...cur,
+          marks: cur.marks.map((item) =>
+            idSet.has(item.id) && !item.locked
+              ? {
+                  ...item,
+                  x: Math.max(0, Math.min(pageW, Math.round((item.x + dx) * 10) / 10)),
+                  y: Math.max(0, Math.min(pageH, Math.round((item.y + dy) * 10) / 10)),
+                  x2: item.x2 !== undefined ? Math.max(0, Math.min(pageW, Math.round((item.x2 + dx) * 10) / 10)) : item.x2,
+                  y2: item.y2 !== undefined ? Math.max(0, Math.min(pageH, Math.round((item.y2 + dy) * 10) / 10)) : item.y2,
+                  points: item.kind === "draw" ? item.points?.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })) : item.points
+                }
+              : item
+          )
+        });
+      }
+      setGroupDragDelta(null);
+      gesture.current = null;
+      return;
+    }
     if (g.pendingOriginal) {
       applyDraft(null);
       gesture.current = null;
@@ -3442,7 +3936,7 @@ export default function Workspace({
           return;
         }
         if (format === "pdf") {
-          let finalPdf = await exportPdf(bytes, pages, state.marks, state.removals, pageImages);
+          let finalPdf = await exportPdf(bytes, pages, state.marks, state.removals, pageImages, customFonts);
           if (pdfAnnotations.length > 0) {
             finalPdf = await writeAnnotationsToPdf(finalPdf, pdfAnnotations);
           }
@@ -3459,7 +3953,7 @@ export default function Workspace({
           download(finalPdf, `${name || "belge"}.pdf`);
           void clearCurrentDraft();
         } else {
-          const edited = await exportPdf(bytes, pages, state.marks, state.removals, pageImages);
+          const edited = await exportPdf(bytes, pages, state.marks, state.removals, pageImages, customFonts);
           const extracted = await extractPdfText(edited);
           if (!extracted.trim()) throw Error("Bu PDF’de seçilebilir metin bulunamadı. Taranmış belgeler için OCR gerekir.");
           if (format === "txt") download(new Blob([extracted], { type: "text/plain;charset=utf-8" }), `${name || "belge"}.txt`);
@@ -3530,7 +4024,7 @@ export default function Workspace({
 
   function getMarkBounds(m: Mark): { x: number; y: number; w: number; h: number } {
     if (m.kind === "text") {
-      const d = getTextDimensions(m, previewFontMap);
+      const d = getTextDimensions(m, previewFontMap, customFontCssMap);
       return { x: m.x, y: m.y, w: d.w, h: d.h };
     }
     if (m.kind === "draw") {
@@ -3545,25 +4039,68 @@ export default function Workspace({
   function drawMark(m: Mark) {
     if (m.hidden) return null;
     const isSelected = selected === m.id;
+    const isMultiSelected = multiSelectedIds.includes(m.id);
     const isEditing = editingId === m.id;
     const isText = m.kind === "text";
     const isLineOrArrow = m.kind === "shape" && (m.shapeType === "line" || m.shapeType === "arrow");
     const box = getMarkBounds(m);
     const isCover = Boolean(m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
     const isLocked = Boolean(m.locked);
+    const customFam = m.customFontId ? customFontCssMap.get(m.customFontId) : undefined;
     const regFace = (!m.fontOverridden && m.originalFontName)
       ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
       : undefined;
-    const markFontFamily = resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFace);
+    const markFontFamily = customFam
+      ? `"${customFam}", sans-serif`
+      : resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFace);
+    const lineMult = (typeof m.lineHeight === "number" && Number.isFinite(m.lineHeight) && m.lineHeight >= 0.7 && m.lineHeight <= 4)
+      ? m.lineHeight
+      : 1.25;
+    const letterSp = (typeof m.letterSpacing === "number" && Number.isFinite(m.letterSpacing)) ? m.letterSpacing : 0;
 
     const handleMarkPointerDown = (e: React.PointerEvent) => {
+      if (eyedropperTarget) return;
       if (tool !== "select" || isEditing || isCover || e.button === 2) return;
       e.stopPropagation();
       e.preventDefault();
       setContextMenu(null);
-      setSelected(m.id);
       setSelectedOriginal(null);
       setSelectedImageId(null);
+
+      // Shift+Click toggles item in multi-selection
+      if (e.shiftKey && !isLocked) {
+        setMultiSelectedIds((prev) => {
+          const base = prev.length > 0 ? prev : (selectedRef.current && selectedRef.current !== m.id ? [selectedRef.current] : []);
+          const next = base.includes(m.id) ? base.filter((id) => id !== m.id) : [...base, m.id];
+          if (next.length === 1) {
+            setSelected(next[0]);
+            return [];
+          }
+          setSelected(null);
+          return next;
+        });
+        return;
+      }
+
+      // Dragging any item inside an active multi-selection moves the entire group together
+      if (multiSelectedIdsRef.current.length >= 2 && multiSelectedIdsRef.current.includes(m.id)) {
+        if (isLocked) return;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
+        gesture.current = {
+          groupMove: true,
+          ids: multiSelectedIdsRef.current,
+          start: basePoint(e),
+          initialSnapshot: stateRef.current,
+          dx: 0,
+          dy: 0
+        };
+        return;
+      }
+
+      setMultiSelectedIds([]);
+      setSelected(m.id);
       if (isLocked) return;
       try {
         e.currentTarget.setPointerCapture(e.pointerId);
@@ -3667,13 +4204,19 @@ export default function Workspace({
       );
     };
 
+    const groupShift = isMultiSelected && groupDragDelta
+      ? `translate(${groupDragDelta.dx} ${groupDragDelta.dy})`
+      : "";
+    const rotTransform = isText && m.angle ? `rotate(${m.angle} ${m.x} ${m.y + m.size})` : "";
+    const gTransform = [groupShift, rotTransform].filter(Boolean).join(" ") || undefined;
+
     return (
       <g
         key={m.id}
-        transform={isText && m.angle ? `rotate(${m.angle} ${m.x} ${m.y + m.size})` : undefined}
+        transform={gTransform}
         className={tool === "select" && !isCover ? "selectable-mark" : ""}
         style={isLocked ? { cursor: "default" } : undefined}
-        pointerEvents={isCover ? "none" : undefined}
+        pointerEvents={isCover || eyedropperTarget ? "none" : undefined}
         onPointerDown={handleMarkPointerDown}
         onContextMenu={handleMarkContextMenu}
         onDoubleClick={e => {
@@ -3703,7 +4246,8 @@ export default function Workspace({
                   fontWeight: m.bold ? 700 : 400,
                   fontStyle: m.italic ? "italic" : "normal",
                   color: m.color,
-                  lineHeight: 1.25,
+                  lineHeight: lineMult,
+                  letterSpacing: letterSp ? `${letterSp}px` : undefined,
                   caretColor: "#6552df",
                   backgroundColor: m.bg || m.ocrBackgroundColor || undefined
                 }}
@@ -3752,6 +4296,8 @@ export default function Workspace({
                   fontFamily={markFontFamily}
                   fontWeight={m.bold ? 700 : 400}
                   fontStyle={m.italic ? "italic" : "normal"}
+                  letterSpacing={letterSp ? `${letterSp}px` : undefined}
+                  textRendering="geometricPrecision"
                   fill={m.color}
                   opacity={m.opacity ?? 1}
                 >
@@ -3759,7 +4305,7 @@ export default function Workspace({
                     <tspan
                       key={i}
                       x={m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x}
-                      dy={i ? m.size * 1.25 : 0}
+                      dy={i ? m.size * lineMult : 0}
                     >
                       {line || " "}
                     </tspan>
@@ -3819,10 +4365,10 @@ export default function Workspace({
           </>
         )}
 
-        {isSelected && !isCover && (
+        {(isSelected || isMultiSelected) && !isCover && (
           <>
             <rect
-              className={`selection-frame ${isEditing ? "is-editing" : ""} ${isLocked ? "is-locked" : ""}`}
+              className={`selection-frame ${isEditing ? "is-editing" : ""} ${isLocked ? "is-locked" : ""} ${isMultiSelected && !isSelected ? "is-multi" : ""}`}
               x={box.x - 4}
               y={box.y - 2}
               width={box.w + 8}
@@ -3832,13 +4378,13 @@ export default function Workspace({
               onPointerDown={handleMarkPointerDown}
               onContextMenu={handleMarkContextMenu}
               onDoubleClick={e => {
-                if (isText && !isLocked) {
+                if (isText && !isLocked && !isMultiSelected) {
                   e.stopPropagation();
                   startInlineEditMark(m);
                 }
               }}
             />
-            {!isEditing && !isLocked && m.kind !== "draw" && !isLineOrArrow &&
+            {isSelected && !isMultiSelected && !isEditing && !isLocked && m.kind !== "draw" && !isLineOrArrow &&
               renderResizeHandles(
                 box.x - 4,
                 box.y - 2,
@@ -4044,12 +4590,39 @@ export default function Workspace({
               className={`toolbar-chip-btn ${showLayersPanel ? "active" : ""}`}
               aria-pressed={showLayersPanel}
               title="Sayfa Katmanları Paneli (Öne Getir / Arkaya Gönder / Kilitle / Gizle)"
-              onClick={() => setShowLayersPanel(v => !v)}
+              onClick={() => {
+                setShowLayersPanel(v => {
+                  const next = !v;
+                  if (next) setShowVaultPanel(false);
+                  return next;
+                });
+              }}
             >
               <Layers size={14} />
               <span className="hidden lg:inline">Katmanlar</span>
               {panelLayers.length > 0 && (
                 <span className="layers-count-pill">{panelLayers.length}</span>
+              )}
+            </button>
+
+            {/* Saved Signature, Logo & Snippet Vault Toggle */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${showVaultPanel ? "active" : ""}`}
+              aria-pressed={showVaultPanel}
+              title="Kayıtlı İmza, Logo ve Hazır Metin Kasası"
+              onClick={() => {
+                setShowVaultPanel(v => {
+                  const next = !v;
+                  if (next) setShowLayersPanel(false);
+                  return next;
+                });
+              }}
+            >
+              <Bookmark size={14} />
+              <span className="hidden xl:inline">Kasa</span>
+              {vaultAssets.length > 0 && (
+                <span className="layers-count-pill">{vaultAssets.length}</span>
               )}
             </button>
 
@@ -4115,9 +4688,19 @@ export default function Workspace({
                 }}
                 onBringForward={() => handleReorderLayer(activeSelectedImage.id, "image", "forward")}
                 onSendBackward={() => handleReorderLayer(activeSelectedImage.id, "image", "backward")}
+                onCrop={() => setCroppingImageId(activeSelectedImage.id)}
+                onSaveToVault={() => void handleSaveSelectedImageToVault()}
                 onDuplicate={duplicateSelected}
                 onDelete={(id) => handleDeleteLayer(id, "image")}
                 onDeselect={() => setSelectedImageId(null)}
+              />
+            ) : multiSelectedIds.length >= 2 ? (
+              <MultiSelectControls
+                count={multiSelectedIds.length}
+                onAlign={handleMultiAlign}
+                onDuplicateAll={duplicateMultiSelected}
+                onDeleteAll={deleteMultiSelected}
+                onClear={() => setMultiSelectedIds([])}
               />
             ) : tool === "select" ? (
               panelMark?.kind === "signature" || panelMark?.kind === "stamp" ? (
@@ -4129,6 +4712,7 @@ export default function Workspace({
                   onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
                   onSendBackward={() => handleReorderLayer(panelMark.id, "mark", "backward")}
                   onToggleLock={() => handleToggleLayerLock(panelMark.id, "mark")}
+                  onSaveToVault={() => void handleSaveSelectedSignatureToVault()}
                   onDeleteSignature={deleteSelected}
                   onDone={() => {
                     finishInlineEdit();
@@ -4146,6 +4730,8 @@ export default function Workspace({
                   onOpacityChange={setWhiteoutOpacity}
                   withBorder={whiteoutBorder}
                   onWithBorderChange={setWhiteoutBorder}
+                  onPickEyedropper={() => setEyedropperTarget(t => (t === "selected" ? null : "selected"))}
+                  eyedropperActive={eyedropperTarget === "selected"}
                   selectedMark={panelMark}
                   onUpdateMark={updateActiveFormat}
                   onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
@@ -4170,6 +4756,8 @@ export default function Workspace({
                   onStrokeWidthChange={setShapeStrokeWidth}
                   opacity={shapeOpacity}
                   onOpacityChange={setShapeOpacity}
+                  onPickEyedropper={() => setEyedropperTarget(t => (t === "selected" ? null : "selected"))}
+                  eyedropperActive={eyedropperTarget === "selected"}
                   selectedMark={panelMark}
                   onUpdateMark={updateActiveFormat}
                   onBringForward={() => handleReorderLayer(panelMark.id, "mark", "forward")}
@@ -4204,6 +4792,10 @@ export default function Workspace({
                   onBringForward={activeMark ? () => handleReorderLayer(activeMark.id, "mark", "forward") : undefined}
                   onSendBackward={activeMark ? () => handleReorderLayer(activeMark.id, "mark", "backward") : undefined}
                   onToggleLock={activeMark ? () => handleToggleLayerLock(activeMark.id, "mark") : undefined}
+                  customFonts={customFonts}
+                  onUploadCustomFont={() => customFontInputRef.current?.click()}
+                  onPickEyedropper={() => setEyedropperTarget(t => (t === "selected" ? null : "selected"))}
+                  eyedropperActive={eyedropperTarget === "selected"}
                   onDelete={deleteSelected}
                   onDone={() => {
                     finishInlineEdit();
@@ -4218,14 +4810,24 @@ export default function Workspace({
               <TextAddControls
                 font={font}
                 onFontChange={setFont}
+                customFontId={customFontId}
+                onCustomFontChange={setCustomFontId}
+                customFonts={customFonts}
+                onUploadCustomFont={() => customFontInputRef.current?.click()}
                 size={size}
                 onSizeChange={setSize}
+                lineHeight={textLineHeight}
+                onLineHeightChange={setTextLineHeight}
+                letterSpacing={textLetterSpacing}
+                onLetterSpacingChange={setTextLetterSpacing}
                 bold={bold}
                 onBoldChange={setBold}
                 italic={italic}
                 onItalicChange={setItalic}
                 color={color}
                 onColorChange={setColor}
+                onPickEyedropper={() => setEyedropperTarget(t => (t === "text" ? null : "text"))}
+                eyedropperActive={eyedropperTarget === "text"}
                 align={textAlign}
                 onAlignChange={setTextAlign}
                 onQuickAdd={() => {
@@ -4245,6 +4847,8 @@ export default function Workspace({
                 onOpacityChange={setWhiteoutOpacity}
                 withBorder={whiteoutBorder}
                 onWithBorderChange={setWhiteoutBorder}
+                onPickEyedropper={() => setEyedropperTarget(t => (t === "whiteout" ? null : "whiteout"))}
+                eyedropperActive={eyedropperTarget === "whiteout"}
               />
             ) : tool === "shape" ? (
               <ShapeControls
@@ -4258,6 +4862,8 @@ export default function Workspace({
                 onStrokeWidthChange={setShapeStrokeWidth}
                 opacity={shapeOpacity}
                 onOpacityChange={setShapeOpacity}
+                onPickEyedropper={() => setEyedropperTarget(t => (t === "shape" ? null : "shape"))}
+                eyedropperActive={eyedropperTarget === "shape"}
                 onInsertQuickStamp={insertQuickStamp}
               />
             ) : tool === "highlight" ? (
@@ -4280,6 +4886,8 @@ export default function Workspace({
                 isEraser={isEraser}
                 onToggleEraser={() => setIsEraser(e => !e)}
                 onClearPageDrawings={clearPageDrawings}
+                onPickEyedropper={() => setEyedropperTarget(t => (t === "draw" ? null : "draw"))}
+                eyedropperActive={eyedropperTarget === "draw"}
                 hasDrawings={state.marks.some(m => m.page === currentPageIdx && m.kind === "draw")}
               />
             ) : tool === "signature" ? (
@@ -4288,6 +4896,7 @@ export default function Workspace({
                 selectedSignatureMark={panelMark?.kind === "signature" ? panelMark : null}
                 onOpenSignDialog={() => setSignOpen(true)}
                 onUpdateFormat={updateActiveFormat}
+                onSaveToVault={panelMark?.image ? () => void handleSaveSelectedSignatureToVault() : undefined}
                 onDeleteSignature={deleteSelected}
                 onDone={() => {
                   finishInlineEdit();
@@ -4298,7 +4907,7 @@ export default function Workspace({
             ) : null}
           </fieldset>
 
-          <div className={`pdf-workarea ${showLayersPanel ? "has-layers-panel" : ""}`}>
+          <div className={`pdf-workarea ${showLayersPanel || showVaultPanel ? "has-layers-panel" : ""}`}>
             <aside className="page-panel">
               <div className="panel-heading">
                 <strong>Sayfalar</strong>
@@ -4414,15 +5023,20 @@ export default function Workspace({
                   </div>
                 )}
                 <div
-                  className={`pdf-surface tool-${tool}`}
+                  className={`pdf-surface tool-${tool} ${eyedropperTarget ? "eyedropper-active" : ""}`}
                   ref={surface}
                   style={{ width: dimensions.width * zoom, height: dimensions.height * zoom }}
                   onPointerDown={pointerDown}
                   onPointerMove={pointerMove}
                   onPointerUp={pointerUp}
+                  onPointerLeave={() => {
+                    if (eyedropperTarget) setEyedropperPreview(null);
+                  }}
                   onPointerCancel={() => {
                     setSnapGuides([]);
                     setDragCoords(null);
+                    setMarqueeRect(null);
+                    setGroupDragDelta(null);
                     gesture.current = null;
                     applyDraft(null);
                   }}
@@ -4638,11 +5252,13 @@ export default function Workspace({
                             }
                             setSelected(null);
                             setSelectedOriginal(null);
+                            setMultiSelectedIds([]);
                             setSelectedImageId(id);
                           }}
                           onContextMenu={(id, e) => {
                             setSelected(null);
                             setSelectedOriginal(null);
+                            setMultiSelectedIds([]);
                             setSelectedImageId(id);
                             setContextMenu({ x: e.clientX, y: e.clientY, targetType: "image", targetId: id });
                           }}
@@ -4666,8 +5282,8 @@ export default function Workspace({
                       );
                     })}
 
-                  {/* Layer 92: Active new-item live draft + magnetic snap guides */}
-                  {!compareOriginal && (isNewDraftMark || snapGuides.length > 0) && (
+                  {/* Layer 92: Active new-item live draft, marquee selection + magnetic snap guides */}
+                  {!compareOriginal && (isNewDraftMark || snapGuides.length > 0 || marqueeRect) && (
                     <svg
                       className="annotation-layer"
                       style={{ zIndex: 92 }}
@@ -4675,6 +5291,16 @@ export default function Workspace({
                     >
                       <g transform={transform}>
                         {isNewDraftMark && draft && drawMark(draft)}
+                        {marqueeRect && (
+                          <rect
+                            className="marquee-selection-box"
+                            x={marqueeRect.x}
+                            y={marqueeRect.y}
+                            width={marqueeRect.w}
+                            height={marqueeRect.h}
+                            rx={2}
+                          />
+                        )}
                         {snapGuides.map((g, idx) =>
                           g.axis === "x" ? (
                             <line
@@ -4704,6 +5330,19 @@ export default function Workspace({
                         )}
                       </g>
                     </svg>
+                  )}
+
+                  {eyedropperTarget && eyedropperPreview && (
+                    <div
+                      className="eyedropper-loupe"
+                      style={{
+                        left: Math.min(dimensions.width * zoom - 104, Math.max(8, eyedropperPreview.x + 14)),
+                        top: Math.max(8, eyedropperPreview.y - 34)
+                      }}
+                    >
+                      <span className="eyedropper-swatch" style={{ backgroundColor: eyedropperPreview.hex }} />
+                      <span>{eyedropperPreview.hex.toUpperCase()}</span>
+                    </div>
                   )}
 
                   {dragCoords && (
@@ -4900,6 +5539,7 @@ export default function Workspace({
               onSelect={(id, type) => {
                 setTool("select");
                 setCompareOriginal(false);
+                setMultiSelectedIds([]);
                 finishInlineEdit();
                 setSelectedOriginal(null);
                 if (type === "mark") {
@@ -4914,6 +5554,17 @@ export default function Workspace({
               onToggleHidden={handleToggleLayerHidden}
               onToggleLock={handleToggleLayerLock}
               onDelete={handleDeleteLayer}
+            />
+
+            {/* Collapsible Right-Side Saved Signature, Logo & Snippet Vault */}
+            <AssetVaultPanel
+              open={showVaultPanel}
+              onClose={() => setShowVaultPanel(false)}
+              assets={vaultAssets}
+              onInsertAsset={handleInsertVaultAsset}
+              onDeleteAsset={(id) => void handleDeleteVaultAsset(id)}
+              onUploadLogoAsset={(f) => void handleUploadLogoToVault(f)}
+              onSaveTextAsset={(title, body) => void handleSaveTextToVault(title, body)}
             />
           </div>
 
@@ -5155,6 +5806,50 @@ export default function Workspace({
           const f = e.target.files?.[0];
           if (f) void insertImageFromFile(f);
           e.target.value = "";
+        }}
+      />
+
+      <input
+        type="file"
+        className="sr-only"
+        tabIndex={-1}
+        ref={customFontInputRef}
+        accept=".ttf,.otf"
+        aria-label="Özel yazı tipi dosyası yükle"
+        onChange={e => {
+          const f = e.target.files?.[0];
+          if (f) void handleUploadCustomFontFile(f);
+          e.target.value = "";
+        }}
+      />
+
+      <ImageCropModal
+        open={Boolean(croppingImageId)}
+        image={croppingImageId ? (imageEdits.find(i => i.id === croppingImageId && !i.deleted) || null) : null}
+        onClose={() => setCroppingImageId(null)}
+        onApply={({ dataUrl, format: fmt, pixelWidth, pixelHeight, newW, newH }) => {
+          if (!croppingImageId) return;
+          setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+          setFuture([]);
+          setImageEdits(prev =>
+            prev.map(i =>
+              i.id === croppingImageId
+                ? {
+                    ...i,
+                    dataUrl,
+                    previewUrl: dataUrl,
+                    format: fmt,
+                    pixelWidth,
+                    pixelHeight,
+                    w: newW,
+                    h: newH,
+                    isModified: true
+                  }
+                : i
+            )
+          );
+          setDirty(true);
+          toast.success("Görsel kırpıldı.");
         }}
       />
 

@@ -45,6 +45,9 @@ export type Mark = {
   sourceId?: string;
   opacity?: number;
   align?: "left" | "center" | "right";
+  lineHeight?: number;
+  letterSpacing?: number;
+  customFontId?: string;
   bg?: string;
   zIndex?: number;
   locked?: boolean;
@@ -268,12 +271,25 @@ export function stem(name:string){return name.replace(/\.[^.]+$/,"")||"belge"}
 export async function imagePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const bytes=await file.arrayBuffer();const image=/\.png$/i.test(file.name)?await out.embedPng(bytes):await out.embedJpg(bytes);const page=out.addPage([595.28,841.89]);const scale=Math.min(515/image.width,762/image.height);const w=image.width*scale,h=image.height*scale;page.drawImage(image,{x:(595.28-w)/2,y:(841.89-h)/2,width:w,height:h})}return out.save()}
 export async function mergePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const doc=await PDFDocument.load(await file.arrayBuffer());for(const page of await out.copyPages(doc,doc.getPageIndices()))out.addPage(page)}return out.save()}
 function col(hex:string){const n=parseInt(hex.replace("#",""),16);return rgb(((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255)}
-export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],removals:TextRemoval[]=[],images:any[]=[]){
+export async function exportPdf(
+  bytes: Uint8Array,
+  pages: PageItem[],
+  marks: Mark[],
+  removals: TextRemoval[] = [],
+  images: any[] = [],
+  customFonts: { id: string; bytes: Uint8Array }[] = []
+){
   const visibleMarksInput = marks.filter(m => !m.hidden);
   const pageRemovals = removals.filter(r=>!r.id.startsWith("ocr-")&&pages.some(p=>p.index===r.page));
   const replacements: PdfTextReplacement[] = [];
   for (const m of visibleMarksInput) {
-    if (m.kind === "text" && m.sourceId) {
+    if (
+      m.kind === "text" &&
+      m.sourceId &&
+      !m.customFontId &&
+      (!m.letterSpacing || Math.abs(m.letterSpacing) < 0.01) &&
+      (!m.lineHeight || Math.abs(m.lineHeight - 1.25) < 0.01)
+    ) {
       const rem = pageRemovals.find(r => r.id === m.sourceId && r.page === m.page);
       if (rem && Array.isArray(rem.quad) && rem.quad.length === 8 && rem.quad.every(Number.isFinite)) {
         replacements.push({
@@ -346,9 +362,23 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
     return { isBold, isItalic, origStr, category, effectiveFontCat };
   };
 
+   const customFontMap = new Map(customFonts.map((cf) => [cf.id, cf.bytes]));
    for(const m of marks.filter(m=>m.kind==="text")){
      if (m.ocrSourceCropDataUrl && !m.ocrTextDirty) {
        continue; // Rendered via PNG crop image
+     }
+     // 0. User-uploaded custom TrueType/OpenType font (.ttf / .otf)
+     if (m.customFontId && customFontMap.has(m.customFontId)) {
+       const key = "CUSTOM_" + m.customFontId;
+       if (!fonts.has(key)) {
+         try {
+           const embeddedCustom = await out.embedFont(customFontMap.get(m.customFontId)!, { subset: false });
+           fonts.set(key, embeddedCustom);
+         } catch (err) {
+           console.warn("Could not embed custom font, falling back:", err);
+         }
+       }
+       if (fonts.has(key)) continue;
      }
      const { isBold, isItalic, origStr, effectiveFontCat } = resolveMarkStyle(m);
      const textVal = m.text || "";
@@ -552,7 +582,11 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
        let fontObj: Awaited<ReturnType<typeof out.embedFont>>;
        let needsObliqueItalic = false;
        let needsSyntheticBold = false;
-       if (useOrigFont && origCandidate) {
+       if (m.customFontId && fonts.has("CUSTOM_" + m.customFontId)) {
+         fontObj = fonts.get("CUSTOM_" + m.customFontId)!;
+         if (isItalic) needsObliqueItalic = true;
+         if (isBold) needsSyntheticBold = true;
+       } else if (useOrigFont && origCandidate) {
          fontObj = fonts.get("ORIG_" + origCandidate.key)!;
        } else if (isCourierAllowed && fonts.has("Courier_" + stdCourierName)) {
          fontObj = fonts.get("Courier_" + stdCourierName)!;
@@ -572,8 +606,23 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
          }
        }
        const fontSizePdf = m.size / unit;
-       const lineH = m.size * 1.25;
-       const drawTextLine = (lineStr: string, lx: number, ly: number) => {
+       const lineMult = (typeof m.lineHeight === "number" && Number.isFinite(m.lineHeight) && m.lineHeight >= 0.7 && m.lineHeight <= 4)
+         ? m.lineHeight
+         : 1.25;
+       const lineH = m.size * lineMult;
+       const letterSp = (typeof m.letterSpacing === "number" && Number.isFinite(m.letterSpacing)) ? m.letterSpacing : 0;
+
+       const measureLineWidth = (lineStr: string): number => {
+         const chars = Array.from(lineStr);
+         try {
+           const baseW = fontObj.widthOfTextAtSize(lineStr || " ", fontSizePdf) * unit;
+           return baseW + Math.max(0, chars.length - 1) * letterSp;
+         } catch {
+           return (chars.length || 1) * m.size * 0.55 + Math.max(0, chars.length - 1) * letterSp;
+         }
+       };
+
+       const drawTextRun = (str: string, lx: number, ly: number) => {
          const [px, py] = point(lx, ly);
          const drawOpts: any = {
            x: px,
@@ -599,27 +648,43 @@ export async function exportPdf(bytes:Uint8Array,pages:PageItem[],marks:Mark[],r
              setLineWidth(Math.max(0.2, fontSizePdf * 0.032)),
              setStrokingRgbColor(cr, cg, cb)
            );
-           page.drawText(lineStr, drawOpts);
+           page.drawText(str, drawOpts);
            page.pushOperators(popGraphicsState());
          } else {
-           page.drawText(lineStr, drawOpts);
+           page.drawText(str, drawOpts);
          }
        };
 
-       if (m.align === "center" || m.align === "right") {
-         const lines = textVal.split("\n");
-         const lineWidths = lines.map(l => {
-           try { return fontObj.widthOfTextAtSize(l || " ", fontSizePdf) * unit; }
-           catch { return (l.length || 1) * m.size * 0.55; }
-         });
+       const drawSingleLine = (lineStr: string, lx: number, ly: number) => {
+         if (Math.abs(letterSp) > 0.01) {
+           let cx = lx;
+           for (const ch of Array.from(lineStr)) {
+             drawTextRun(ch, cx, ly);
+             let chW = m.size * 0.55;
+             try { chW = fontObj.widthOfTextAtSize(ch, fontSizePdf) * unit; } catch {}
+             cx += chW + letterSp;
+           }
+         } else {
+           drawTextRun(lineStr, lx, ly);
+         }
+       };
+
+       const lines = textVal.split("\n");
+       if (m.align === "center" || m.align === "right" || Math.abs(letterSp) > 0.01 || lines.length > 1) {
+         const lineWidths = lines.map(measureLineWidth);
          const boxW = Math.max(m.w || 0, ...lineWidths);
          lines.forEach((lineStr, idx) => {
            const lw = lineWidths[idx] || 0;
-           const offsetX = m.align === "center" ? (boxW - lw) / 2 : (boxW - lw);
-           drawTextLine(lineStr, m.x + offsetX, m.y + m.size + idx * lineH);
+           const offsetX =
+             m.align === "center"
+               ? (boxW - lw) / 2
+               : m.align === "right"
+               ? (boxW - lw)
+               : 0;
+           drawSingleLine(lineStr, m.x + offsetX, m.y + m.size + idx * lineH);
          });
        } else {
-         drawTextLine(textVal, m.x, m.y + m.size);
+         drawTextRun(textVal, m.x, m.y + m.size);
        }
       }
       if(m.kind==="whiteout"){

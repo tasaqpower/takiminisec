@@ -8,3 +8,4 @@ export { PageActionsMenu, type PageActionsMenuProps } from "./PageActionsMenu";
 export { WhiteoutControls, type WhiteoutControlsProps } from "./WhiteoutControls";
 export { ShapeControls, type ShapeControlsProps, type ShapeKind } from "./ShapeControls";
 export { MarkSelectionControls, type MarkSelectionControlsProps } from "./MarkSelectionControls";
+export { MultiSelectControls, type MultiSelectControlsProps } from "./MultiSelectControls";

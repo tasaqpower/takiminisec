@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { Eraser, Trash2, Pen } from "lucide-react";
+import { Eraser, Trash2, Pen, Pipette } from "lucide-react";
 
 export interface DrawControlsProps {
   color: string;
@@ -13,6 +13,8 @@ export interface DrawControlsProps {
   isEraser: boolean;
   onToggleEraser: () => void;
   onClearPageDrawings: () => void;
+  onPickEyedropper?: () => void;
+  eyedropperActive?: boolean;
   hasDrawings?: boolean;
   disabled?: boolean;
 }
@@ -35,6 +37,8 @@ export function DrawControls({
   isEraser,
   onToggleEraser,
   onClearPageDrawings,
+  onPickEyedropper,
+  eyedropperActive = false,
   hasDrawings = true,
   disabled = false
 }: DrawControlsProps) {
@@ -103,6 +107,23 @@ export function DrawControls({
             disabled={disabled}
             onChange={(e) => onColorChange(e.target.value)}
           />
+          {onPickEyedropper && (
+            <button
+              type="button"
+              aria-label="Damlalık"
+              aria-pressed={eyedropperActive}
+              title="Damlalık: PDF sayfasından renk al"
+              disabled={disabled}
+              onClick={onPickEyedropper}
+              className={`ml-0.5 w-6 h-6 flex items-center justify-center rounded transition-colors ${
+                eyedropperActive
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-500 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700"
+              }`}
+            >
+              <Pipette size={13} />
+            </button>
+          )}
         </div>
       )}
 

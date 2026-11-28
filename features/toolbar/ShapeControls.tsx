@@ -14,7 +14,8 @@ import {
   Lock,
   Unlock,
   Copy,
-  Trash2
+  Trash2,
+  Pipette
 } from "lucide-react";
 import type { Mark } from "@/lib/documents";
 
@@ -32,6 +33,8 @@ export interface ShapeControlsProps {
   opacity: number;
   onOpacityChange: (op: number) => void;
   onInsertQuickStamp?: (kind: "check" | "cross" | "date") => void;
+  onPickEyedropper?: () => void;
+  eyedropperActive?: boolean;
   selectedMark?: Mark | null;
   onUpdateMark?: (updates: Partial<Mark>) => void;
   onBringForward?: () => void;
@@ -63,6 +66,8 @@ export function ShapeControls({
   opacity,
   onOpacityChange,
   onInsertQuickStamp,
+  onPickEyedropper,
+  eyedropperActive = false,
   selectedMark,
   onUpdateMark,
   onBringForward,
@@ -154,6 +159,23 @@ export function ShapeControls({
           className="w-4 h-4 rounded cursor-pointer border-0 bg-transparent p-0 m-0 ml-0.5"
         />
       </div>
+      {onPickEyedropper && (
+        <button
+          type="button"
+          aria-label="Damlalık ile sayfadan renk al"
+          aria-pressed={eyedropperActive}
+          title="Damlalık: PDF sayfasından renk kopyala"
+          disabled={disabled}
+          onClick={onPickEyedropper}
+          className={`w-8 h-8 flex items-center justify-center rounded-md border transition-colors ${
+            eyedropperActive
+              ? "bg-indigo-600 text-white border-indigo-500 shadow-xs"
+              : "bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700"
+          }`}
+        >
+          <Pipette size={14} />
+        </button>
+      )}
 
       {/* Optional Fill Color (for Rect & Ellipse) */}
       {supportsFill && (

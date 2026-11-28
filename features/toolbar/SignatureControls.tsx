@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { PenLine, Trash2, Check, RefreshCw, ArrowUp, ArrowDown, Lock, Unlock } from "lucide-react";
+import { PenLine, Trash2, Check, RefreshCw, ArrowUp, ArrowDown, Lock, Unlock, BookmarkPlus } from "lucide-react";
 import type { Mark } from "@/lib/documents";
 
 export interface SignatureControlsProps {
@@ -12,6 +12,7 @@ export interface SignatureControlsProps {
   onBringForward?: () => void;
   onSendBackward?: () => void;
   onToggleLock?: () => void;
+  onSaveToVault?: () => void;
   onDeleteSignature: () => void;
   onDone?: () => void;
   disabled?: boolean;
@@ -25,6 +26,7 @@ export function SignatureControls({
   onBringForward,
   onSendBackward,
   onToggleLock,
+  onSaveToVault,
   onDeleteSignature,
   onDone,
   disabled = false
@@ -111,6 +113,20 @@ export function SignatureControls({
             }`}
           >
             {selectedSignatureMark.locked ? <Lock size={13} /> : <Unlock size={13} />}
+          </button>
+        )}
+
+        {/* Save to Vault */}
+        {onSaveToVault && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onSaveToVault}
+            title="Bu imzayı Kasaya kaydet (sonraki belgelerde tek tıkla kullan)"
+            className="h-8 px-2 flex items-center gap-1 text-xs bg-slate-50 dark:bg-slate-800/80 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+          >
+            <BookmarkPlus size={13} />
+            <span className="hidden lg:inline">Kasaya Kaydet</span>
           </button>
         )}
 

@@ -14,7 +14,9 @@ import {
   FlipVertical2,
   Lock,
   Unlock,
-  Copy
+  Copy,
+  Crop,
+  BookmarkPlus
 } from "lucide-react";
 import type { PdfImageItem } from "@/features/image-editor/imageTypes";
 
@@ -26,6 +28,8 @@ export interface ImageControlsProps {
   onBringForward?: () => void;
   onSendBackward?: () => void;
   onDuplicate?: () => void;
+  onCrop?: () => void;
+  onSaveToVault?: () => void;
   disabled?: boolean;
 }
 
@@ -37,6 +41,8 @@ export function ImageControls({
   onBringForward,
   onSendBackward,
   onDuplicate,
+  onCrop,
+  onSaveToVault,
   disabled = false
 }: ImageControlsProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -113,6 +119,35 @@ export function ImageControls({
         >
           <ArrowDown size={13} />
           <span className="hidden xl:inline">Arkaya</span>
+        </button>
+      )}
+
+      {/* Crop Image */}
+      {onCrop && (
+        <button
+          type="button"
+          aria-label="Görseli kırp"
+          title="Görseli kırp (Crop)"
+          disabled={disabled}
+          onClick={onCrop}
+          className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
+        >
+          <Crop size={13} />
+          <span className="hidden lg:inline">Kırp</span>
+        </button>
+      )}
+
+      {/* Save to Vault */}
+      {onSaveToVault && (
+        <button
+          type="button"
+          aria-label="Kasaya kaydet"
+          title="Bu görseli / logoyu Kasaya kaydet"
+          disabled={disabled}
+          onClick={onSaveToVault}
+          className="h-7 w-7 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
+        >
+          <BookmarkPlus size={13} />
         </button>
       )}
 
