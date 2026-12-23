@@ -58,6 +58,7 @@ function computeFontMatchQuality(
   const origLower = (originalFontName || "").toLowerCase();
   const isExact = (
     (origLower.includes("liberation") && fontVal === "sans") ||
+    ((origLower.includes("notosans") || origLower.includes("noto sans")) && fontVal === "notosans") ||
     ((origLower.includes("times") || origLower.includes("tinos")) && fontVal === "times") ||
     ((origLower.includes("calibri") || origLower.includes("carlito")) && fontVal === "calibri") ||
     ((origLower.includes("cambria") || origLower.includes("caladea")) && fontVal === "cambria") ||

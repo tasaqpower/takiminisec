@@ -239,6 +239,8 @@ export function isFontCharacterSupported(
   // Embedded TrueType fonts with native Turkish/Unicode support
   const isUnicodeFont = (
     norm.includes("liberation") ||
+    norm.includes("notosans") ||
+    norm.includes("noto sans") ||
     norm.includes("tinos") ||
     norm.includes("carlito") ||
     norm.includes("caladea") ||
@@ -517,7 +519,7 @@ export async function exportPdf(
        const candidate = embeddedOrigFontStreams.get(origKey);
        if (candidate) {
          // Prefer our complete static TTFs when the PDF only embedded a subset of the exact same bundled open-source font
-         const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|tinos|carlito|caladea|cousine|roboto|couriernew)/.test(origKey);
+         const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|notosans|tinos|carlito|caladea|cousine|roboto|couriernew)/.test(origKey);
          if (!isBundledEquiv) {
            let cached = embeddedOrigFontCache.get(candidate.key);
            if (cached === undefined) {

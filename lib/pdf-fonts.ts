@@ -1,5 +1,6 @@
 export const PDF_FONTS = [
   { value: "sans", label: "Arial / Helvetica (Liberation Sans)", family: '"Forma Sans", Arial, Helvetica, sans-serif', file: "LiberationSans-Regular.ttf" },
+  { value: "notosans", label: "Noto Sans (e-Devlet / Modern)", family: '"Forma Noto", "Noto Sans", "Forma Sans", sans-serif', file: "NotoSans-Regular.ttf" },
   { value: "calibri", label: "Calibri (Carlito)", family: '"Forma Calibri", Calibri, "Forma Sans", sans-serif', file: "Carlito-Regular.ttf" },
   { value: "times", label: "Times New Roman (Tinos)", family: '"Forma Times", "Times New Roman", Times, serif', file: "Tinos-Regular.ttf" },
   { value: "cambria", label: "Cambria / Georgia (Caladea)", family: '"Forma Cambria", Cambria, Georgia, serif', file: "Caladea-Regular.ttf" },
@@ -57,7 +58,10 @@ export function classifyPdfFontFamily(name?: string): PdfFont {
   if (/roboto/i.test(raw)) {
     return "roboto";
   }
-  if (/(?:calibri|carlito|aptos|segoe|candara|corbel|tahoma|trebuchet|myriad|opensans|lato|inter|sourcesans|notosans|ptsans)/i.test(raw)) {
+  if (/noto[-_ ]?sans/i.test(raw)) {
+    return "notosans";
+  }
+  if (/(?:calibri|carlito|aptos|segoe|candara|corbel|tahoma|trebuchet|myriad|opensans|lato|inter|sourcesans|ptsans)/i.test(raw)) {
     return "calibri";
   }
   if (/\blora\b/i.test(raw)) {
@@ -99,6 +103,7 @@ export function resolvePreviewCssFontFamily(
     if (clean && !/^(?:sans\s*serif|serif|monospace|g_d\d+_f\d+|f\d+)$/i.test(clean)) {
       parts.push(`"${clean.replace(/"/g, "")}"`);
       if (/times/i.test(clean)) parts.push('"Times New Roman"', '"Forma Times"', "Times");
+      if (/noto\s*sans/i.test(clean)) parts.push('"Noto Sans"', '"Forma Noto"');
       if (/calibri/i.test(clean)) parts.push("Calibri", '"Forma Calibri"');
       if (/cambria/i.test(clean)) parts.push("Cambria", '"Forma Cambria"');
       if (/georgia/i.test(clean)) parts.push("Georgia", '"Forma Cambria"');

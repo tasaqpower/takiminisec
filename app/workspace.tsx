@@ -2088,7 +2088,10 @@ export default function Workspace({
         setViewPdf(next);
       } catch (e) {
         if (!stopped) {
-          setPreviewError((e as Error).message);
+          const msg = (e as Error)?.message || "Metin önizlemesi güncellenemedi.";
+          console.error("Preview text removal failed:", e);
+          setPreviewError(msg);
+          toast.error(msg);
           setRendering(false);
         }
       }
@@ -2352,6 +2355,8 @@ export default function Workspace({
     const origNameLower = (item.originalFontName || item.fontName || "").toLowerCase();
     const hasNativeUnicodeFont = Boolean(
       origNameLower.includes("liberation") ||
+      origNameLower.includes("notosans") ||
+      origNameLower.includes("noto sans") ||
       origNameLower.includes("tinos") ||
       origNameLower.includes("carlito") ||
       origNameLower.includes("caladea") ||

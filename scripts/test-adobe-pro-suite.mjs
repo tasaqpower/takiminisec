@@ -676,4 +676,147 @@ await test('15. Zero-Sırıtma: Embedded TTF font reuse (Carlito / Calibri metri
   assert.ok(Math.abs((editedItem.y + editedItem.size) - (items[0].y + items[0].size)) < 0.8, 'Baseline drift must be < 0.8pt');
 });
 
+await test('16. Form XObject & e-Devlet NotoSans: remove 11.09.2026 inside Form XObject without overlap or image loss', async () => {
+  const studentPdfPath = path.resolve('outputs/qa/test-exported-student-doc.pdf');
+  assert.ok(fs.existsSync(studentPdfPath), 'Expected outputs/qa/test-exported-student-doc.pdf fixture');
+  const srcBytes = new Uint8Array(fs.readFileSync(studentPdfPath));
+
+  const loaded = await documents.loadPdf(srcBytes);
+  const items = await pdfTextMod.editablePageText(await loaded.getPage(1), srcBytes);
+  await loaded.loadingTask.destroy();
+
+  const dateItem = items.find((i) => i.text.trim() === '11.09.2026');
+  assert.ok(dateItem, 'Must locate 11.09.2026 inside Form XObject');
+  assert.equal(dateItem.fontFamily, 'notosans', `Expected NotoSans classification, got ${dateItem.fontFamily}`);
+
+  // 1) Preview removal path (removePdfText) MUST succeed and strip 11.09.2026 cleanly
+  const previewClean = await pdfTextMod.removePdfText(srcBytes, [
+    { id: dateItem.id, page: dateItem.page, quad: dateItem.quad },
+  ]);
+  const previewText = await documents.extractPdfText(previewClean);
+  assert.ok(!previewText.includes('11.09.2026'), 'Preview clean PDF must completely remove 11.09.2026');
+  assert.ok(previewText.includes('T.C'), 'Sibling text inside the same Form XObject must remain intact');
+
+  // 2) Full export path replacing 11.09.2026 -> 22.12.2026
+  const edited = await documents.exportPdf(
+    srcBytes,
+    [{ index: 0, rotation: 0 }],
+    [{
+      id: 'edit-date',
+      page: 0,
+      kind: 'text',
+      x: dateItem.x,
+      y: dateItem.y,
+      w: dateItem.w,
+      h: dateItem.h,
+      originalX: dateItem.x,
+      originalY: dateItem.y,
+      originalSize: dateItem.size,
+      originalWidth: dateItem.w,
+      scaleX: dateItem.scaleX,
+      size: dateItem.size,
+      color: dateItem.color,
+      font: dateItem.fontFamily,
+      originalFontName: dateItem.originalFontName,
+      originalText: dateItem.text,
+      bold: Boolean(dateItem.bold),
+      italic: Boolean(dateItem.italic),
+      sourceId: dateItem.id,
+      text: '22.12.2026',
+    }],
+    [{ id: dateItem.id, page: dateItem.page, quad: dateItem.quad }]
+  );
+
+  const editedText = await documents.extractPdfText(edited);
+  assert.ok(!editedText.includes('11.09.2026'), 'Old date 11.09.2026 must be 100% gone (zero overlap)');
+  assert.ok(editedText.includes('22.12.2026'), 'New date 22.12.2026 must be present');
+  assert.ok(editedText.includes('T.C'), 'Sibling Form XObject text T.C must remain intact');
+
+  const loadedAfter = await documents.loadPdf(edited);
+  const itemsAfter = await pdfTextMod.editablePageText(await loadedAfter.getPage(1), edited);
+  await loadedAfter.loadingTask.destroy();
+  const newDateItem = itemsAfter.find((i) => i.text.includes('22.12.2026'));
+  assert.ok(newDateItem, 'New 22.12.2026 item must be extractable');
+  assert.match(newDateItem.originalFontName || '', /NotoSans/i, `Expected NotoSans font, got ${newDateItem.originalFontName}`);
+  assert.ok(Math.abs(newDateItem.size - dateItem.size) < 0.2, `Size mismatch: ${newDateItem.size} vs ${dateItem.size}`);
+  assert.ok(Math.abs(newDateItem.w - dateItem.w) < 2.0, `Width drift too large: ${newDateItem.w} vs ${dateItem.w}`);
+  assert.ok(
+    Math.abs((newDateItem.y + newDateItem.size) - (dateItem.y + dateItem.size)) < 0.6,
+    `Baseline drift too large: ${newDateItem.y + newDateItem.size} vs ${dateItem.y + dateItem.size}`
+  );
+});
+
+await test('17. Image-backed vector text: edit text over colored photo image without punching white hole', async () => {
+  const zlib = await import('node:zlib');
+  const makeSolidPng = (w, h, r, g, b) => {
+    const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const chunk = (type, data) => {
+      const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+      const t = Buffer.from(type);
+      const crcBuf = Buffer.concat([t, data]);
+      let c = 0xffffffff;
+      for (const byte of crcBuf) { c ^= byte; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); }
+      const crc = Buffer.alloc(4); crc.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([len, t, data, crc]);
+    };
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const raw = Buffer.alloc((w * 3 + 1) * h);
+    for (let y = 0; y < h; y++) {
+      raw[y * (w * 3 + 1)] = 0;
+      for (let x = 0; x < w; x++) {
+        const i = y * (w * 3 + 1) + 1 + x * 3;
+        raw[i] = r; raw[i + 1] = g; raw[i + 2] = b;
+      }
+    }
+    return Buffer.concat([sig, chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+  };
+
+  const doc = await PDFDocument.create();
+  const page = doc.addPage([400, 600]);
+  const bgImg = await doc.embedPng(makeSolidPng(16, 16, 40, 120, 200));
+  page.drawImage(bgImg, { x: 40, y: 480, width: 240, height: 50 });
+  const helv = await doc.embedFont(StandardFonts.Helvetica);
+  page.drawText('11.09.2026', { x: 60, y: 498, size: 12, font: helv, color: rgb(1, 1, 1) });
+  const srcBytes = await doc.save();
+
+  const loaded = await documents.loadPdf(srcBytes);
+  const items = await pdfTextMod.editablePageText(await loaded.getPage(1), srcBytes);
+  await loaded.loadingTask.destroy();
+  const item = items.find((i) => i.text.includes('11.09.2026'));
+  assert.ok(item, 'Must find text over image');
+
+  // Remove the text object and inspect pixels right behind where the text sat!
+  const cleaned = await pdfTextMod.removePdfText(srcBytes, [{ id: item.id, page: 0, quad: item.quad }]);
+  const cleanedText = await documents.extractPdfText(cleaned);
+  assert.ok(!cleanedText.includes('11.09.2026'), 'Text over image must be removed');
+
+  const { init } = await import('@embedpdf/pdfium');
+  const m = await init({ wasmBinary: fs.readFileSync(path.resolve('public/pdfium.wasm')) });
+  m.PDFiumExt_Init();
+  const heap = m.pdfium;
+  const { malloc, free } = heap.wasmExports;
+  const inp = malloc(cleaned.length);
+  heap.HEAPU8.set(cleaned, inp);
+  const pdoc = m.FPDF_LoadMemDocument(inp, cleaned.length, '');
+  const ppage = m.FPDF_LoadPage(pdoc, 0);
+  const bmp = m.FPDFBitmap_Create(400, 600, 0);
+  m.FPDFBitmap_FillRect(bmp, 0, 0, 400, 600, 0xffffffff);
+  m.FPDF_RenderPageBitmap(bmp, ppage, 0, 0, 400, 600, 0, 0x10);
+  const buf = m.FPDFBitmap_GetBuffer(bmp);
+  const stride = m.FPDFBitmap_GetStride(bmp);
+  const mem = new Uint8Array(heap.wasmExports.memory.buffer);
+  // PDF y=502 -> image y=600-502=98, x=90 (right in the middle of where 11.09.2026 used to be!)
+  const pxIdx = 98 * stride + 90 * 4;
+  const rgbPx = [mem[buf + pxIdx], mem[buf + pxIdx + 1], mem[buf + pxIdx + 2]];
+  m.FPDFBitmap_Destroy(bmp);
+  m.FPDF_ClosePage(ppage);
+  m.FPDF_CloseDocument(pdoc);
+  free(inp);
+
+  assert.ok(
+    Math.abs(rgbPx[0] - 40) < 5 && Math.abs(rgbPx[1] - 120) < 5 && Math.abs(rgbPx[2] - 200) < 5,
+    `Background photo behind removed text must stay intact blue [40,120,200], got ${JSON.stringify(rgbPx)}`
+  );
+});
+
 console.log(`\nALL ${results.length} ADOBE ACROBAT PRO ENGINE TESTS PASSED!`);

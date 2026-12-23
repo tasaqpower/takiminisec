@@ -229,75 +229,123 @@ export async function applyPdfTextReplacements(
         const imageBounds: Array<{ l: number; b: number; r: number; t: number }> = [];
         const textObjects: Array<{
           index: number;
+          obj: number;
+          parentForm: number | null;
           l: number;
           b: number;
           r: number;
           t: number;
           baselineY: number;
           isInvisibleOcr: boolean;
+          removed?: boolean;
         }> = [];
 
-        const collectImageBounds = (obj: number) => {
-          if (!obj) return;
-          const tp = m.FPDFPageObj_GetType(obj);
-          if (tp === 3) {
-            m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-            imageBounds.push({
-              l: heap.getValue(boundsPtr, "float"),
-              b: heap.getValue(boundsPtr + 4, "float"),
-              r: heap.getValue(boundsPtr + 8, "float"),
-              t: heap.getValue(boundsPtr + 12, "float")
-            });
-          } else if (tp === 5 && (m as any).FPDFFormObj_CountObjects) {
-            const cnt = (m as any).FPDFFormObj_CountObjects(obj);
-            for (let j = 0; j < cnt; j++) {
-              collectImageBounds((m as any).FPDFFormObj_GetObject(obj, j));
-            }
-          }
+        type Mat6 = [number, number, number, number, number, number];
+        const mulMat = (o: Mat6, i: Mat6): Mat6 => [
+          o[0] * i[0] + o[2] * i[1],
+          o[1] * i[0] + o[3] * i[1],
+          o[0] * i[2] + o[2] * i[3],
+          o[1] * i[2] + o[3] * i[3],
+          o[0] * i[4] + o[2] * i[5] + o[4],
+          o[1] * i[4] + o[3] * i[5] + o[5]
+        ];
+        const transformBox = (l: number, b: number, r: number, t: number, mat: Mat6) => {
+          const pts: Array<[number, number]> = [
+            [mat[0] * l + mat[2] * b + mat[4], mat[1] * l + mat[3] * b + mat[5]],
+            [mat[0] * r + mat[2] * b + mat[4], mat[1] * r + mat[3] * b + mat[5]],
+            [mat[0] * l + mat[2] * t + mat[4], mat[1] * l + mat[3] * t + mat[5]],
+            [mat[0] * r + mat[2] * t + mat[4], mat[1] * r + mat[3] * t + mat[5]]
+          ];
+          return {
+            l: Math.min(pts[0][0], pts[1][0], pts[2][0], pts[3][0]),
+            b: Math.min(pts[0][1], pts[1][1], pts[2][1], pts[3][1]),
+            r: Math.max(pts[0][0], pts[1][0], pts[2][0], pts[3][0]),
+            t: Math.max(pts[0][1], pts[1][1], pts[2][1], pts[3][1])
+          };
         };
 
         const mPtr = malloc(24);
         const alphaPtr = malloc(4);
         const dummyPtr = malloc(12);
-        try {
-          for (let i = 0; i < objCount; i++) {
-            const obj = m.FPDFPage_GetObject(page, i);
-            const tp = m.FPDFPageObj_GetType(obj);
-            if (tp === 1) {
-              m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-              const l = heap.getValue(boundsPtr, "float");
-              const b = heap.getValue(boundsPtr + 4, "float");
-              const r = heap.getValue(boundsPtr + 8, "float");
-              const t = heap.getValue(boundsPtr + 12, "float");
-              let baselineY = -1;
-              try {
-                m.FPDFPageObj_GetMatrix(obj, mPtr);
-                baselineY = heap.getValue(mPtr + 20, "float");
-              } catch {}
-              let renderMode = 0;
-              try {
-                if ((m as any).FPDFTextObj_GetTextRenderMode) {
-                  renderMode = (m as any).FPDFTextObj_GetTextRenderMode(obj);
-                }
-              } catch {}
-              let fillAlpha = 255;
-              try {
-                if ((m as any).FPDFPageObj_GetFillColor && (m as any).FPDFPageObj_GetFillColor(obj, dummyPtr, dummyPtr + 4, dummyPtr + 8, alphaPtr)) {
-                  fillAlpha = heap.getValue(alphaPtr, "i32");
-                }
-              } catch {}
-              textObjects.push({
-                index: i,
-                l,
-                b,
-                r,
-                t,
-                baselineY,
-                isInvisibleOcr: renderMode === 3 || fillAlpha === 0
-              });
-            } else {
-              collectImageBounds(obj);
+        const collectPageObjects = (
+          obj: number,
+          topLevelIndex: number,
+          parentForm: number | null,
+          parentMat: Mat6,
+          depth: number
+        ) => {
+          if (!obj || depth > 6) return;
+          const tp = m.FPDFPageObj_GetType(obj);
+          if (tp === 1) {
+            m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
+            const rawL = heap.getValue(boundsPtr, "float");
+            const rawB = heap.getValue(boundsPtr + 4, "float");
+            const rawR = heap.getValue(boundsPtr + 8, "float");
+            const rawT = heap.getValue(boundsPtr + 12, "float");
+            const box = transformBox(rawL, rawB, rawR, rawT, parentMat);
+            let baselineY = -1;
+            try {
+              m.FPDFPageObj_GetMatrix(obj, mPtr);
+              const localE = heap.getValue(mPtr + 16, "float");
+              const localF = heap.getValue(mPtr + 20, "float");
+              baselineY = parentMat[1] * localE + parentMat[3] * localF + parentMat[5];
+            } catch {}
+            let renderMode = 0;
+            try {
+              if ((m as any).FPDFTextObj_GetTextRenderMode) {
+                renderMode = (m as any).FPDFTextObj_GetTextRenderMode(obj);
+              }
+            } catch {}
+            let fillAlpha = 255;
+            try {
+              if ((m as any).FPDFPageObj_GetFillColor && (m as any).FPDFPageObj_GetFillColor(obj, dummyPtr, dummyPtr + 4, dummyPtr + 8, alphaPtr)) {
+                fillAlpha = heap.getValue(alphaPtr, "i32");
+              }
+            } catch {}
+            textObjects.push({
+              index: topLevelIndex,
+              obj,
+              parentForm,
+              l: box.l,
+              b: box.b,
+              r: box.r,
+              t: box.t,
+              baselineY,
+              isInvisibleOcr: renderMode === 3 || fillAlpha === 0
+            });
+          } else if (tp === 3) {
+            m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
+            const rawL = heap.getValue(boundsPtr, "float");
+            const rawB = heap.getValue(boundsPtr + 4, "float");
+            const rawR = heap.getValue(boundsPtr + 8, "float");
+            const rawT = heap.getValue(boundsPtr + 12, "float");
+            imageBounds.push(transformBox(rawL, rawB, rawR, rawT, parentMat));
+          } else if (tp === 5 && (m as any).FPDFFormObj_CountObjects) {
+            let formMat: Mat6 = parentMat;
+            try {
+              if (m.FPDFPageObj_GetMatrix(obj, mPtr)) {
+                const fm: Mat6 = [
+                  heap.getValue(mPtr, "float"),
+                  heap.getValue(mPtr + 4, "float"),
+                  heap.getValue(mPtr + 8, "float"),
+                  heap.getValue(mPtr + 12, "float"),
+                  heap.getValue(mPtr + 16, "float"),
+                  heap.getValue(mPtr + 20, "float")
+                ];
+                formMat = mulMat(parentMat, fm);
+              }
+            } catch {}
+            const cnt = (m as any).FPDFFormObj_CountObjects(obj);
+            for (let j = 0; j < cnt; j++) {
+              collectPageObjects((m as any).FPDFFormObj_GetObject(obj, j), topLevelIndex, obj, formMat, depth + 1);
             }
+          }
+        };
+
+        try {
+          const identity: Mat6 = [1, 0, 0, 1, 0, 0];
+          for (let i = 0; i < objCount; i++) {
+            collectPageObjects(m.FPDFPage_GetObject(page, i), i, null, identity, 0);
           }
         } finally {
           free(mPtr);
@@ -306,7 +354,6 @@ export async function applyPdfTextReplacements(
           free(boundsPtr);
         }
 
-        const pageHasAnyImage = imageBounds.length > 0;
         const boxOverlapsImage = (minX: number, maxX: number, minY: number, maxY: number): boolean => {
           const area = Math.max(1, (maxX - minX) * (maxY - minY));
           return imageBounds.some(ib => {
@@ -393,7 +440,8 @@ export async function applyPdfTextReplacements(
           m.FPDFBitmap_Destroy(renderBmp);
         }
 
-        // 1. Redact old text in quads (preserve images whenever page has image objects).
+        // 1. Redact old text in quads (including text inside Form XObjects such as e-Devlet,
+        // Word headers, Canva, and InDesign exports).
         // Process one quad at a time in right-to-left order so redacting multiple spans from the
         // same PDF text object doesn't shift glyph indices mid-batch and leave orphan substrings.
         if (pageRemovals.length > 0) {
@@ -405,16 +453,97 @@ export async function applyPdfTextReplacements(
             const bxMax = Math.max(b.quad[2], b.quad[6]);
             return bxMax - axMax;
           });
+
+          const trySurgicalWholeObjectRemoval = (minX: number, maxX: number, minY: number, maxY: number): boolean => {
+            const padX = 3;
+            const padY = 3;
+            const matches = textObjects.filter(tobj => {
+              if (tobj.removed || tobj.isInvisibleOcr) return false;
+              const objW = Math.max(0.5, tobj.r - tobj.l);
+              const objH = Math.max(0.5, tobj.t - tobj.b);
+              // Whole-object check: the entire text object must fit inside the removal quad (+small margin)
+              // so partial-line neighbors are never damaged.
+              const fitsInside = (
+                tobj.l >= minX - padX &&
+                tobj.r <= maxX + padX &&
+                tobj.b >= minY - padY &&
+                tobj.t <= maxY + padY
+              );
+              if (!fitsInside) return false;
+              const iw = Math.max(0, Math.min(maxX, tobj.r) - Math.max(minX, tobj.l));
+              const ih = Math.max(0, Math.min(maxY, tobj.t) - Math.max(minY, tobj.b));
+              return (iw * ih) >= (objW * objH) * 0.75;
+            });
+            if (matches.length === 0) return false;
+            let removedAny = false;
+            for (const tobj of matches) {
+              try {
+                const ok = tobj.parentForm
+                  ? Boolean((m as any).FPDFFormObj_RemoveObject && (m as any).FPDFFormObj_RemoveObject(tobj.parentForm, tobj.obj))
+                  : Boolean(m.FPDFPage_RemoveObject(page, tobj.obj));
+                if (ok) {
+                  tobj.removed = true;
+                  removedAny = true;
+                }
+              } catch {}
+            }
+            return removedAny;
+          };
+
           const quadPtr = malloc(32);
+          const rectPtr = malloc(16);
           try {
             for (const item of sortedRemovals) {
-              item.quad.forEach((value, j) => heap.setValue(quadPtr + j * 4, value, "float"));
-              if (!m.EPDFText_RedactInQuads(page, quadPtr, 1, !pageHasAnyImage, false)) {
+              const q = item.quad;
+              const qMinX = Math.min(q[0], q[2], q[4], q[6]);
+              const qMaxX = Math.max(q[0], q[2], q[4], q[6]);
+              const qMinY = Math.min(q[1], q[3], q[5], q[7]);
+              const qMaxY = Math.max(q[1], q[3], q[5], q[7]);
+              const overlapsImg = boxOverlapsImage(qMinX, qMaxX, qMinY, qMaxY);
+
+              // Stage 0 (Photo/Certificate preservation): When visible vector text sits directly over
+              // an image and the removal targets the entire text object, remove ONLY that text object
+              // so EPDFText_RedactInQuads doesn't punch a white rectangle into the background image.
+              let removed = overlapsImg ? trySurgicalWholeObjectRemoval(qMinX, qMaxX, qMinY, qMaxY) : false;
+
+              // Stage 1: Standard PDFium quad redaction with Form XObject traversal enabled (4th arg = true)
+              if (!removed) {
+                q.forEach((value, j) => heap.setValue(quadPtr + j * 4, value, "float"));
+                removed = Boolean(m.EPDFText_RedactInQuads(page, quadPtr, 1, true, false));
+              }
+
+              // Stage 2: Slight tolerance expansion (±1.5pt) for tight/clipped glyph quads + Rect API fallback
+              if (!removed) {
+                const expandedQuad = [
+                  qMinX - 1.5, qMaxY + 1.5,
+                  qMaxX + 1.5, qMaxY + 1.5,
+                  qMinX - 1.5, qMinY - 1.5,
+                  qMaxX + 1.5, qMinY - 1.5
+                ];
+                expandedQuad.forEach((value, j) => heap.setValue(quadPtr + j * 4, value, "float"));
+                removed = Boolean(m.EPDFText_RedactInQuads(page, quadPtr, 1, true, false));
+              }
+              if (!removed && (m as any).EPDFText_RedactInRect) {
+                // FS_RECTF layout in PDFium: left, top, right, bottom
+                heap.setValue(rectPtr, qMinX - 1.5, "float");
+                heap.setValue(rectPtr + 4, qMaxY + 1.5, "float");
+                heap.setValue(rectPtr + 8, qMaxX + 1.5, "float");
+                heap.setValue(rectPtr + 12, qMinY - 1.5, "float");
+                removed = Boolean((m as any).EPDFText_RedactInRect(page, rectPtr, true, false));
+              }
+
+              // Stage 3: Recursive surgical object removal fallback across top-level & nested Form XObjects
+              if (!removed) {
+                removed = trySurgicalWholeObjectRemoval(qMinX, qMaxX, qMinY, qMaxY);
+              }
+
+              if (!removed) {
                 throw Error("Seçili metin kaldırılamadı.");
               }
             }
           } finally {
             free(quadPtr);
+            free(rectPtr);
           }
         }
 
@@ -666,13 +795,16 @@ export async function applyPdfTextReplacements(
               const isSerif = resolvedRasterFam === "times" || resolvedRasterFam === "cambria" || resolvedRasterFam === "serif";
               const isMono = resolvedRasterFam === "courier";
               const isCalibri = resolvedRasterFam === "calibri";
+              const isNotoSans = resolvedRasterFam === "notosans";
               const fontFamily = isMono
                 ? '"Forma Mono", "Cousine", "Courier New", Courier, monospace'
                 : isSerif
                   ? '"Forma Times", "Tinos", "Times New Roman", Times, serif'
-                  : isCalibri
-                    ? '"Forma Calibri", "Carlito", Calibri, Arial, sans-serif'
-                    : '"Forma Sans", "Helvetica", "Arial", "Liberation Sans", sans-serif';
+                  : isNotoSans
+                    ? '"Forma Noto", "Noto Sans", Arial, sans-serif'
+                    : isCalibri
+                      ? '"Forma Calibri", "Carlito", Calibri, Arial, sans-serif'
+                      : '"Forma Sans", "Helvetica", "Arial", "Liberation Sans", sans-serif';
               const isRasterBold = Boolean(
                 rep.bold ||
                 /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(rep.originalFontName || "") ||
