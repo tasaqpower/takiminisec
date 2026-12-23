@@ -185,6 +185,7 @@ import { readBookmarksFromPdf, addLinksToPdf, validateLink } from "@/features/na
 import type { PdfBookmarkItem, PdfLinkItem, LinkType } from "@/features/navigation/navigationTypes";
 import { PageSizingModal } from "@/features/page-sizing/PageSizingModal";
 import { AdvancedConversionModal } from "@/features/conversion/AdvancedConversionModal";
+import { pdfToExcel, pdfToImagesZip } from "@/features/conversion/conversionEngine";
 import { pdfToDocx } from "@/features/conversion/docxConverter";
 import { DigitalSignatureModal } from "@/features/digital-signature/DigitalSignatureModal";
 import { ComplianceModal } from "@/features/compliance/ComplianceModal";
@@ -4737,9 +4738,39 @@ export default function Workspace({
             const extracted = await extractPdfText(edited);
             if (!extracted.trim()) throw Error("Bu PDF’de seçilebilir metin bulunamadı. Taranmış belgeler için OCR gerekir.");
             download(new Blob([extracted], { type: "text/plain;charset=utf-8" }), `${name || "belge"}.txt`);
+          } else if (format === "xlsx") {
+            const xlsxBytes = await pdfToExcel(edited, { sheetName: "Sayfa 1" });
+            download(xlsxBytes, `${name || "belge"}.xlsx`);
+          } else if (format === "png" || format === "jpg") {
+            const imgFmt = format === "jpg" ? "jpeg" : "png";
+            if (pages.length === 1) {
+              const singleDoc = await loadPdf(edited);
+              try {
+                const pg = await singleDoc.getPage(1);
+                const vp = pg.getViewport({ scale: 2.5 });
+                const cv = document.createElement("canvas");
+                cv.width = Math.max(1, Math.round(vp.width));
+                cv.height = Math.max(1, Math.round(vp.height));
+                const ctx = cv.getContext("2d", { alpha: false });
+                if (!ctx) throw Error("Görsel oluşturulamadı.");
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(0, 0, cv.width, cv.height);
+                await pg.render({ canvasContext: ctx, viewport: vp, canvas: cv }).promise;
+                const mime = imgFmt === "jpeg" ? "image/jpeg" : "image/png";
+                const imgBlob = await new Promise<Blob>((res, rej) =>
+                  cv.toBlob(b => (b ? res(b) : rej(new Error("Görsel kodlanamadı."))), mime, 0.94)
+                );
+                download(imgBlob, `${name || "belge"}.${format}`);
+              } finally {
+                void singleDoc.loadingTask?.destroy?.().catch(() => {});
+              }
+            } else {
+              const zipBytes = await pdfToImagesZip(edited, { format: imgFmt, dpi: 180, quality: 0.92 });
+              download(zipBytes, `${name || "belge"}-${format}.zip`);
+            }
           } else {
-            const docxBlob = await pdfToDocx(edited, { title: name || "belge" });
-            download(docxBlob, `${name || "belge"}.docx`);
+            const docxBytes = await pdfToDocx(edited, { title: name || "belge" });
+            download(docxBytes, `${name || "belge"}.docx`);
           }
         }
       }
@@ -7600,28 +7631,46 @@ export default function Workspace({
       />
 
       <Dialog open={exportOpen && !busy} onOpenChange={setExportOpen}>
-        <DialogContent className="forma-dialog export-dialog">
+        <DialogContent className="forma-dialog export-dialog bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
           <DialogTitle>Belgeni dışa aktar</DialogTitle>
           <DialogDescription>Düzenlediğin dosyanın bir kopyasını cihazına indir.</DialogDescription>
-          <label>
-            Dosya adı
-            <input value={name} onChange={e => setName(e.target.value)} />
+          <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <span>Dosya adı</span>
+            <input
+              className="h-9 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-normal text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+              value={name}
+              onChange={e => setName(e.target.value)}
+            />
           </label>
-          <label>Dosya türü</label>
-          <Choice
-            label="Dosya türü"
-            value={format}
-            onChange={setFormat}
-            items={[
-              { value: "pdf", label: "PDF belgesi (.pdf)" },
-              { value: "docx", label: "Word belgesi (.docx)" },
-              { value: "txt", label: "Düz metin (.txt)" }
-            ]}
-          />
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-semibold text-slate-700 dark:text-slate-200">Dosya türü</label>
+            <Choice
+              label="Dosya türü"
+              value={format}
+              onChange={setFormat}
+              items={
+                kind === "pdf"
+                  ? [
+                      { value: "pdf", label: "PDF belgesi (.pdf)" },
+                      { value: "docx", label: "Word belgesi (.docx)" },
+                      { value: "xlsx", label: "Excel tablosu (.xlsx)" },
+                      { value: "png", label: "PNG görseli (.png)" },
+                      { value: "jpg", label: "JPG görseli (.jpg)" },
+                      { value: "txt", label: "Düz metin (.txt)" }
+                    ]
+                  : [
+                      { value: "pdf", label: "PDF belgesi (.pdf)" },
+                      { value: "docx", label: "Word belgesi (.docx)" },
+                      { value: "txt", label: "Düz metin (.txt)" }
+                    ]
+              }
+            />
+          </div>
           {kind === "pdf" && (
-            <label>
-              Sayfalar
+            <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <span>Sayfalar</span>
               <input
+                className="h-9 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-normal text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
                 placeholder="Tüm sayfalar · Örnek: 1, 3-5"
                 value={range}
                 onChange={e => {
@@ -7629,9 +7678,9 @@ export default function Workspace({
                   setRangeError("");
                 }}
               />
-              <small>Görünen sayfa sırasına göre. Boş bırakırsan tüm sayfalar alınır.</small>
+              <small className="font-normal">Görünen sayfa sırasına göre. Boş bırakırsan tüm sayfalar alınır.</small>
               {rangeError && (
-                <span role="alert" className="field-error">
+                <span role="alert" className="field-error font-normal">
                   {rangeError}
                 </span>
               )}
@@ -7668,10 +7717,15 @@ export default function Workspace({
               </label>
             </div>
           )}
-          {kind === "pdf" && format !== "pdf" && (
+          {kind === "pdf" && (format === "docx" || format === "xlsx" || format === "txt") && (
             <p className="conversion-note">
-              Bu dönüşüm PDF’deki seçilebilir metni alır. Sayfa tasarımı, resimler ve imzalar Word/TXT dosyasına taşınmaz.
+              Bu dönüşüm PDF’deki seçilebilir metni alır. Sayfa tasarımı, resimler ve imzalar Word/Excel/TXT dosyasına taşınmaz.
               Taranmış sayfalarda OCR gerekir.
+            </p>
+          )}
+          {kind === "pdf" && (format === "png" || format === "jpg") && (
+            <p className="conversion-note">
+              Tüm düzenlemelerin yüksek çözünürlüklü görsel olarak indirilir (çok sayfalı belgeler ZIP paketi olarak kaydedilir).
             </p>
           )}
           {kind === "word" && format !== "txt" && (
@@ -8225,9 +8279,16 @@ function SignatureDialog({
           </TabsContent>
 
           <TabsContent value="type" className="space-y-3">
-            <label>
-              Adın ve soyadın
-              <input autoFocus value={name} onChange={e => setName(e.target.value)} maxLength={60} placeholder="Ad Soyad" />
+            <label className="flex flex-col gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+              <span>Adın ve soyadın</span>
+              <input
+                autoFocus
+                className="h-9 w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 text-sm font-normal text-slate-900 dark:text-slate-100 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+                value={name}
+                onChange={e => setName(e.target.value)}
+                maxLength={60}
+                placeholder="Ad Soyad"
+              />
             </label>
             <div className="flex items-center gap-1.5 text-xs">
               {(

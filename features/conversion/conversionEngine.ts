@@ -71,7 +71,11 @@ async function extractPageTexts(pdfBytes: Uint8Array): Promise<string[][]> {
       }
     }
 
-    const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice(0) }).promise;
+    const doc = await pdfjsLib.getDocument({
+      data: pdfBytes.slice(0),
+      cMapPacked: true,
+      ...(isNode ? {} : { cMapUrl: '/cmaps/', standardFontDataUrl: '/standard_fonts/' }),
+    }).promise;
     const pagesText: string[][] = [];
 
     for (let p = 1; p <= doc.numPages; p++) {
@@ -220,7 +224,12 @@ export async function pdfToImagesZip(
       pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
     }
 
-    const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice(0) }).promise;
+    const doc = await pdfjsLib.getDocument({
+      data: pdfBytes.slice(0),
+      cMapPacked: true,
+      cMapUrl: '/cmaps/',
+      standardFontDataUrl: '/standard_fonts/',
+    }).promise;
     const numPages = doc.numPages;
     const scale = Math.max(0.5, Math.min(4.0, options.dpi / 72));
 

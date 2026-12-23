@@ -72,7 +72,24 @@ if (existsSync(fileMatcherPath)) {
   }
 }
 
-// 3. Prepare document assets (PDFium WASM, fonts, workers)
+// 3. Patch @radix-ui/react-select SelectItemAlignedPosition unmemoized onPlaced loop in React 19
+const radixSelectFiles = [
+  path.join(projectRoot, 'node_modules', '@radix-ui', 'react-select', 'dist', 'index.mjs'),
+  path.join(projectRoot, 'node_modules', '@radix-ui', 'react-select', 'dist', 'index.js'),
+];
+for (const selPath of radixSelectFiles) {
+  if (existsSync(selPath)) {
+    const selSrc = readFileSync(selPath, 'utf8');
+    const unmemoizedTarget = 'const { __scopeSelect, onPlaced, ...popperProps } = props;';
+    const memoizedReplacement = 'const { __scopeSelect, onPlaced: _onPlacedProp, ...popperProps } = props; const onPlaced = useCallbackRef(_onPlacedProp);';
+    if (selSrc.includes(unmemoizedTarget)) {
+      writeFileSync(selPath, selSrc.replace(unmemoizedTarget, memoizedReplacement), 'utf8');
+      console.log(`[patch-vinext] Patched React 19 SelectItemAlignedPosition loop in ${path.basename(selPath)}`);
+    }
+  }
+}
+
+// 4. Prepare document assets (PDFium WASM, fonts, workers)
 try {
   await import('./prepare-document-assets.mjs');
   console.log('[patch-vinext] Document assets prepared successfully.');

@@ -97,10 +97,12 @@ export async function pdfToDocx(
     throw new Error("Geçersiz PDF dosyası: Dosya %PDF- başlığı içermiyor.");
   }
 
+  const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
   const pdfjs = await getPdfjs();
   const loadingTask = pdfjs.getDocument({
     data: pdfBytes.slice(0),
-    cMapPacked: true
+    cMapPacked: true,
+    ...(isNode ? {} : { cMapUrl: "/cmaps/", standardFontDataUrl: "/standard_fonts/" })
   });
   const doc = await loadingTask.promise;
   const numPages = doc.numPages;
