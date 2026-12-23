@@ -39,6 +39,26 @@ export function normalizePdfFontKey(name?: string): string {
 }
 
 /**
+ * Returns true when our bundled TTF for `font` is an exact metric-identical match
+ * for the PDF's `originalFontName` (so artificial horizontal `Tz` scaling should NOT be applied).
+ */
+export function isExactBundledFontMatch(originalFontName?: string, font?: PdfFont): boolean {
+  if (!originalFontName || !font) return false;
+  const key = normalizePdfFontKey(originalFontName);
+  if (!key) return false;
+  return (
+    (font === "sans" && (key.startsWith("liberationsans") || key.startsWith("arimo"))) ||
+    (font === "notosans" && key.startsWith("notosans")) ||
+    (font === "calibri" && (key.startsWith("carlito") || key.startsWith("calibri"))) ||
+    (font === "times" && (key.startsWith("tinos") || key.startsWith("timesnewroman") || key.startsWith("timesroman"))) ||
+    (font === "cambria" && (key.startsWith("caladea") || key.startsWith("cambria"))) ||
+    (font === "courier" && (key.startsWith("cousine") || key.startsWith("couriernew"))) ||
+    (font === "roboto" && key.startsWith("roboto")) ||
+    (font === "serif" && key.startsWith("lora"))
+  );
+}
+
+/**
  * Classifies a PDF font descriptor / family name into the closest metric-compatible font family:
  * - Arial / Helvetica / LiberationSans / Arimo -> "sans" (LiberationSans)
  * - Calibri / Carlito / Aptos / Segoe / Corbel / Candara -> "calibri" (Carlito, 1:1 Calibri metrics)
@@ -101,6 +121,16 @@ export function resolvePreviewCssFontFamily(
       .replace(/([a-z])([A-Z])/g, "$1 $2")
       .trim();
     if (clean && !/^(?:sans\s*serif|serif|monospace|g_d\d+_f\d+|f\d+)$/i.test(clean)) {
+      // When the PDF uses one of our exact bundled open-source TTFs, prefer our bundled @font-face FIRST
+      // so the live preview matches the exported PDF 1:1 regardless of OS-installed font variants.
+      if (/liberation\s*sans/i.test(clean)) parts.push('"Forma Sans"');
+      if (/noto\s*sans/i.test(clean)) parts.push('"Forma Noto"');
+      if (/carlito/i.test(clean)) parts.push('"Forma Calibri"');
+      if (/tinos/i.test(clean)) parts.push('"Forma Times"');
+      if (/caladea/i.test(clean)) parts.push('"Forma Cambria"');
+      if (/cousine/i.test(clean)) parts.push('"Forma Mono"');
+      if (/roboto/i.test(clean)) parts.push('"Forma Roboto"');
+      if (/\blora\b/i.test(clean)) parts.push('"Forma Lora"');
       parts.push(`"${clean.replace(/"/g, "")}"`);
       if (/times/i.test(clean)) parts.push('"Times New Roman"', '"Forma Times"', "Times");
       if (/noto\s*sans/i.test(clean)) parts.push('"Noto Sans"', '"Forma Noto"');

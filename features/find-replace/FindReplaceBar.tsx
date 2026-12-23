@@ -41,7 +41,9 @@ function doesReplacementFitInWidth(replacement: string, fontFamily: string, isBo
       if (ctx) {
         const fam = resolvePreviewCssFontFamily(classifyPdfFontFamily(fontFamily), fontFamily, false);
         ctx.font = `${isBold ? "bold " : ""}${fontSize}px ${fam}`;
-        return (ctx.measureText(replacement).width * scaleX) <= maxWidth + 1.5;
+        const newWidth = ctx.measureText(replacement).width * scaleX;
+        // Require close width match (±3pt) so middle-of-sentence replacements never leave an ugly gap or overlap!
+        return Math.abs(newWidth - maxWidth) <= 3.0;
       }
     } catch {}
   }

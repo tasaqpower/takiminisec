@@ -33,7 +33,7 @@ import {
 import fontkit from "@pdf-lib/fontkit";
 import DOMPurify from "dompurify";
 import { removePdfText, applyPdfTextReplacements, type PdfTextReplacement, removePdfImages, type TextRemoval } from "./pdf-text.ts";
-import { fontFile, normalizePdfFontKey, classifyPdfFontFamily, type PdfFont } from "./pdf-fonts.ts";
+import { fontFile, normalizePdfFontKey, classifyPdfFontFamily, isExactBundledFontMatch, type PdfFont } from "./pdf-fonts.ts";
 import { sortUnifiedLayers } from "./pdf-layers.ts";
 import { parseColorToRgb, parseColorToRgbComponents } from "./pdf-unicode-font.ts";
 
@@ -725,7 +725,10 @@ export async function exportPdf(
        } else {
          const file = fontFile(effectiveFontCat, isBold, isItalic);
          fontObj = fonts.get(file)!;
-         // Only Lora ("serif") lacks separate Bold/Italic TTFs; Tinos, Carlito, Caladea, Cousine, LiberationSans all have native 4-style TTFs!
+         if (!m.fontOverridden && isExactBundledFontMatch(origStr, effectiveFontCat)) {
+           usedExactOriginalFont = true;
+         }
+         // Only Lora ("serif") lacks separate Bold/Italic TTFs; Tinos, Carlito, Caladea, Cousine, LiberationSans, NotoSans all have native 4-style TTFs!
          if (effectiveFontCat === "serif") {
            if (isItalic) needsObliqueItalic = true;
            if (isBold) needsSyntheticBold = true;

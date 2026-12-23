@@ -107,7 +107,7 @@ import {
   type LayerReorderAction
 } from "@/lib/pdf-layers";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
-import { PDF_FONTS, pdfFont, classifyPdfFontFamily, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
+import { PDF_FONTS, pdfFont, classifyPdfFontFamily, normalizePdfFontKey, isExactBundledFontMatch, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
 import {
   sampleCanvasBackgroundColor,
   sampleCanvasPixelColor,
@@ -236,7 +236,13 @@ function computePreviewScaleX(
     typeof m.scaleX === "number" && Number.isFinite(m.scaleX) && m.scaleX > 0.4 && m.scaleX < 2.2
       ? m.scaleX
       : 1;
-  if (!m.fontOverridden && m.originalText && m.originalWidth && m.originalWidth > 4) {
+  if (
+    !m.fontOverridden &&
+    !isExactBundledFontMatch(m.originalFontName, m.font) &&
+    m.originalText &&
+    m.originalWidth &&
+    m.originalWidth > 4
+  ) {
     const ctx = getMeasureContext();
     const origClean = m.originalText.trim();
     if (ctx && origClean.length >= 2) {
@@ -848,8 +854,9 @@ export default function Workspace({
     };
   }, []);
 
-  // Register embedded PDF TrueType/OpenType fonts (including valid subset fonts!) as live browser
-  // FontFaces so CSS per-character fallback renders original PDF glyphs identically on screen.
+  // Register complete (non-subset) embedded PDF TrueType/OpenType fonts as live browser FontFaces.
+  // Subset PDF fonts (e.g. CAAAAA+LiberationSans) frequently contain re-indexed non-Unicode cmaps
+  // and broken OS/2 metrics, so bundled fonts & subsets safely use our complete static @font-face TTFs.
   useEffect(() => {
     if (!bytes || kind !== "pdf") {
       setPreviewFontMap(new Map());
@@ -862,6 +869,8 @@ export default function Workspace({
         const extracted = extractEmbeddedPdfFonts(doc);
         const nextMap = new Map<string, string>();
         for (const [key, entry] of extracted.entries()) {
+          if (entry.isSubset) continue;
+          if (/^(?:liberationsans|notosans|tinos|carlito|caladea|cousine|roboto|couriernew)/.test(key)) continue;
           const faceName = `FormaPdf_${key}`;
           try {
             if (typeof FontFace !== "undefined" && document?.fonts) {
@@ -2429,8 +2438,13 @@ export default function Workspace({
 
       if ((prefixLen > 0 || suffixLen > 0) && matchLength > 0) {
         const metrics = calculateSubstringGlyphMetricsSync(item, matchStart, matchLength, replacement);
-        let fitsBeforeSuffix = suffixLen === 0;
-        if (!fitsBeforeSuffix) {
+        let surgicalStart = matchStart;
+        let surgicalLen = matchLength;
+        let surgicalRep = replacement;
+        let activeMetrics = metrics;
+        let useSurgical = suffixLen === 0;
+
+        if (!useSurgical) {
           let estNewW = (replacement.length / Math.max(1, matchLength)) * metrics.width;
           if (typeof document !== "undefined" && typeof document.createElement === "function") {
             try {
@@ -2445,24 +2459,46 @@ export default function Workspace({
               }
             } catch {}
           }
-          fitsBeforeSuffix = estNewW <= metrics.width + 1.5;
+          // Middle-of-line in-place surgical edit is ONLY visually seamless when the replacement
+          // matches the original width closely (±3pt, e.g. 1500 -> 2750 or 11.09.2026 -> 22.12.2026).
+          // When shorter OR longer (e.g. "Emirhan Mumcu" -> "Arda Turan"), reflow the suffix so
+          // there is NEVER an ugly empty gap or text collision!
+          if (Math.abs(estNewW - metrics.width) <= 3.0) {
+            useSurgical = true;
+          } else if (prefixLen > 0) {
+            // Reflow from matchStart to end-of-line when the remaining tail shares uniform style,
+            // preserving the untouched prefix in the original PDF stream!
+            const tailChars = item.charBoxes && item.charBoxes.length >= item.text.length
+              ? item.charBoxes.slice(matchStart).filter(c => c.char && c.char.trim().length > 0)
+              : [];
+            const tailUniform = tailChars.length === 0 || tailChars.every(
+              c => c.isBold === tailChars[0].isBold && c.isItalic === tailChars[0].isItalic
+            );
+            if (tailUniform) {
+              surgicalLen = item.text.length - matchStart;
+              surgicalRep = rawTargetText.slice(matchStart);
+              activeMetrics = calculateSubstringGlyphMetricsSync(item, surgicalStart, surgicalLen, surgicalRep);
+              useSurgical = true;
+            }
+          }
         }
-        if (fitsBeforeSuffix) {
-          removalQuad = metrics.targetQuad;
-          removalId = `${item.id}-sub-${matchStart}-${matchLength}-${Date.now().toString(36)}`;
-          originalTextSlice = item.text.slice(matchStart, matchStart + matchLength);
-          originalWidthSlice = metrics.width;
-          surgicalMarkX = metrics.startX;
-          surgicalMarkY = metrics.startY;
-          surgicalMarkW = metrics.width;
-          surgicalMarkText = replacement;
-          surgicalFontSize = Math.round(metrics.fontSize * 100) / 100;
-          surgicalScaleX = metrics.scaleX ?? (item.scaleX ?? 1);
-          surgicalFont = metrics.fontFamily;
-          surgicalBold = metrics.isBold;
-          surgicalItalic = metrics.isItalic;
-          surgicalColor = metrics.color;
-          surgicalOriginalFontName = metrics.originalFontName;
+
+        if (useSurgical) {
+          removalQuad = activeMetrics.targetQuad;
+          removalId = `${item.id}-sub-${surgicalStart}-${surgicalLen}-${Date.now().toString(36)}`;
+          originalTextSlice = item.text.slice(surgicalStart, surgicalStart + surgicalLen);
+          originalWidthSlice = activeMetrics.width;
+          surgicalMarkX = activeMetrics.startX;
+          surgicalMarkY = activeMetrics.startY;
+          surgicalMarkW = activeMetrics.width;
+          surgicalMarkText = surgicalRep;
+          surgicalFontSize = Math.round(activeMetrics.fontSize * 100) / 100;
+          surgicalScaleX = activeMetrics.scaleX ?? (item.scaleX ?? 1);
+          surgicalFont = activeMetrics.fontFamily;
+          surgicalBold = activeMetrics.isBold;
+          surgicalItalic = activeMetrics.isItalic;
+          surgicalColor = activeMetrics.color;
+          surgicalOriginalFontName = activeMetrics.originalFontName;
           isSurgical = true;
         }
       }
@@ -4963,21 +4999,22 @@ export default function Workspace({
                 const textAnchorX = m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x;
                 const textBaselineY = m.y + m.size;
                 const effScaleX = computePreviewScaleX(m, previewFontMap, customFontCssMap);
-                const scaleTransform = Math.abs(effScaleX - 1) >= 0.015
-                  ? `translate(${textAnchorX} ${textBaselineY}) scale(${effScaleX} 1) translate(${-textAnchorX} ${-textBaselineY})`
-                  : undefined;
+                // Render SVG text at 4x font size scaled back down by 0.25x so Chrome's minimumFontSize
+                // setting and Windows DirectWrite low-pixel vertical hinting NEVER inflate 8-10pt PDF text!
+                const SVG_SUPERSCALE = 4;
+                const scaleTransform = `translate(${textAnchorX} ${textBaselineY}) scale(${effScaleX / SVG_SUPERSCALE} ${1 / SVG_SUPERSCALE}) translate(${-textAnchorX} ${-textBaselineY})`;
                 return (
                   <text
                     x={textAnchorX}
                     textAnchor={m.align === "center" ? "middle" : m.align === "right" ? "end" : "start"}
                     y={textBaselineY}
                     transform={scaleTransform}
-                    fontSize={m.size}
+                    fontSize={m.size * SVG_SUPERSCALE}
                     fontFamily={markFontFamily}
                     fontWeight={m.bold ? 700 : 400}
                     fontStyle={m.italic ? "italic" : "normal"}
                     textDecoration={[m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined}
-                    letterSpacing={letterSp ? `${letterSp}px` : undefined}
+                    letterSpacing={letterSp ? `${letterSp * SVG_SUPERSCALE}px` : undefined}
                     textRendering="geometricPrecision"
                     fill={m.color}
                     opacity={m.opacity ?? 1}
@@ -4986,7 +5023,7 @@ export default function Workspace({
                       <tspan
                         key={i}
                         x={textAnchorX}
-                        dy={i ? m.size * lineMult : 0}
+                        dy={i ? m.size * lineMult * SVG_SUPERSCALE : 0}
                       >
                         {line || " "}
                       </tspan>

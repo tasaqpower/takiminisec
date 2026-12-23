@@ -2462,6 +2462,17 @@ export async function extractPdfiumFontRuns(pdfBytes: Uint8Array, pageIndex: num
         charTop = heap.getValue(boxPtr + 24, "double");
       }
 
+      let charOriginX: number | undefined = undefined;
+      let charOriginY: number | undefined = undefined;
+      if ((m as any).FPDFText_GetCharOrigin && (m as any).FPDFText_GetCharOrigin(textPage, i, boxPtr, boxPtr + 8)) {
+        const ox = heap.getValue(boxPtr, "double");
+        const oy = heap.getValue(boxPtr + 8, "double");
+        if (Number.isFinite(ox) && Number.isFinite(oy)) {
+          charOriginX = ox;
+          charOriginY = oy;
+        }
+      }
+
       const len = m.FPDFText_GetFontInfo(textPage, i, fontNamePtr, bufSize, flagsPtr);
       let fontName = "";
       if (len > 0) {
@@ -2493,7 +2504,9 @@ export async function extractPdfiumFontRuns(pdfBytes: Uint8Array, pageIndex: num
         fontName,
         color: charColor || "#000000",
         isBold,
-        isItalic
+        isItalic,
+        originX: charOriginX,
+        originY: charOriginY
       });
 
       if (!fontName && (char === " " || char === "\t")) {
@@ -3886,9 +3899,16 @@ export function calculateSubstringGlyphMetricsSync(
       const targetItalic = targetChars.some(c => c.isItalic || /italic|oblique|slanted|(?:-|,)it\b/i.test(c.fontName));
       const targetColor = char0.color || item.color || "#000000";
 
-      const exactRatioStart = (minLeft - itemQuadLeft) / quadWidth;
+      const anchorLeftPdf = (
+        typeof char0.originX === "number" &&
+        Number.isFinite(char0.originX) &&
+        Math.abs(char0.originX - minLeft) <= Math.max(4, item.size * 0.5)
+      )
+        ? char0.originX
+        : minLeft;
+      const exactRatioStart = (anchorLeftPdf - itemQuadLeft) / quadWidth;
       const exactStartX = item.x + exactRatioStart * item.w;
-      const exactWidth = ((maxRight - minLeft) / quadWidth) * item.w;
+      const exactWidth = ((maxRight - anchorLeftPdf) / quadWidth) * item.w;
 
       const targetFontFam = classifyPdfFontFamily(targetFontName);
 

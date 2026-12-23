@@ -819,4 +819,72 @@ await test('17. Image-backed vector text: edit text over colored photo image wit
   );
 });
 
+await test('18. Zero-Gap Sentence Reflow: Emirhan Mumcu -> Arda Turan preserves prefix, reflows suffix with zero gap & exact 9.5pt LiberationSans', async () => {
+  const studentPdfPath = path.resolve('outputs/qa/test-exported-student-doc.pdf');
+  const srcBytes = new Uint8Array(fs.readFileSync(studentPdfPath));
+  const loaded = await documents.loadPdf(srcBytes);
+  const items = await pdfTextMod.editablePageText(await loaded.getPage(1), srcBytes);
+  await loaded.loadingTask.destroy();
+
+  const line = items.find((i) => i.text.includes('Emirhan Mumcu'));
+  assert.ok(line, 'Must find sentence containing Emirhan Mumcu');
+  const matchStart = line.text.indexOf('Emirhan Mumcu');
+  const tailOrig = line.text.slice(matchStart);
+  const tailNew = 'Arda Turan' + line.text.slice(matchStart + 'Emirhan Mumcu'.length);
+  const metrics = pdfTextMod.calculateSubstringGlyphMetricsSync(line, matchStart, tailOrig.length, tailNew);
+
+  const edited = await documents.exportPdf(
+    srcBytes,
+    [{ index: 0, rotation: 0 }],
+    [{
+      id: 'reflow-name',
+      page: 0,
+      kind: 'text',
+      x: metrics.startX,
+      y: metrics.startY,
+      w: metrics.width,
+      h: metrics.height,
+      originalX: metrics.startX,
+      originalY: metrics.startY,
+      originalSize: metrics.fontSize,
+      originalWidth: metrics.width,
+      scaleX: metrics.scaleX,
+      size: metrics.fontSize,
+      color: metrics.color,
+      font: metrics.fontFamily,
+      originalFontName: metrics.originalFontName,
+      originalText: tailOrig,
+      bold: metrics.isBold,
+      italic: metrics.isItalic,
+      sourceId: 'reflow-sub',
+      text: tailNew,
+    }],
+    [{ id: 'reflow-sub', page: 0, quad: metrics.targetQuad }]
+  );
+
+  const fullText = await documents.extractPdfText(edited);
+  assert.ok(fullText.includes('Yukarıda kimlik bilgileri yer alan'), 'Untouched prefix must remain intact');
+  assert.ok(fullText.includes('Arda Turan isimli kişinin'), 'Reflowed suffix must flow immediately after Arda Turan');
+  assert.ok(!fullText.includes('Emirhan Mumcu'), 'Old name must be completely gone');
+
+  const loadedAfter = await documents.loadPdf(edited);
+  const itemsAfter = await pdfTextMod.editablePageText(await loadedAfter.getPage(1), edited);
+  await loadedAfter.loadingTask.destroy();
+  const ardaLine = itemsAfter.find((i) => i.text.includes('Arda Turan isimli'));
+  assert.ok(ardaLine, 'Must find reflowed Arda Turan isimli item');
+  assert.ok(Math.abs(ardaLine.size - 9.5) < 0.15, `Expected exact 9.5pt, got ${ardaLine.size}`);
+  assert.ok(Math.abs((ardaLine.scaleX ?? 1) - 1) < 0.015, `Expected undistorted scaleX=1, got ${ardaLine.scaleX}`);
+  assert.ok(
+    Math.abs((ardaLine.y + ardaLine.size) - (line.y + line.size)) < 0.5,
+    'Baseline must match untouched prefix within 0.5pt'
+  );
+  // Check exact character gap between 'n' of Turan and 'i' of isimli in PDFium charBoxes!
+  if (ardaLine.charBoxes && ardaLine.charBoxes.length >= 12) {
+    const nBox = ardaLine.charBoxes[9]; // 'n' in 'Arda Turan'
+    const iBox = ardaLine.charBoxes[11]; // 'i' in 'isimli'
+    const spaceGap = iBox.left - nBox.right;
+    assert.ok(spaceGap > 1.5 && spaceGap < 6.0, `Expected single normal space (~3-4pt) between Turan and isimli, got ${spaceGap.toFixed(2)}pt`);
+  }
+});
+
 console.log(`\nALL ${results.length} ADOBE ACROBAT PRO ENGINE TESTS PASSED!`);
