@@ -2484,22 +2484,35 @@ export default function Workspace({
         }
 
         if (useSurgical) {
-          removalQuad = activeMetrics.targetQuad;
-          removalId = `${item.id}-sub-${surgicalStart}-${surgicalLen}-${Date.now().toString(36)}`;
-          originalTextSlice = item.text.slice(surgicalStart, surgicalStart + surgicalLen);
-          originalWidthSlice = activeMetrics.width;
-          surgicalMarkX = activeMetrics.startX;
-          surgicalMarkY = activeMetrics.startY;
-          surgicalMarkW = activeMetrics.width;
-          surgicalMarkText = surgicalRep;
-          surgicalFontSize = Math.round(activeMetrics.fontSize * 100) / 100;
-          surgicalScaleX = activeMetrics.scaleX ?? (item.scaleX ?? 1);
-          surgicalFont = activeMetrics.fontFamily;
-          surgicalBold = activeMetrics.isBold;
-          surgicalItalic = activeMetrics.isItalic;
-          surgicalColor = activeMetrics.color;
-          surgicalOriginalFontName = activeMetrics.originalFontName;
-          isSurgical = true;
+          // If the user deleted trailing words leaving an empty surgical replacement, step back to
+          // include the last remaining word (or full line) so we never create a ghost empty "" mark!
+          if (!surgicalRep.trim() && surgicalStart > 0) {
+            const trimmedPrefix = item.text.slice(0, surgicalStart).trimEnd();
+            const prevSpace = trimmedPrefix.lastIndexOf(" ");
+            const backStart = prevSpace >= 0 ? prevSpace + 1 : 0;
+            surgicalStart = backStart;
+            surgicalLen = item.text.length - backStart;
+            surgicalRep = rawTargetText.slice(backStart).trimEnd();
+            activeMetrics = calculateSubstringGlyphMetricsSync(item, surgicalStart, surgicalLen, surgicalRep);
+          }
+          if (surgicalRep.trim()) {
+            removalQuad = activeMetrics.targetQuad;
+            removalId = `${item.id}-sub-${surgicalStart}-${surgicalLen}-${Date.now().toString(36)}`;
+            originalTextSlice = item.text.slice(surgicalStart, surgicalStart + surgicalLen);
+            originalWidthSlice = activeMetrics.width;
+            surgicalMarkX = activeMetrics.startX;
+            surgicalMarkY = activeMetrics.startY;
+            surgicalMarkW = activeMetrics.width;
+            surgicalMarkText = surgicalRep;
+            surgicalFontSize = Math.round(activeMetrics.fontSize * 100) / 100;
+            surgicalScaleX = activeMetrics.scaleX ?? (item.scaleX ?? 1);
+            surgicalFont = activeMetrics.fontFamily;
+            surgicalBold = activeMetrics.isBold;
+            surgicalItalic = activeMetrics.isItalic;
+            surgicalColor = activeMetrics.color;
+            surgicalOriginalFontName = activeMetrics.originalFontName;
+            isSurgical = true;
+          }
         }
       }
     }
@@ -2791,8 +2804,24 @@ export default function Workspace({
       clearTimeout(commitTimerRef.current);
       commitTimerRef.current = null;
     }
+    const editedMarkId = editingIdRef.current;
+    // Remove ghost empty text marks cleanly (preserving any text removals so deleted PDF text stays gone)
+    let finalState = stateRef.current;
+    if (editedMarkId) {
+      const target = finalState.marks.find(m => m.id === editedMarkId);
+      if (target && target.kind === "text" && !(target.text || "").trim() && !(target.ocrSourceCropDataUrl && !target.ocrTextDirty)) {
+        finalState = {
+          ...finalState,
+          marks: finalState.marks.filter(m => m.id !== editedMarkId)
+        };
+        stateRef.current = finalState;
+        setState(finalState);
+        setSelected(null);
+        selectedRef.current = null;
+      }
+    }
     if (sessionInitialRef.current) {
-      commitSession(sessionInitialRef.current, stateRef.current);
+      commitSession(sessionInitialRef.current, finalState);
       sessionInitialRef.current = null;
     }
     editingIdRef.current = null;
@@ -2901,10 +2930,12 @@ export default function Workspace({
         if (!sessionInitialRef.current) {
           sessionInitialRef.current = cur;
         }
-        setState({
+        const nextSnap = {
           ...cur,
           marks: cur.marks.map(m => (m.id === selected ? { ...m, text: newText, ocrTextDirty: true } : m))
-        });
+        };
+        stateRef.current = nextSnap;
+        setState(nextSnap);
         setDirty(true);
         if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
         commitTimerRef.current = setTimeout(() => {
@@ -2927,15 +2958,24 @@ export default function Workspace({
       ? { ...updates, fontOverridden: true }
       : updates;
     if (editingOriginal) {
-      const sizeDelta = withOverride.size !== undefined ? (editingOriginal.size - withOverride.size) : 0;
-      const mark = convertOriginalToMark(editingOriginal, {
-        text: editingOriginalDraftText,
+      const targetOrig = editingOriginalRef.current || editingOriginal;
+      const domVal = inlineTextareaRef.current?.value;
+      const draftVal = domVal !== undefined ? domVal : editingOriginalDraftText;
+      // Clear refs BEFORE unmount so textarea onBlur never fires a duplicate conversion!
+      editingOriginalRef.current = null;
+      editingIdRef.current = null;
+      selectedOriginalRef.current = null;
+      const sizeDelta = withOverride.size !== undefined ? (targetOrig.size - withOverride.size) : 0;
+      const mark = convertOriginalToMark(targetOrig, {
+        text: draftVal,
         ocrTextDirty: true,
         ...withOverride,
-        ...(sizeDelta !== 0 ? { y: editingOriginal.y + sizeDelta } : {}),
+        ...(sizeDelta !== 0 ? { y: targetOrig.y + sizeDelta } : {}),
       }, false);
       setEditingOriginal(null);
       setEditingId(null);
+      setEditingOriginalDraftText("");
+      setEditingOriginalDirty(false);
       setSelected(mark.id);
       return;
     }
@@ -4230,20 +4270,15 @@ export default function Workspace({
 
       let newSize = startFontSize;
       if (isText) {
-        if (g.mark.text) {
-          const fontFam = g.mark.font === "serif" ? "'Times New Roman', Georgia, serif" : g.mark.font === "courier" ? "'Courier New', Courier, monospace" : "sans-serif";
-          newSize = fitFontSizeToBox(g.mark.text, resized.w, resized.h, fontFam, Boolean(g.mark.bold), 6, 160);
-        } else {
-          newSize = Math.max(6, Math.min(160, Math.round(startFontSize * resized.scale * 10) / 10));
-        }
+        newSize = Math.max(6, Math.min(160, Math.round(startFontSize * resized.scale * 10) / 10));
       }
 
       applyDraft({
         ...g.mark,
-        x: Math.round(resized.x),
-        y: Math.round(resized.y),
-        w: Math.round(resized.w),
-        h: Math.round(resized.h),
+        x: Math.round(resized.x * 10) / 10,
+        y: Math.round(resized.y * 10) / 10,
+        w: Math.round(resized.w * 10) / 10,
+        h: Math.round(resized.h * 10) / 10,
         size: newSize
       });
       return;
@@ -4932,50 +4967,63 @@ export default function Workspace({
         }}
       >
         {isText ? (
-          isEditing ? (
-            <foreignObject
-              x={m.x}
-              y={m.y}
-              width={Math.max(box.w + 60, 140)}
-              height={Math.max(box.h + 40, 80)}
-              style={{ overflow: "visible" }}
-            >
-              <textarea
-                ref={inlineTextareaRef}
-                className="inline-text-editor"
-                autoFocus
-                style={{
-                  width: `${Math.max(box.w + 30, 120)}px`,
-                  minHeight: `${box.h + 4}px`,
-                  fontSize: `${m.size}px`,
-                  fontFamily: markFontFamily,
-                  fontWeight: m.bold ? 700 : 400,
-                  fontStyle: m.italic ? "italic" : "normal",
-                  textDecoration: [m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined,
-                  color: m.color,
-                  lineHeight: lineMult,
-                  letterSpacing: letterSp ? `${letterSp}px` : undefined,
-                  caretColor: "#6552df",
-                  backgroundColor: m.bg || m.ocrBackgroundColor || undefined
-                }}
-                value={m.text || ""}
-                onChange={e => updateActiveText(e.target.value, true)}
-                onBlur={finishInlineEdit}
-                onPointerDown={e => e.stopPropagation()}
-                onKeyDown={e => {
-                  e.stopPropagation();
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    e.preventDefault();
-                    finishInlineEdit();
-                  } else if (e.key === "Escape") {
-                    e.preventDefault();
-                    cancelInlineEdit();
-                  }
-                }}
-              />
-            </foreignObject>
-          ) : (
+          isEditing ? (() => {
+            const editLines = (m.text || "").split("\n");
+            const editLineCount = Math.max(1, editLines.length);
+            const editW = Math.max(box.w + 20, 80);
+            const editH = Math.ceil(Math.max(m.size * lineMult + 2, editLineCount * m.size * lineMult + 2));
+            const uiScale = m.size < 14 ? 2 : 1;
+            return (
+              <foreignObject
+                x={m.x}
+                y={m.y}
+                width={Math.max(editW + 16, 100)}
+                height={editH + 4}
+                style={{ overflow: "visible" }}
+              >
+                <textarea
+                  ref={inlineTextareaRef}
+                  className="inline-text-editor"
+                  rows={editLineCount}
+                  wrap="off"
+                  autoFocus
+                  style={{
+                    width: `${editW * uiScale}px`,
+                    height: `${editH * uiScale}px`,
+                    minHeight: `${editH * uiScale}px`,
+                    fontSize: `${m.size * uiScale}px`,
+                    fontFamily: markFontFamily,
+                    fontWeight: m.bold ? 700 : 400,
+                    fontStyle: m.italic ? "italic" : "normal",
+                    textDecoration: [m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined,
+                    color: m.color,
+                    lineHeight: lineMult,
+                    letterSpacing: letterSp ? `${letterSp * uiScale}px` : undefined,
+                    whiteSpace: "pre",
+                    caretColor: "#6552df",
+                    backgroundColor: m.bg || "transparent",
+                    transform: uiScale > 1 ? `scale(${1 / uiScale})` : undefined,
+                    transformOrigin: uiScale > 1 ? "0 0" : undefined
+                  }}
+                  value={m.text || ""}
+                  onChange={e => updateActiveText(e.target.value, true)}
+                  onBlur={finishInlineEdit}
+                  onPointerDown={e => e.stopPropagation()}
+                  onKeyDown={e => {
+                    e.stopPropagation();
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      e.preventDefault();
+                      finishInlineEdit();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelInlineEdit();
+                    }
+                  }}
+                />
+              </foreignObject>
+            );
+          })() : (
             <>
               {(m.bg || (rendering && m.sourceId && !m.ocrSourceCropDataUrl)) && (
                 <rect
@@ -6101,68 +6149,85 @@ export default function Workspace({
                               };
                               return (
                                 <g key={item.id} transform={`rotate(${item.angle} ${item.x} ${item.y + item.size})`}>
-                                  {editingOriginal?.id === item.id ? (
+                                  {editingOriginal?.id === item.id ? (() => {
+                                    const origLines = editingOriginalDraftText.split("\n");
+                                    const origLineCount = Math.max(1, origLines.length);
+                                    const maxLineChars = Math.max(...origLines.map(l => l.length), 1);
+                                    const estDraftW = Math.max(item.w + 14, maxLineChars * item.size * 0.58 + 18, 80);
+                                    const origEditH = Math.ceil(Math.max(item.h + 2, origLineCount * item.size * 1.2 + 2));
+                                    const uiScale = item.size < 14 ? 2 : 1;
+                                    const origCssFam = resolvePreviewCssFontFamily(
+                                      classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily),
+                                      item.originalFontName || item.fontName,
+                                      false,
+                                      previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
+                                    );
+                                    const origIsBold = Boolean(item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600));
+                                    const origIsItalic = Boolean(item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || ""));
+                                    return (
                                     <>
                                       <rect
                                         x={item.x - 1}
                                         y={item.y - 1}
-                                        width={box.w + 2}
-                                        height={box.h + 2}
+                                        width={item.w + 2}
+                                        height={item.h + 2}
                                         fill={editingOriginalBg || item.ocrBackgroundColor || "#ffffff"}
                                         pointerEvents="none"
                                       />
                                       <foreignObject
                                         x={item.x}
                                         y={item.y}
-                                        width={Math.max(box.w + 60, 140)}
-                                        height={Math.max(box.h + 40, 80)}
+                                        width={estDraftW + 16}
+                                        height={origEditH + 4}
                                         style={{ overflow: "visible" }}
                                       >
                                         <textarea
                                           ref={inlineTextareaRef}
                                           className="inline-text-editor"
+                                          rows={origLineCount}
+                                          wrap="off"
                                           autoFocus
                                           style={{
-                                            width: `${Math.max(box.w + 30, 120)}px`,
-                                            minHeight: `${box.h + 4}px`,
-                                            fontSize: `${item.size}px`,
-                                            fontFamily: resolvePreviewCssFontFamily(
-                                              classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily),
-                                              item.originalFontName || item.fontName,
-                                              false,
-                                              previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
-                                            ),
-                                            fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
-                                            fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
+                                            width: `${estDraftW * uiScale}px`,
+                                            height: `${origEditH * uiScale}px`,
+                                            minHeight: `${origEditH * uiScale}px`,
+                                            fontSize: `${item.size * uiScale}px`,
+                                            fontFamily: origCssFam,
+                                            fontWeight: origIsBold ? 700 : 400,
+                                            fontStyle: origIsItalic ? "italic" : "normal",
                                             color: item.color || "#000000",
                                             lineHeight: 1.15,
+                                            whiteSpace: "pre",
                                             caretColor: "#6552df",
-                                            backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
+                                            backgroundColor: "transparent",
+                                            transform: uiScale > 1 ? `scale(${1 / uiScale})` : undefined,
+                                            transformOrigin: uiScale > 1 ? "0 0" : undefined
                                           }}
-                                        value={editingOriginalDraftText}
-                                        onChange={e => {
-                                          setEditingOriginalDraftText(e.target.value);
-                                          if (e.target.value !== item.text) {
-                                            setEditingOriginalDirty(true);
-                                          }
-                                        }}
-                                        onBlur={finishInlineEditOriginal}
-                                        onPointerDown={e => e.stopPropagation()}
-                                        onKeyDown={e => {
-                                          e.stopPropagation();
-                                          if (e.key === "Enter" && !e.shiftKey) {
-                                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                            e.preventDefault();
-                                            finishInlineEditOriginal();
-                                          } else if (e.key === "Escape") {
-                                            e.preventDefault();
-                                            cancelInlineEditOriginal();
-                                          }
-                                        }}
-                                      />
+                                          value={editingOriginalDraftText}
+                                          onChange={e => {
+                                            setEditingOriginalDraftText(e.target.value);
+                                            if (e.target.value !== item.text) {
+                                              setEditingOriginalDirty(true);
+                                            }
+                                          }}
+                                          onBlur={finishInlineEditOriginal}
+                                          onPointerDown={e => e.stopPropagation()}
+                                          onKeyDown={e => {
+                                            e.stopPropagation();
+                                            if (e.key === "Enter" && !e.shiftKey) {
+                                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                              e.preventDefault();
+                                              finishInlineEditOriginal();
+                                            } else if (e.key === "Escape") {
+                                              e.preventDefault();
+                                              cancelInlineEditOriginal();
+                                            }
+                                          }}
+                                        />
                                       </foreignObject>
                                     </>
-                                  ) : (
+                                    );
+                                  })() : (
                                     <>
                                       <rect
                                         className={`original-text-hit ${isSel ? "is-selected" : ""} ${(item as any).isOcr ? "is-ocr" : ""}`}

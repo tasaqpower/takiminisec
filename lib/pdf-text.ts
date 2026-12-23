@@ -2740,7 +2740,7 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
 
   const v = viewport.transform;
   let opIdx = 0;
-  return content.items.flatMap((rawItem: any, index: number) => {
+  const rawItems: EditableText[] = content.items.flatMap((rawItem: any, index: number) => {
     const item = rawItem as unknown as PdfTextItem;
     if (!item.str?.trim() || !item.width || content.styles[item.fontName]?.vertical) return [];
     const t = item.transform;
@@ -2943,6 +2943,110 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
       charBoxes: itemCharBoxes
     }];
   });
+
+  // Merge split/justified same-line words (e.g. e-Devlet/Word justified sentences split into
+  // per-word TJ/Td chunks) into cohesive editable lines while keeping separate table columns intact.
+  const merged: EditableText[] = [];
+  const used = new Uint8Array(rawItems.length);
+  for (let i = 0; i < rawItems.length; i++) {
+    if (used[i]) continue;
+    const seed = rawItems[i];
+    if (Math.abs(seed.angle || 0) > 1) {
+      used[i] = 1;
+      merged.push(seed);
+      continue;
+    }
+    const seedBase = seed.y + seed.size;
+    const rowIndices: number[] = [i];
+    for (let j = i + 1; j < rawItems.length; j++) {
+      if (used[j]) continue;
+      const cand = rawItems[j];
+      if (Math.abs(cand.angle || 0) > 1) continue;
+      const candBase = cand.y + cand.size;
+      const tol = Math.max(1.5, Math.min(seed.size, cand.size) * 0.18);
+      if (Math.abs(candBase - seedBase) <= tol) {
+        rowIndices.push(j);
+      }
+    }
+    rowIndices.forEach((idx) => { used[idx] = 1; });
+    rowIndices.sort((a, b) => rawItems[a].x - rawItems[b].x);
+
+    let cur: EditableText = { ...rawItems[rowIndices[0]] };
+    for (let k = 1; k < rowIndices.length; k++) {
+      const next = rawItems[rowIndices[k]];
+      const gap = next.x - (cur.x + cur.w);
+      const sameStyle = (
+        Math.abs(cur.size - next.size) <= 0.35 &&
+        Boolean(cur.bold) === Boolean(next.bold) &&
+        Boolean(cur.italic) === Boolean(next.italic) &&
+        (cur.color || "#000000").toLowerCase() === (next.color || "#000000").toLowerCase() &&
+        cur.fontFamily === next.fontFamily &&
+        (cur.originalFontName || "") === (next.originalFontName || "")
+      );
+      const isLabelColonBreak = cur.text.trimEnd().endsWith(":") && gap > cur.size * 0.42;
+      const canMerge = (
+        sameStyle &&
+        !isLabelColonBreak &&
+        gap >= -Math.min(2.0, cur.size * 0.22) &&
+        gap <= cur.size * 0.72
+      );
+      if (canMerge) {
+        const needsSpace = gap > cur.size * 0.12 && !/\s$/.test(cur.text) && !/^\s/.test(next.text);
+        const mergedText = needsSpace ? `${cur.text} ${next.text}` : `${cur.text}${next.text}`;
+        const minL = Math.min(cur.quad[0], cur.quad[4], next.quad[0], next.quad[4]);
+        const maxR = Math.max(cur.quad[2], cur.quad[6], next.quad[2], next.quad[6]);
+        const maxT = Math.max(cur.quad[1], cur.quad[3], next.quad[1], next.quad[3]);
+        const minB = Math.min(cur.quad[5], cur.quad[7], next.quad[5], next.quad[7]);
+        const mergedW = Math.max(cur.w, (next.x + next.w) - cur.x);
+
+        let mergedChars: CharBox[] | undefined = undefined;
+        if (
+          cur.charBoxes &&
+          next.charBoxes &&
+          cur.charBoxes.length === cur.text.length &&
+          next.charBoxes.length === next.text.length
+        ) {
+          if (needsSpace) {
+            const lastA = cur.charBoxes[cur.charBoxes.length - 1];
+            const firstB = next.charBoxes[0];
+            const spBox: CharBox = {
+              char: " ",
+              left: lastA ? lastA.right : minL,
+              right: firstB ? firstB.left : maxR,
+              bottom: lastA ? lastA.bottom : minB,
+              top: lastA ? lastA.top : maxT,
+              size: cur.size,
+              weight: lastA?.weight ?? (cur.bold ? 700 : 400),
+              fontName: cur.originalFontName || cur.fontName,
+              color: cur.color || "#000000",
+              isBold: Boolean(cur.bold),
+              isItalic: Boolean(cur.italic),
+              originX: lastA ? lastA.right : undefined,
+              originY: lastA?.originY
+            };
+            mergedChars = [...cur.charBoxes, spBox, ...next.charBoxes];
+          } else {
+            mergedChars = [...cur.charBoxes, ...next.charBoxes];
+          }
+        }
+
+        cur = {
+          ...cur,
+          text: mergedText,
+          w: mergedW,
+          originalWidth: mergedW,
+          h: Math.max(cur.h, next.h),
+          quad: [minL, maxT, maxR, maxT, minL, minB, maxR, minB],
+          charBoxes: mergedChars
+        };
+      } else {
+        merged.push(cur);
+        cur = { ...next };
+      }
+    }
+    merged.push(cur);
+  }
+  return merged;
 }
 
 export interface RasterWatermarkRemovalCandidate {

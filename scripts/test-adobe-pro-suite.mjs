@@ -887,4 +887,66 @@ await test('18. Zero-Gap Sentence Reflow: Emirhan Mumcu -> Arda Turan preserves 
   }
 });
 
+await test('19. Justified sentence merging & collision-free editing (e-Devlet footer + table column separation)', async () => {
+  const studentPdfPath = path.resolve('outputs/qa/test-exported-student-doc.pdf');
+  const srcBytes = new Uint8Array(fs.readFileSync(studentPdfPath));
+  const loaded = await documents.loadPdf(srcBytes);
+  const items = await pdfTextMod.editablePageText(await loaded.getPage(1), srcBytes);
+  await loaded.loadingTask.destroy();
+
+  // Justified footer words must merge into ONE cohesive editable line
+  const footerLine = items.find((i) => i.text.includes('Bu belgenin doğruluğunu barkod numarası'));
+  assert.ok(footerLine, 'Justified e-Devlet footer words must merge into one cohesive line');
+  assert.ok(footerLine.text.includes('adresinden kontrol'), 'Merged footer line must include all justified words on that line');
+
+  // Replacing 'barkod' -> 'doğrulama kodu' with tail reflow must NOT collide with 'numarası'
+  const mStart = footerLine.text.indexOf('barkod');
+  const tailOrig = footerLine.text.slice(mStart);
+  const tailNew = 'doğrulama kodu' + footerLine.text.slice(mStart + 'barkod'.length);
+  const metrics = pdfTextMod.calculateSubstringGlyphMetricsSync(footerLine, mStart, tailOrig.length, tailNew);
+  const edited = await documents.exportPdf(
+    srcBytes,
+    [{ index: 0, rotation: 0 }],
+    [{
+      id: 'footer-reflow',
+      page: 0,
+      kind: 'text',
+      x: metrics.startX,
+      y: metrics.startY,
+      w: metrics.width,
+      h: metrics.height,
+      originalX: metrics.startX,
+      originalY: metrics.startY,
+      originalSize: metrics.fontSize,
+      originalWidth: metrics.width,
+      scaleX: metrics.scaleX,
+      size: metrics.fontSize,
+      color: metrics.color,
+      font: metrics.fontFamily,
+      originalFontName: metrics.originalFontName,
+      originalText: tailOrig,
+      bold: metrics.isBold,
+      italic: metrics.isItalic,
+      sourceId: 'footer-sub',
+      text: tailNew,
+    }],
+    [{ id: 'footer-sub', page: 0, quad: metrics.targetQuad }]
+  );
+  const outText = (await documents.extractPdfText(edited)).replace(/\s+/g, ' ');
+  assert.ok(outText.includes('Bu belgenin doğruluğunu'), 'Untouched prefix of justified footer must remain intact');
+  assert.ok(outText.includes('doğrulama kodu numarası'), 'Longer replacement must reflow cleanly before numarası');
+  assert.ok(!outText.includes('barkod numarası'), 'Old justified words must be completely removed');
+
+  // Table columns in word.pdf ('Başlık' | 'Değer') must remain separate items!
+  const wordPdfPath = path.resolve('outputs/qa/word.pdf');
+  if (fs.existsSync(wordPdfPath)) {
+    const wBytes = new Uint8Array(fs.readFileSync(wordPdfPath));
+    const wLoaded = await documents.loadPdf(wBytes);
+    const wItems = await pdfTextMod.editablePageText(await wLoaded.getPage(1), wBytes);
+    await wLoaded.loadingTask.destroy();
+    const mergedTableHeader = wItems.find((i) => i.text.includes('Başlık') && i.text.includes('Değer'));
+    assert.ok(!mergedTableHeader, 'Separate table columns (Başlık | Değer) must NOT be merged');
+  }
+});
+
 console.log(`\nALL ${results.length} ADOBE ACROBAT PRO ENGINE TESTS PASSED!`);
