@@ -1,5 +1,6 @@
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
 import JSZip from 'jszip';
+import { embedUnicodeFontSet, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 
 export interface ExcelToPdfOptions {
   orientation?: 'portrait' | 'landscape' | 'auto';
@@ -272,8 +273,10 @@ export async function excelToPdf(
   const contentWidth = pageWidth - 2 * margin;
 
   const pdfDoc = await PDFDocument.create();
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fonts = await embedUnicodeFontSet(pdfDoc, true);
+  const fontBold = fonts.bold;
+  const fontRegular = fonts.regular;
+  const encode = (s: string) => safePdfDrawText(s, fonts.isUnicode);
 
   const theme = options.theme || 'slate';
   let headerBg = rgb(0.09, 0.13, 0.20);
@@ -319,7 +322,7 @@ export async function excelToPdf(
   const pagesList = [currentPage];
 
   const drawDocumentBanner = (page: any, pIdx: number) => {
-    const title = toSafePdfText(options.title || sheetName);
+    const title = encode(options.title || sheetName);
     page.drawText(title, {
       x: margin,
       y: pageHeight - margin + 6,
@@ -328,8 +331,8 @@ export async function excelToPdf(
       color: headerBg
     });
 
-    const metaText = `Sayfa ${pIdx}  |  Toplam: ${rows.length - 1} Satir  |  Tarih: ${new Date().toLocaleDateString('tr-TR')}`;
-    page.drawText(toSafePdfText(metaText), {
+    const metaText = `Sayfa ${pIdx}  |  Toplam: ${rows.length - 1} Satır  |  Tarih: ${new Date().toLocaleDateString('tr-TR')}`;
+    page.drawText(encode(metaText), {
       x: pageWidth - margin - 220,
       y: pageHeight - margin + 7,
       size: 8,
@@ -358,7 +361,7 @@ export async function excelToPdf(
     const headerRow = rows[0] || [];
     for (let c = 0; c < colCount; c++) {
       const w = colWidths[c];
-      const cellText = toSafePdfText(headerRow[c] || `Sutun ${c + 1}`);
+      const cellText = encode(headerRow[c] || `Sütun ${c + 1}`);
 
       page.drawText(cellText.slice(0, Math.floor(w / (fontSize * 0.5))), {
         x: curX + 6,
@@ -412,7 +415,7 @@ export async function excelToPdf(
     let curX = margin;
     for (let c = 0; c < colCount; c++) {
       const w = colWidths[c];
-      const val = toSafePdfText(row[c] || '');
+      const val = encode(row[c] || '');
 
       const isNum = !isNaN(Number(val)) && val !== '' && !val.includes('/');
       const textMaxChars = Math.floor((w - 10) / (fontSize * 0.48));
@@ -448,7 +451,7 @@ export async function excelToPdf(
   const totalPages = pagesList.length;
   for (let i = 0; i < totalPages; i++) {
     const page = pagesList[i];
-    const footerText = toSafePdfText(`Forma Belge Atolyesi  -  Sayfa ${i + 1} / ${totalPages}`);
+    const footerText = encode(`Forma Belge Atölyesi  -  Sayfa ${i + 1} / ${totalPages}`);
     page.drawText(footerText, {
       x: pageWidth / 2 - 60,
       y: margin - 15,

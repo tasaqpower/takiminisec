@@ -4,10 +4,15 @@ import {
   PDFArray,
   PDFDict,
   PDFString,
+  PDFHexString,
   PDFNumber,
   rgb,
-  StandardFonts,
 } from 'pdf-lib';
+import {
+  embedUnicodeFontSet,
+  pdfUnicodeString,
+  safePdfDrawText,
+} from '../../lib/pdf-unicode-font.ts';
 import type {
   PdfBookmarkItem,
   PdfLinkItem,
@@ -18,11 +23,13 @@ import type {
 /**
  * Validate and sanitize link targets
  */
-export function validateLink(target: string, type: LinkType): { isValid: boolean; isDangerous: boolean; sanitized: string } {
+export function validateLink(
+  target: string,
+  type: LinkType
+): { isValid: boolean; isDangerous: boolean; sanitized: string } {
   const trimmed = target.trim();
   const lower = trimmed.toLowerCase();
 
-  // Block dangerous schemes
   if (
     lower.startsWith('javascript:') ||
     lower.startsWith('vbscript:') ||
@@ -58,13 +65,173 @@ export function validateLink(target: string, type: LinkType): { isValid: boolean
 }
 
 /**
- * Write bookmarks into PDF Catalog /Outlines hierarchy
+ * Reads real hierarchical PDF Outlines/Bookmarks from a loaded PDF byte array.
+ */
+export async function readBookmarksFromPdf(pdfBytes: Uint8Array): Promise<PdfBookmarkItem[]> {
+  try {
+    const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+    const outlines = pdfDoc.catalog.lookupMaybe(PDFName.of('Outlines'), PDFDict);
+    if (!outlines) return [];
+
+    const pages = pdfDoc.getPages();
+    const resolveDestPageIndex = (itemDict: PDFDict): number => {
+      const dest = itemDict.get(PDFName.of('Dest'));
+      const resolveDestObj = (obj: any): number => {
+        const looked = pdfDoc.context.lookup(obj);
+        if (looked instanceof PDFArray && looked.size() > 0) {
+          const pRef = looked.get(0);
+          const idx = pages.findIndex((p) => p.ref === pRef);
+          if (idx >= 0) return idx;
+        }
+        return 0;
+      };
+      if (dest) return resolveDestObj(dest);
+      const action = itemDict.lookupMaybe(PDFName.of('A'), PDFDict);
+      if (action) {
+        const d = action.get(PDFName.of('D'));
+        if (d) return resolveDestObj(d);
+      }
+      return 0;
+    };
+
+    const decodeTitle = (raw: any): string => {
+      if (!raw) return 'Başlık';
+      if (raw instanceof PDFHexString || raw instanceof PDFString) {
+        try {
+          return raw.decodeText();
+        } catch {
+          return raw.asString?.() || 'Başlık';
+        }
+      }
+      return String(raw).replace(/^\(|\)$/g, '');
+    };
+
+    let counter = 0;
+    const walk = (firstRef: any, depth = 0): PdfBookmarkItem[] => {
+      if (!firstRef || depth > 8) return [];
+      const items: PdfBookmarkItem[] = [];
+      const seen = new Set<any>();
+      let curRef = firstRef;
+      while (curRef && !seen.has(curRef)) {
+        seen.add(curRef);
+        const dict = pdfDoc.context.lookupMaybe(curRef, PDFDict);
+        if (!dict) break;
+        const title = decodeTitle(pdfDoc.context.lookup(dict.get(PDFName.of('Title'))));
+        const pageIndex = resolveDestPageIndex(dict);
+        const childFirst = dict.get(PDFName.of('First'));
+        const children = childFirst ? walk(childFirst, depth + 1) : undefined;
+        items.push({
+          id: `bm_${++counter}`,
+          title,
+          pageIndex,
+          children: children && children.length > 0 ? children : undefined,
+        });
+        curRef = dict.get(PDFName.of('Next'));
+      }
+      return items;
+    };
+
+    return walk(outlines.get(PDFName.of('First')));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Automatically detects likely headings from PDF text runs (largest font sizes per page)
+ * for instant Table of Contents generation.
+ */
+export async function extractHeadingCandidates(pdfBytes: Uint8Array): Promise<TocHeadingCandidate[]> {
+  let loadingTask: any = null;
+  try {
+    const isNode =
+      typeof window === 'undefined' ||
+      (typeof process !== 'undefined' && Boolean(process?.versions?.node));
+    let pdfjs: any;
+    if (isNode) {
+      pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const { pathToFileURL } = await import(/* @vite-ignore */ 'node:url');
+      const path = await import(/* @vite-ignore */ 'node:path');
+      pdfjs.GlobalWorkerOptions.workerSrc = pathToFileURL(
+        path.resolve('node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs')
+      ).href;
+    } else {
+      pdfjs = await import('pdfjs-dist');
+      if (!pdfjs.GlobalWorkerOptions.workerSrc) {
+        pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+      }
+    }
+    loadingTask = pdfjs.getDocument({ data: pdfBytes.slice(0) });
+    const doc = await loadingTask.promise;
+
+    const allLines: { pageIndex: number; text: string; size: number }[] = [];
+    const maxPages = Math.min(doc.numPages, 40);
+    for (let p = 1; p <= maxPages; p++) {
+      const page = await doc.getPage(p);
+      const tc = await page.getTextContent();
+      const lineMap = new Map<number, { text: string; size: number }>();
+      for (const item of tc.items as any[]) {
+        if (!item.str || !item.str.trim() || !item.transform) continue;
+        const size = Math.round(Math.hypot(item.transform[0], item.transform[1]) * 10) / 10;
+        const yBucket = Math.round(item.transform[5] / 4) * 4;
+        const prev = lineMap.get(yBucket);
+        if (prev) {
+          prev.text = `${prev.text} ${item.str.trim()}`.trim();
+          prev.size = Math.max(prev.size, size);
+        } else {
+          lineMap.set(yBucket, { text: item.str.trim(), size });
+        }
+      }
+      const ys = Array.from(lineMap.keys()).sort((a, b) => b - a);
+      for (const y of ys) {
+        const entry = lineMap.get(y)!;
+        if (entry.text.length >= 2 && entry.text.length <= 100) {
+          allLines.push({ pageIndex: p - 1, text: entry.text, size: entry.size });
+        }
+      }
+    }
+
+    if (!allLines.length) return [];
+    const sortedSizes = allLines.map((l) => l.size).sort((a, b) => a - b);
+    const bodySize = sortedSizes[Math.floor(sortedSizes.length * 0.5)] || 11;
+
+    const candidates: TocHeadingCandidate[] = [];
+    for (const line of allLines) {
+      if (line.size >= bodySize * 1.18 || /^\d+\.\s+[A-ZÇĞİÖŞÜ]/.test(line.text)) {
+        const level: 1 | 2 | 3 =
+          line.size >= bodySize * 1.55 ? 1 : line.size >= bodySize * 1.25 ? 2 : 3;
+        candidates.push({
+          id: `toc_${candidates.length + 1}`,
+          title: line.text,
+          pageIndex: line.pageIndex,
+          level,
+          fontSize: Math.round(line.size),
+          selected: true,
+        });
+        if (candidates.length >= 30) break;
+      }
+    }
+    return candidates;
+  } catch {
+    return [];
+  } finally {
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy();
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Write bookmarks into PDF Catalog /Outlines hierarchy using UTF-16BE Unicode encoding
+ * so Turkish characters display flawlessly in Adobe Acrobat and all PDF viewers.
  */
 export async function writeBookmarksToPdf(
   pdfBytes: Uint8Array,
   bookmarks: PdfBookmarkItem[]
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pageCount = pdfDoc.getPageCount();
 
   if (!bookmarks.length) return pdfBytes;
@@ -74,7 +241,6 @@ export async function writeBookmarksToPdf(
   });
   const outlinesRef = pdfDoc.context.register(outlinesDict);
 
-  // Helper to build outline items recursively
   const buildOutlineItems = (
     items: PdfBookmarkItem[],
     parentRef: any
@@ -89,9 +255,8 @@ export async function writeBookmarksToPdf(
       const targetPageIdx = Math.max(0, Math.min(pageCount - 1, item.pageIndex));
       const pageRef = pdfDoc.getPage(targetPageIdx).ref;
 
-      // Create outline item dictionary
       const itemDict = pdfDoc.context.obj({
-        Title: PDFString.of(item.title),
+        Title: pdfUnicodeString(item.title),
         Parent: parentRef,
         Dest: [pageRef, PDFName.of('Fit')],
       });
@@ -108,7 +273,6 @@ export async function writeBookmarksToPdf(
       prevDict = itemDict;
       totalCount++;
 
-      // Process children if any
       if (item.children && item.children.length > 0) {
         const childRes = buildOutlineItems(item.children, itemRef);
         if (childRes.firstRef) {
@@ -136,22 +300,22 @@ export async function writeBookmarksToPdf(
 
 /**
  * Generate and insert a dedicated, clickable Table of Contents (TOC) page
+ * with full Turkish/Unicode TrueType font support.
  */
 export async function generateTocPage(
   pdfBytes: Uint8Array,
   headings: TocHeadingCandidate[],
   title: string = 'İÇİNDEKİLER'
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const fonts = await embedUnicodeFontSet(pdfDoc, true);
+  const fontBold = fonts.bold;
+  const fontRegular = fonts.regular;
 
-  // Insert TOC at page 0
   const tocPage = pdfDoc.insertPage(0, [595.28, 841.89]);
   const { width, height } = tocPage.getSize();
 
-  // Draw Title
-  tocPage.drawText(title, {
+  tocPage.drawText(safePdfDrawText(title, fonts.isUnicode), {
     x: 50,
     y: height - 70,
     size: 20,
@@ -170,10 +334,9 @@ export async function generateTocPage(
   const filteredHeadings = headings.filter((h) => h.selected);
 
   for (let idx = 0; idx < filteredHeadings.length; idx++) {
-    if (curY < 60) break; // page boundary
+    if (curY < 60) break;
     const h = filteredHeadings[idx];
 
-    // Offset target page by +1 because TOC page was inserted at index 0
     const targetPageIndex = h.pageIndex + 1;
     const targetPageNum = targetPageIndex + 1;
 
@@ -181,13 +344,13 @@ export async function generateTocPage(
     const itemFont = h.level === 1 ? fontBold : fontRegular;
     const itemFontSize = h.level === 1 ? 12 : 10;
 
+    const safeTitle = safePdfDrawText(h.title, fonts.isUnicode);
     const textX = 50 + indent;
     const pageNumText = String(targetPageNum);
     const numWidth = itemFont.widthOfTextAtSize(pageNumText, itemFontSize);
     const numX = width - 50 - numWidth;
 
-    // Draw item text
-    tocPage.drawText(h.title, {
+    tocPage.drawText(safeTitle, {
       x: textX,
       y: curY,
       size: itemFontSize,
@@ -195,7 +358,6 @@ export async function generateTocPage(
       color: rgb(0.15, 0.15, 0.2),
     });
 
-    // Draw page number
     tocPage.drawText(pageNumText, {
       x: numX,
       y: curY,
@@ -204,8 +366,7 @@ export async function generateTocPage(
       color: rgb(0.2, 0.2, 0.3),
     });
 
-    // Draw dots
-    const titleWidth = itemFont.widthOfTextAtSize(h.title, itemFontSize);
+    const titleWidth = itemFont.widthOfTextAtSize(safeTitle, itemFontSize);
     const dotsStartX = textX + titleWidth + 6;
     const dotsEndX = numX - 6;
     if (dotsEndX > dotsStartX + 10) {
@@ -219,7 +380,6 @@ export async function generateTocPage(
       });
     }
 
-    // Add clickable Link Annotation to target page
     if (targetPageIndex < pdfDoc.getPageCount()) {
       const targetRef = pdfDoc.getPage(targetPageIndex).ref;
       const linkDict = pdfDoc.context.obj({
@@ -252,7 +412,7 @@ export async function addLinksToPdf(
   pdfBytes: Uint8Array,
   links: PdfLinkItem[]
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pageCount = pdfDoc.getPageCount();
 
   for (const link of links) {
@@ -288,7 +448,7 @@ export async function addLinksToPdf(
         Type: 'Annot',
         Subtype: 'Link',
         Rect: [minX, minY, maxX, maxY],
-        Border: [0, 0, 1], // subtle underline border
+        Border: [0, 0, 1],
         C: [0.1, 0.4, 0.9],
         A: actionDict,
       });

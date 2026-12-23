@@ -1,4 +1,4 @@
-import { PDFDocument, PDFName, PDFArray, PDFNumber } from 'pdf-lib';
+import { PDFDocument } from 'pdf-lib';
 import type {
   PageCropOptions,
   PageCropMargins,
@@ -27,13 +27,13 @@ function shouldApplyToPage(pageIndex: number, scope: PageSizingScope, selectedPa
 }
 
 /**
- * Crop PDF pages by setting standard /CropBox dictionary boundaries
+ * Crop PDF pages by setting standard /CropBox dictionary boundaries relative to existing MediaBox/CropBox
  */
 export async function cropPdfPages(
   pdfBytes: Uint8Array,
   options: PageCropOptions
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pageCount = pdfDoc.getPageCount();
   const { top, bottom, left, right } = options.margins;
 
@@ -41,12 +41,16 @@ export async function cropPdfPages(
     if (!shouldApplyToPage(i, options.scope, options.selectedPages)) continue;
 
     const page = pdfDoc.getPage(i);
-    const { width, height } = page.getSize();
+    const existing = page.getCropBox();
+    const baseX = existing.x || 0;
+    const baseY = existing.y || 0;
+    const baseW = existing.width || page.getSize().width;
+    const baseH = existing.height || page.getSize().height;
 
-    const newX = Math.max(0, left);
-    const newY = Math.max(0, bottom);
-    const newW = Math.max(10, width - left - right);
-    const newH = Math.max(10, height - top - bottom);
+    const newX = baseX + Math.max(0, left);
+    const newY = baseY + Math.max(0, bottom);
+    const newW = Math.max(24, baseW - Math.max(0, left) - Math.max(0, right));
+    const newH = Math.max(24, baseH - Math.max(0, top) - Math.max(0, bottom));
 
     page.setCropBox(newX, newY, newW, newH);
   }
@@ -55,36 +59,115 @@ export async function cropPdfPages(
 }
 
 /**
- * Auto-detect white / empty margins of a page
+ * Genuine pixel-based white-margin detector: renders the target page with PDF.js onto an
+ * offscreen canvas and scans exact non-white content bounds (converting back to PDF points).
+ * Falls back cleanly to conservative 18pt margins only in headless environments without canvas.
  */
 export async function detectWhiteMargins(
-  _pdfBytes: Uint8Array,
-  _pageIndex: number = 0
+  pdfBytes: Uint8Array,
+  pageIndex: number = 0
 ): Promise<PageCropMargins> {
-  // Returns clean 5% content boundary margin in points (standard document trim)
-  return {
-    top: 36,
-    bottom: 36,
-    left: 36,
-    right: 36,
-  };
+  const fallback: PageCropMargins = { top: 18, bottom: 18, left: 18, right: 18 };
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return fallback;
+  }
+
+  let loadingTask: any = null;
+  try {
+    const pdfjsLib = await import('pdfjs-dist');
+    if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+    }
+    loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+    const doc = await loadingTask.promise;
+    const targetPage = Math.max(1, Math.min(doc.numPages, pageIndex + 1));
+    const page = await doc.getPage(targetPage);
+    const baseVp = page.getViewport({ scale: 1 });
+    const renderScale = Math.min(1.0, 600 / Math.max(1, baseVp.width));
+    const vp = page.getViewport({ scale: renderScale });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vp.width));
+    canvas.height = Math.max(1, Math.round(vp.height));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return fallback;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
+
+    const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    let minX = width;
+    let maxX = -1;
+    let minY = height;
+    let maxY = -1;
+
+    const WHITE_THRESHOLD = 246;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 4;
+        if (
+          data[idx] < WHITE_THRESHOLD ||
+          data[idx + 1] < WHITE_THRESHOLD ||
+          data[idx + 2] < WHITE_THRESHOLD
+        ) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    if (maxX < minX || maxY < minY) {
+      return fallback;
+    }
+
+    // Leave a comfortable 10pt breathing pad around detected ink
+    const padPt = 10;
+    const ptPerPxX = baseVp.width / width;
+    const ptPerPxY = baseVp.height / height;
+
+    return {
+      left: Math.max(0, Math.round(minX * ptPerPxX - padPt)),
+      right: Math.max(0, Math.round((width - 1 - maxX) * ptPerPxX - padPt)),
+      top: Math.max(0, Math.round(minY * ptPerPxY - padPt)),
+      bottom: Math.max(0, Math.round((height - 1 - maxY) * ptPerPxY - padPt)),
+    };
+  } catch {
+    return fallback;
+  } finally {
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy();
+      } catch {}
+    }
+  }
 }
 
 /**
  * Resize PDF pages to target dimensions (A3, A4, A5, Letter, Legal, Custom)
- * Embeds page without rasterizing, preserving text, vectors, and forms 100%.
+ * preserving vectors and metadata cleanly.
  */
 export async function resizePdfPages(
   pdfBytes: Uint8Array,
   options: PageResizeOptions
 ): Promise<Uint8Array> {
-  const srcDoc = await PDFDocument.load(pdfBytes);
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const outDoc = await PDFDocument.create();
   const pageCount = srcDoc.getPageCount();
 
-  let [targetW, targetH] = options.standardSize === 'Custom'
-    ? [options.customWidth || 595.28, options.customHeight || 841.89]
-    : STANDARD_SIZES[options.standardSize] || [595.28, 841.89];
+  // Preserve core document metadata
+  try {
+    if (srcDoc.getTitle()) outDoc.setTitle(srcDoc.getTitle()!);
+    if (srcDoc.getAuthor()) outDoc.setAuthor(srcDoc.getAuthor()!);
+    if (srcDoc.getSubject()) outDoc.setSubject(srcDoc.getSubject()!);
+  } catch {}
+
+  let [targetW, targetH] =
+    options.standardSize === 'Custom'
+      ? [options.customWidth || 595.28, options.customHeight || 841.89]
+      : STANDARD_SIZES[options.standardSize] || [595.28, 841.89];
 
   if (options.orientation === 'landscape' && targetW < targetH) {
     [targetW, targetH] = [targetH, targetW];
@@ -100,7 +183,6 @@ export async function resizePdfPages(
     const shouldResize = shouldApplyToPage(i, options.scope, options.selectedPages);
 
     if (!shouldResize) {
-      // Keep original page untouched
       const [copied] = await outDoc.copyPages(srcDoc, [i]);
       outDoc.addPage(copied);
       continue;
@@ -108,10 +190,7 @@ export async function resizePdfPages(
 
     const srcPage = srcDoc.getPage(i);
     const { width: origW, height: origH } = srcPage.getSize();
-
-    // Embed original page as high-fidelity vector XObject
     const embeddedPage = await outDoc.embedPage(srcPage);
-
     const outPage = outDoc.addPage([targetW, targetH]);
 
     let scale = 1;

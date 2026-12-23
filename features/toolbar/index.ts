@@ -9,3 +9,6 @@ export { WhiteoutControls, type WhiteoutControlsProps } from "./WhiteoutControls
 export { ShapeControls, type ShapeControlsProps, type ShapeKind } from "./ShapeControls";
 export { MarkSelectionControls, type MarkSelectionControlsProps } from "./MarkSelectionControls";
 export { MultiSelectControls, type MultiSelectControlsProps } from "./MultiSelectControls";
+export { RedactControls, type RedactControlsProps } from "./RedactControls";
+export { NoteControls, type NoteControlsProps } from "./NoteControls";
+export { LinkControls, type LinkControlsProps } from "./LinkControls";

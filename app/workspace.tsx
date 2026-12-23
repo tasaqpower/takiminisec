@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
 import {
   ArrowLeft,
   ArrowDown,
@@ -50,7 +50,18 @@ import {
   ArrowUpToLine,
   ArrowDownToLine,
   Bookmark,
-  Pipette
+  Pipette,
+  Printer,
+  Info,
+  Ruler,
+  Keyboard,
+  ShieldAlert,
+  MessageSquare,
+  Link2,
+  ChevronsLeft,
+  ChevronsRight,
+  Upload,
+  FilePlus
 } from "lucide-react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import {
@@ -74,6 +85,7 @@ import {
   extractPdfText,
   imagePdf,
   importWord,
+  insertBlankPageIntoPdf,
   loadPdf,
   mergePdf,
   safeHtml,
@@ -95,7 +107,7 @@ import {
   type LayerReorderAction
 } from "@/lib/pdf-layers";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
-import { PDF_FONTS, pdfFont, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
+import { PDF_FONTS, pdfFont, classifyPdfFontFamily, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
 import {
   sampleCanvasBackgroundColor,
   sampleCanvasPixelColor,
@@ -116,6 +128,10 @@ import {
   type VaultAsset
 } from "@/lib/asset-vault";
 import { PdfPageThumb } from "@/components/PdfPageThumb";
+import { PdfDocumentPropertiesModal } from "@/components/PdfDocumentPropertiesModal";
+import { PdfPasswordPromptModal } from "@/components/PdfPasswordPromptModal";
+import { PdfShortcutsModal } from "@/components/PdfShortcutsModal";
+import { PdfPageRulers } from "@/components/PdfPageRulers";
 import { useAutosave } from "@/features/autosave/useAutosave";
 import { AutosaveIndicator } from "@/features/autosave/AutosaveIndicator";
 import type { FormaDraft } from "@/features/autosave/db";
@@ -136,6 +152,9 @@ import {
   ShapeControls,
   MarkSelectionControls,
   MultiSelectControls,
+  RedactControls,
+  NoteControls,
+  LinkControls,
   type ShapeKind
 } from "@/features/toolbar";
 import { LayersPanel } from "@/features/layers/LayersPanel";
@@ -144,23 +163,29 @@ import { ImageCropModal } from "@/features/image-editor/ImageCropModal";
 import { detectImagesOnPage } from "@/features/image-editor/imageDetector";
 import type { PdfImageItem, PdfDetectedImage, PdfImageEdit } from "@/features/image-editor/imageTypes";
 import { FindReplaceBar } from "@/features/find-replace/FindReplaceBar";
+import type { SearchMatch } from "@/features/find-replace/searchEngine";
 import { PageOrganizerModal } from "@/features/page-organizer/PageOrganizerModal";
 import { FormDesignerOverlay } from "@/features/forms/FormDesignerOverlay";
 import { FormFieldsLayer } from "@/features/forms/FormFieldsLayer";
 import { embedFormFieldsInPdf, extractFormFieldsFromPdf } from "@/features/forms/formBuilder";
 import type { FormFieldItem } from "@/features/forms/formTypes";
 import { SecurityDialog } from "@/features/security/SecurityDialog";
+import { applyPermanentRedaction, type RedactionBox } from "@/features/security/redaction";
+import { decryptPdfWithPassword } from "@/features/security/pdfEncryption";
 import { ToolHubModal, type ProfessionalToolId } from "@/features/hub/ToolHubModal";
 import { DocumentScannerModal } from "@/features/scanner/DocumentScannerModal";
 import { PageDecorationModal } from "@/features/page-decoration/PageDecorationModal";
 import { AnnotationSidePanel } from "@/features/annotations/AnnotationSidePanel";
-import { writeAnnotationsToPdf } from "@/features/annotations/annotationEngine";
+import { writeAnnotationsToPdf, readAnnotationsFromPdf } from "@/features/annotations/annotationEngine";
 import type { PdfAnnotation } from "@/features/annotations/annotationTypes";
 import { PdfCompareModal } from "@/features/compare/PdfCompareModal";
 import { BatchProcessingModal } from "@/features/batch/BatchProcessingModal";
 import { NavigationModal } from "@/features/navigation/NavigationModal";
+import { readBookmarksFromPdf, addLinksToPdf, validateLink } from "@/features/navigation/navigationEngine";
+import type { PdfBookmarkItem, PdfLinkItem, LinkType } from "@/features/navigation/navigationTypes";
 import { PageSizingModal } from "@/features/page-sizing/PageSizingModal";
 import { AdvancedConversionModal } from "@/features/conversion/AdvancedConversionModal";
+import { pdfToDocx } from "@/features/conversion/docxConverter";
 import { DigitalSignatureModal } from "@/features/digital-signature/DigitalSignatureModal";
 import { ComplianceModal } from "@/features/compliance/ComplianceModal";
 import { StampGeneratorModal } from "@/features/stamp/StampGeneratorModal";
@@ -169,8 +194,25 @@ import { ThemeToggle } from "@/components/ThemeToggle";
 import { FormaAiCopilot } from "@/features/ai-copilot/FormaAiCopilot";
 import { WatermarkRemovalModal } from "@/features/watermark-removal/WatermarkRemovalModal";
 
-type Snapshot = { pages: PageItem[]; marks: Mark[]; removals: TextRemoval[]; images?: PdfImageItem[] };
-type Tool = "select" | "text" | "whiteout" | "shape" | "draw" | "highlight" | "signature";
+type Snapshot = {
+  pages: PageItem[];
+  marks: Mark[];
+  removals: TextRemoval[];
+  images?: PdfImageItem[];
+  annotations?: PdfAnnotation[];
+  formFields?: FormFieldItem[];
+};
+type Tool =
+  | "select"
+  | "text"
+  | "whiteout"
+  | "shape"
+  | "draw"
+  | "highlight"
+  | "signature"
+  | "redact"
+  | "note"
+  | "link";
 
 const RESIZE_HANDLE_VISUAL_SIZE = 8;
 const RESIZE_HANDLE_HIT_SIZE = 18;
@@ -183,6 +225,44 @@ function getMeasureContext(): CanvasRenderingContext2D | null {
     measureCanvasCtx = canvas.getContext("2d");
   }
   return measureCanvasCtx;
+}
+
+function computePreviewScaleX(
+  m: Mark,
+  previewFontMap?: Map<string, string>,
+  customFontCssMap?: Map<string, string>
+): number {
+  let effectiveScaleX =
+    typeof m.scaleX === "number" && Number.isFinite(m.scaleX) && m.scaleX > 0.4 && m.scaleX < 2.2
+      ? m.scaleX
+      : 1;
+  if (!m.fontOverridden && m.originalText && m.originalWidth && m.originalWidth > 4) {
+    const ctx = getMeasureContext();
+    const origClean = m.originalText.trim();
+    if (ctx && origClean.length >= 2) {
+      const fontStyle = m.italic ? "italic " : "";
+      const fontWeight = m.bold ? "bold " : "normal ";
+      const customFam = m.customFontId && customFontCssMap ? customFontCssMap.get(m.customFontId) : undefined;
+      const regFam = (!m.fontOverridden && m.originalFontName && previewFontMap)
+        ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
+        : undefined;
+      const family = customFam
+        ? `"${customFam}", sans-serif`
+        : resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFam);
+      ctx.font = `${fontStyle}${fontWeight}${m.originalSize || m.size}px ${family}`;
+      const measuredOrigW = ctx.measureText(origClean).width;
+      if (measuredOrigW > 2) {
+        const ratio = (m.originalWidth / effectiveScaleX) / measuredOrigW;
+        if (Number.isFinite(ratio) && ratio > 0.75 && ratio < 1.35) {
+          const clamped = Math.max(0.86, Math.min(1.16, ratio));
+          if (Math.abs(clamped - 1) >= 0.015) {
+            effectiveScaleX *= clamped;
+          }
+        }
+      }
+    }
+  }
+  return effectiveScaleX;
 }
 
 function getTextDimensions(
@@ -201,6 +281,7 @@ function getTextDimensions(
   const letterSp = (typeof m.letterSpacing === "number" && Number.isFinite(m.letterSpacing)) ? m.letterSpacing : 0;
   const lineHeight = m.size * lineMult;
   const totalH = Math.max(Math.ceil(lines.length * lineHeight) + 4, m.size * 1.2);
+  const scaleX = computePreviewScaleX(m, previewFontMap, customFontCssMap);
 
   if (ctx) {
     const fontStyle = m.italic ? "italic " : "";
@@ -216,7 +297,7 @@ function getTextDimensions(
     let maxW = 0;
     for (const l of lines) {
       const charCount = Array.from(l || " ").length;
-      const w = ctx.measureText(l || " ").width + Math.max(0, charCount - 1) * letterSp;
+      const w = ctx.measureText(l || " ").width * scaleX + Math.max(0, charCount - 1) * letterSp;
       if (w > maxW) maxW = w;
     }
     return {
@@ -226,8 +307,8 @@ function getTextDimensions(
   }
 
   const maxLen = Math.max(...lines.map(l => l.length), 1);
-  const charW = m.font === "serif" ? 0.52 : (m.font === "courier" ? 0.60 : 0.58);
-  const textW = Math.ceil(maxLen * m.size * charW + Math.max(0, maxLen - 1) * letterSp) + 8;
+  const charW = (m.font === "serif" || m.font === "times" || m.font === "cambria") ? 0.50 : (m.font === "courier" ? 0.60 : 0.56);
+  const textW = Math.ceil(maxLen * m.size * charW * scaleX + Math.max(0, maxLen - 1) * letterSp) + 8;
   const w = Math.max(textW, 25);
   return { w, h: Math.ceil(totalH) };
 }
@@ -459,16 +540,53 @@ export default function Workspace({
   const [isCleaningWatermarks, setIsCleaningWatermarks] = useState(false);
   const [showWatermarkModal, setShowWatermarkModal] = useState(intent === "watermark" || intent === "remove-watermark");
   const [showSecurity, setShowSecurity] = useState(intent === "kvkk");
+  const [securityDefaultTab, setSecurityDefaultTab] = useState<"kvkk" | "metadata" | "encrypt" | "unlock">(
+    intent === "unlock" ? "unlock" : intent === "encrypt" ? "encrypt" : "kvkk"
+  );
   const [showStampModal, setShowStampModal] = useState(intent === "stamp");
+  const [showDocProperties, setShowDocProperties] = useState(intent === "properties");
+  const [showShortcuts, setShowShortcuts] = useState(false);
   const [showToolHub, setShowToolHub] = useState(false);
   const [activeProfessionalTool, setActiveProfessionalTool] = useState<ProfessionalToolId | null>(
     intent === "convert"
       ? "conversion"
-      : ["scanner", "decoration", "navigation", "annotations", "compare", "batch", "page-sizing", "conversion", "signature", "compliance", "stamp", "kvkk"].includes(intent as any)
+      : ["scanner", "decoration", "navigation", "compare", "batch", "page-sizing", "conversion", "signature", "compliance", "enhancer"].includes(intent as any)
       ? (intent as ProfessionalToolId)
       : null
   );
-  const [formMode, setFormMode] = useState<"none" | "design" | "fill">("none");
+  const [showCommentsPanel, setShowCommentsPanel] = useState(intent === "annotations");
+  const [showRulers, setShowRulers] = useState(false);
+  const [sidebarTab, setSidebarTab] = useState<"pages" | "bookmarks">("pages");
+  const [bookmarks, setBookmarks] = useState<PdfBookmarkItem[]>([]);
+  const [pageInputVal, setPageInputVal] = useState("1");
+  const [pendingEncryptedBytes, setPendingEncryptedBytes] = useState<Uint8Array | null>(null);
+  const [passwordError, setPasswordError] = useState("");
+  const [passwordLoading, setPasswordLoading] = useState(false);
+  const [modalBytes, setModalBytes] = useState<Uint8Array | null>(null);
+
+  // Permanent Redaction tool state
+  const [pendingRedactions, setPendingRedactions] = useState<(RedactionBox & { id: string })[]>([]);
+  const [redactColor, setRedactColor] = useState("#000000");
+  const [redactOverlayText, setRedactOverlayText] = useState("");
+  const [applyingRedactions, setApplyingRedactions] = useState(false);
+  const [draftRedactBox, setDraftRedactBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+
+  // Sticky Note / Comment tool state
+  const [noteColor, setNoteColor] = useState("#f59e0b");
+  const [noteAuthor, setNoteAuthor] = useState("Kullanıcı");
+  const [openNoteId, setOpenNoteId] = useState<string | null>(null);
+
+  // Hyperlink tool state
+  const [pdfLinks, setPdfLinks] = useState<PdfLinkItem[]>([]);
+  const [linkType, setLinkType] = useState<LinkType>("external");
+  const [linkTarget, setLinkTarget] = useState("https://");
+  const [draftLinkBox, setDraftLinkBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+
+  // Live Find & Replace highlight state
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [activeSearchMatchIdx, setActiveSearchMatchIdx] = useState(0);
+
+  const [formMode, setFormMode] = useState<"none" | "design" | "fill">(intent === "forms" ? "design" : "none");
   const [formFields, setFormFields] = useState<FormFieldItem[]>([]);
   const [detectedImages, setDetectedImages] = useState<PdfDetectedImage[]>([]);
   const [imageEdits, setImageEdits] = useState<PdfImageEdit[]>([]);
@@ -477,6 +595,12 @@ export default function Workspace({
   const [selectedImageId, setSelectedImageId] = useState<string | null>(null);
   const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [pdfAnnotations, setPdfAnnotations] = useState<PdfAnnotation[]>([]);
+  const pdfAnnotationsRef = useRef<PdfAnnotation[]>(pdfAnnotations);
+  pdfAnnotationsRef.current = pdfAnnotations;
+  const formFieldsRef = useRef<FormFieldItem[]>(formFields);
+  formFieldsRef.current = formFields;
+  const pdfLinksRef = useRef<PdfLinkItem[]>(pdfLinks);
+  pdfLinksRef.current = pdfLinks;
 
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [pdf, setPdf] = useState<any>(null);
@@ -703,6 +827,7 @@ export default function Workspace({
     toast.success(`${activePageItems.length} metin bloğu sayfada düzenlemeye hazır!`);
   }, [pdf, dimensions, ocrItemsByPage, active]);
   const [viewPdf, setViewPdf] = useState<any>(null);
+  const [viewPdfBytes, setViewPdfBytes] = useState<Uint8Array | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [previewFontMap, setPreviewFontMap] = useState<Map<string, string>>(new Map());
   const previewFontMapRef = useRef<Map<string, string>>(new Map());
@@ -723,7 +848,8 @@ export default function Workspace({
     };
   }, []);
 
-  // Register non-subset embedded PDF TrueType fonts as live browser FontFaces so preview matches the PDF
+  // Register embedded PDF TrueType/OpenType fonts (including valid subset fonts!) as live browser
+  // FontFaces so CSS per-character fallback renders original PDF glyphs identically on screen.
   useEffect(() => {
     if (!bytes || kind !== "pdf") {
       setPreviewFontMap(new Map());
@@ -732,11 +858,10 @@ export default function Workspace({
     let cancelled = false;
     (async () => {
       try {
-        const doc = await PDFDocument.load(bytes);
+        const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
         const extracted = extractEmbeddedPdfFonts(doc);
         const nextMap = new Map<string, string>();
         for (const [key, entry] of extracted.entries()) {
-          if (entry.isSubset) continue;
           const faceName = `FormaPdf_${key}`;
           try {
             if (typeof FontFace !== "undefined" && document?.fonts) {
@@ -817,10 +942,24 @@ export default function Workspace({
   const fitToWidth = useCallback(() => {
     const scroller = pageScrollRef.current;
     if (!scroller || !dimensions.width) return;
-    const avail = Math.max(260, scroller.clientWidth - 48);
+    const avail = Math.max(260, scroller.clientWidth - (showRulers ? 84 : 48));
     const nextZoom = Math.max(0.4, Math.min(2.5, Math.round((avail / dimensions.width) * 20) / 20));
     setZoom(nextZoom);
-  }, [dimensions.width]);
+  }, [dimensions.width, showRulers]);
+
+  const fitToPage = useCallback(() => {
+    const scroller = pageScrollRef.current;
+    if (!scroller || !dimensions.width || !dimensions.height) return;
+    const availW = Math.max(260, scroller.clientWidth - (showRulers ? 84 : 48));
+    const availH = Math.max(260, scroller.clientHeight - (showRulers ? 84 : 48));
+    const ratio = Math.min(availW / dimensions.width, availH / dimensions.height);
+    const nextZoom = Math.max(0.4, Math.min(2.5, Math.round(ratio * 20) / 20));
+    setZoom(nextZoom);
+  }, [dimensions.width, dimensions.height, showRulers]);
+
+  useEffect(() => {
+    setPageInputVal(String(active + 1));
+  }, [active]);
 
   useEffect(() => {
     const el = pageScrollRef.current;
@@ -839,7 +978,7 @@ export default function Workspace({
     const handleKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inEditable = Boolean(
-        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+        target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
       );
 
       // Space-to-pan hand tool when not editing text
@@ -856,6 +995,49 @@ export default function Workspace({
         return;
       }
 
+      // Single-key Adobe Acrobat / Figma tool & navigation shortcuts
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
+        const lower = e.key.toLowerCase();
+        if (e.key === "?") {
+          e.preventDefault();
+          setShowShortcuts((v) => !v);
+          return;
+        }
+        if (e.key === "PageDown") {
+          e.preventDefault();
+          setActive((a) => Math.min(stateRef.current.pages.length - 1, a + 1));
+          return;
+        }
+        if (e.key === "PageUp") {
+          e.preventDefault();
+          setActive((a) => Math.max(0, a - 1));
+          return;
+        }
+        const toolMap: Record<string, Tool> = {
+          v: "select",
+          t: "text",
+          w: "whiteout",
+          r: "shape",
+          h: "highlight",
+          p: "draw",
+          n: "note",
+          x: "redact",
+          l: "link",
+          s: "signature",
+        };
+        if (toolMap[lower]) {
+          e.preventDefault();
+          const nextTool = toolMap[lower];
+          setTool(nextTool);
+          setCompareOriginal(false);
+          setSelected(null);
+          setSelectedOriginal(null);
+          setSelectedImageId(null);
+          if (nextTool === "signature" && !sig) setSignOpen(true);
+          return;
+        }
+      }
+
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
@@ -866,6 +1048,15 @@ export default function Workspace({
       } else if (key === "k") {
         e.preventDefault();
         setShowToolHub((v) => !v);
+      } else if (key === "s") {
+        e.preventDefault();
+        setExportOpen(true);
+      } else if (key === "p" && kind === "pdf") {
+        e.preventDefault();
+        void handlePrint();
+      } else if (key === "i" && kind === "pdf") {
+        e.preventDefault();
+        void openWithLiveBytes(() => setShowDocProperties(true));
       } else if (kind === "pdf" && !inEditable && key === "z" && !e.shiftKey) {
         e.preventDefault();
         undo();
@@ -913,7 +1104,7 @@ export default function Workspace({
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [kind, fitToWidth, state, history, future, pageImages]);
+  }, [kind, fitToWidth, state, history, future, pageImages, sig]);
 
   // Global Ctrl+V paste handler: pastes clipboard images (screenshots!) OR copied Forma marks/images across pages
   useEffect(() => {
@@ -961,7 +1152,126 @@ export default function Workspace({
     };
   }, [contextMenu]);
 
-  const handleApplyProfessionalPdf = async (newPdfBytes: Uint8Array) => {
+  const hasPendingCanvasEdits = () => {
+    const s = stateRef.current;
+    return Boolean(
+      s.marks.length > 0 ||
+      s.removals.length > 0 ||
+      imageEditsRef.current.some((i) => i.isModified || i.deleted || !i.isOriginal) ||
+      pdfAnnotationsRef.current.length > 0 ||
+      formFieldsRef.current.length > 0 ||
+      pdfLinksRef.current.length > 0 ||
+      s.pages.some((p, idx) => p.index !== idx || p.rotation !== 0)
+    );
+  };
+
+  /**
+   * Bakes all live canvas edits (marks, text removals, edited/inserted images, annotations,
+   * form fields, hyperlinks, page reorders & rotations) into a fresh PDF byte array
+   * so document-level tools (Compress, Security, Redact, Decoration, Print, etc.) NEVER lose work.
+   */
+  const bakeCurrentEditsIntoBytes = async (): Promise<Uint8Array | null> => {
+    if (!bytes) return null;
+    if (!hasPendingCanvasEdits()) return bytes;
+    const s = stateRef.current;
+    let out = await exportPdf(bytes, s.pages, s.marks, s.removals, imageEditsRef.current, customFonts);
+    if (pdfAnnotationsRef.current.length > 0) {
+      const remappedAnnots = pdfAnnotationsRef.current
+        .map((a) => {
+          const slot = s.pages.findIndex((p) => p.index === a.pageIndex);
+          return slot >= 0 ? { ...a, pageIndex: slot } : null;
+        })
+        .filter((a): a is PdfAnnotation => Boolean(a));
+      if (remappedAnnots.length > 0) {
+        out = await writeAnnotationsToPdf(out, remappedAnnots);
+      }
+    }
+    if (formFieldsRef.current.length > 0) {
+      const remappedFields = formFieldsRef.current
+        .map((f) => {
+          const slot = s.pages.findIndex((p) => p.index === f.page);
+          return slot >= 0 ? { ...f, page: slot } : null;
+        })
+        .filter((f): f is FormFieldItem => Boolean(f));
+      if (remappedFields.length > 0) {
+        out = await embedFormFieldsInPdf(out, remappedFields, false);
+      }
+    }
+    if (pdfLinksRef.current.length > 0) {
+      const remappedLinks = pdfLinksRef.current
+        .map((l) => {
+          const slot = s.pages.findIndex((p) => p.index === l.pageIndex);
+          return slot >= 0 ? { ...l, pageIndex: slot } : null;
+        })
+        .filter((l): l is PdfLinkItem => Boolean(l));
+      if (remappedLinks.length > 0) {
+        out = await addLinksToPdf(out, remappedLinks);
+      }
+    }
+    return out;
+  };
+
+  const openWithLiveBytes = async (openFn: () => void) => {
+    if (!bytes) {
+      openFn();
+      return;
+    }
+    if (!hasPendingCanvasEdits()) {
+      setModalBytes(bytes);
+      openFn();
+      return;
+    }
+    setBusy("Düzenlemeler hazırlanıyor…");
+    try {
+      const baked = await bakeCurrentEditsIntoBytes();
+      setModalBytes(baked || bytes);
+      openFn();
+    } catch {
+      setModalBytes(bytes);
+      openFn();
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handlePrint = async () => {
+    if (!bytes || kind !== "pdf") return;
+    setBusy("Yazdırma için hazırlanıyor…");
+    try {
+      const liveBytes = (await bakeCurrentEditsIntoBytes()) || bytes;
+      const blob = new Blob([liveBytes as unknown as BlobPart], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const iframe = document.createElement("iframe");
+      iframe.style.position = "fixed";
+      iframe.style.right = "0";
+      iframe.style.bottom = "0";
+      iframe.style.width = "0";
+      iframe.style.height = "0";
+      iframe.style.border = "0";
+      iframe.src = url;
+      iframe.onload = () => {
+        try {
+          iframe.contentWindow?.focus();
+          iframe.contentWindow?.print();
+        } catch {
+          window.open(url, "_blank");
+        }
+        setTimeout(() => {
+          try {
+            document.body.removeChild(iframe);
+            URL.revokeObjectURL(url);
+          } catch {}
+        }, 60_000);
+      };
+      document.body.appendChild(iframe);
+    } catch {
+      toast.error("Yazdırma başlatılamadı.");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleApplyProfessionalPdf = async (newPdfBytes: Uint8Array, preservePageIndex?: number) => {
     try {
       const next = await loadPdf(newPdfBytes);
       renderTask.current?.cancel();
@@ -970,27 +1280,50 @@ export default function Workspace({
         return next;
       });
       setBytes(newPdfBytes);
+      setModalBytes(null);
       setKind("pdf");
       const newPages = Array.from({ length: next.numPages }, (_, index) => ({
         index,
         rotation: 0
       }));
-      setState((prev) => ({
-        ...prev,
+      const nextSnap: Snapshot = {
         pages: newPages,
         marks: [],
         removals: [],
-      }));
+        images: [],
+        annotations: [],
+        formFields: []
+      };
+      stateRef.current = nextSnap;
+      setState(nextSnap);
       setSelected(null);
       setSelectedOriginal(null);
+      setEditingId(null);
       setImageEdits([]);
+      setDetectedImages([]);
       setSelectedImageId(null);
-      setActive(0);
+      setPdfLinks([]);
+      setPendingRedactions([]);
+      setOpenNoteId(null);
+      setActive((prev) => {
+        const target = preservePageIndex !== undefined ? preservePageIndex : prev;
+        return Math.max(0, Math.min(next.numPages - 1, target));
+      });
       setDirty(true);
+      void readBookmarksFromPdf(newPdfBytes).then((bms) => {
+        if (alive.current) setBookmarks(bms);
+      }).catch(() => {});
+      void readAnnotationsFromPdf(newPdfBytes).then((annots) => {
+        if (alive.current) setPdfAnnotations(annots);
+      }).catch(() => {});
+      void extractFormFieldsFromPdf(newPdfBytes).then((fields) => {
+        if (alive.current) setFormFields(fields);
+      }).catch(() => {});
       toast.success("Değişiklikler başarıyla uygulandı.");
     } catch (err) {
       console.error("Failed to reload PDF after applying professional tool:", err);
       setBytes(newPdfBytes);
+      setModalBytes(null);
       setState((prev) => ({
         ...prev,
         marks: [],
@@ -999,6 +1332,125 @@ export default function Workspace({
       setDirty(true);
       toast.success("Değişiklikler uygulandı.");
     }
+  };
+
+  const handleApplyRedactions = async () => {
+    if (!bytes || pendingRedactions.length === 0) return;
+    setApplyingRedactions(true);
+    setBusy("Kalıcı sansür uygulanıyor (alttaki metin ve linkler temizleniyor)…");
+    try {
+      const liveBytes = (await bakeCurrentEditsIntoBytes()) || bytes;
+      const mappedBoxes: RedactionBox[] = pendingRedactions
+        .map((r) => {
+          const slot = stateRef.current.pages.findIndex((p) => p.index === r.page);
+          return slot >= 0 ? { ...r, page: slot } : null;
+        })
+        .filter((r): r is RedactionBox & { id: string } => r !== null);
+      if (mappedBoxes.length === 0) {
+        toast.error("Sansürlenecek geçerli alan bulunamadı.");
+        return;
+      }
+      const redacted = await applyPermanentRedaction(liveBytes, mappedBoxes);
+      await handleApplyProfessionalPdf(redacted, active);
+      setPendingRedactions([]);
+      setTool("select");
+      toast.success(`${mappedBoxes.length} alan kalıcı olarak sansürlendi — alttaki metin ve bağlantılar tamamen silindi.`);
+    } catch (err: any) {
+      toast.error("Kalıcı sansür başarısız: " + (err?.message || ""));
+    } finally {
+      setApplyingRedactions(false);
+      setBusy("");
+    }
+  };
+
+  const handleInsertBlankPage = async () => {
+    if (!bytes) return;
+    setBusy("Boş sayfa ekleniyor…");
+    try {
+      const liveBytes = (await bakeCurrentEditsIntoBytes()) || bytes;
+      const insertAt = Math.min(stateRef.current.pages.length, active + 1);
+      const updated = await insertBlankPageIntoPdf(liveBytes, insertAt);
+      await handleApplyProfessionalPdf(updated.bytes, updated.insertedPageIndex);
+      toast.success(`Sayfa ${updated.insertedPageIndex + 1} olarak yeni boş sayfa eklendi.`);
+    } catch (err: any) {
+      toast.error("Boş sayfa eklenemedi: " + (err?.message || ""));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleRotatePageAt = (slotIdx: number) => {
+    change({
+      ...stateRef.current,
+      pages: stateRef.current.pages.map((p, idx) =>
+        idx === slotIdx ? { ...p, rotation: (p.rotation + 90) % 360 } : p
+      )
+    });
+  };
+
+  const handleDuplicatePageAt = (slotIdx: number) => {
+    const curPages = stateRef.current.pages;
+    const target = curPages[slotIdx];
+    if (!target) return;
+    const nextPages = [
+      ...curPages.slice(0, slotIdx + 1),
+      { ...target },
+      ...curPages.slice(slotIdx + 1)
+    ];
+    change({ ...stateRef.current, pages: nextPages });
+    setActive(slotIdx + 1);
+    toast.success(`Sayfa ${slotIdx + 1} çoğaltıldı.`);
+  };
+
+  const handleDeletePageAt = (slotIdx: number) => {
+    const curPages = stateRef.current.pages;
+    if (curPages.length <= 1) {
+      toast.error("Belgede en az bir sayfa kalmalı.");
+      return;
+    }
+    const nextPages = curPages.filter((_, idx) => idx !== slotIdx);
+    change({ ...stateRef.current, pages: nextPages });
+    setActive((a) => Math.max(0, Math.min(nextPages.length - 1, a >= slotIdx && a > 0 ? a - 1 : a)));
+    setSelected(null);
+    setSelectedOriginal(null);
+    toast.success("Sayfa silindi.");
+  };
+
+  const handleReorderPageDrop = (fromSlot: number, toSlot: number) => {
+    const curPages = [...stateRef.current.pages];
+    if (fromSlot < 0 || fromSlot >= curPages.length || toSlot < 0 || toSlot >= curPages.length || fromSlot === toSlot) {
+      return;
+    }
+    const [moved] = curPages.splice(fromSlot, 1);
+    curPages.splice(toSlot, 0, moved);
+    change({ ...stateRef.current, pages: curPages });
+    setActive(toSlot);
+    toast.success(`Sayfa ${fromSlot + 1} → ${toSlot + 1} konumuna taşındı.`);
+  };
+
+  const handleAddQuickNoteOnPage = () => {
+    if (!current) return;
+    const baseW = dimensions.baseWidth || dimensions.width || 595;
+    const baseH = dimensions.baseHeight || dimensions.height || 842;
+    const existingCount = pdfAnnotationsRef.current.filter((a) => a.pageIndex === current.index).length;
+    const x = Math.min(baseW - 40, 54 + (existingCount % 5) * 32);
+    const yTop = Math.min(baseH - 40, 72 + Math.floor(existingCount / 5) * 36);
+    const pdfMinY = Math.max(8, baseH - yTop - 20);
+    const newNote: PdfAnnotation = {
+      id: `note_${crypto.randomUUID()}`,
+      pageIndex: current.index,
+      type: "text",
+      rect: [x, pdfMinY, x + 20, pdfMinY + 20],
+      author: noteAuthor.trim() || "Kullanıcı",
+      date: new Date().toISOString(),
+      color: noteColor,
+      opacity: 0.95,
+      contents: "",
+      resolved: false,
+    };
+    setPdfAnnotations((prev) => [...prev, newNote]);
+    setOpenNoteId(newNote.id);
+    setDirty(true);
   };
 
   const handleOneClickWatermarkRemoval = async () => {
@@ -1049,20 +1501,22 @@ export default function Workspace({
     };
   }, [pageImages]);
 
-  // Extract all pages' original text for document-wide find & replace
+  // Extract all pages' original text for document-wide find & replace (from viewPdf so surgical edits stay live!)
   useEffect(() => {
-    if (!pdf || kind !== "pdf") {
+    const activeDoc = viewPdf || pdf;
+    const activeBytes = viewPdfBytes || bytes || undefined;
+    if (!activeDoc || kind !== "pdf") {
       setAllOriginalTexts([]);
       return;
     }
     let stopped = false;
     (async () => {
       const all: EditableText[] = [];
-      for (let i = 0; i < pdf.numPages; i++) {
+      for (let i = 0; i < activeDoc.numPages; i++) {
         if (stopped) return;
         try {
-          const page = await pdf.getPage(i + 1);
-          const items = await editablePageText(page, bytes || undefined);
+          const page = await activeDoc.getPage(i + 1);
+          const items = await editablePageText(page, activeBytes);
           const ocrItems = ocrItemsByPage[i] || [];
           all.push(...items, ...ocrItems);
         } catch {
@@ -1075,7 +1529,7 @@ export default function Workspace({
     return () => {
       stopped = true;
     };
-  }, [pdf, kind, ocrItemsByPage]);
+  }, [viewPdf, pdf, viewPdfBytes, bytes, kind, ocrItemsByPage]);
 
   const current = state.pages[active];
   const currentMark = state.marks.find(m => m.id === selected);
@@ -1176,8 +1630,14 @@ export default function Workspace({
   }, [kind, state, active, dirty, busy, dimensions]);
 
   function change(next: Snapshot) {
+    const snapCurrent: Snapshot = {
+      ...stateRef.current,
+      images: imageEditsRef.current,
+      annotations: pdfAnnotationsRef.current,
+      formFields: formFieldsRef.current
+    };
     setHistory(h => {
-      const nextH = [...h.slice(-39), stateRef.current];
+      const nextH = [...h.slice(-39), snapCurrent];
       historyRef.current = nextH;
       return nextH;
     });
@@ -1211,17 +1671,22 @@ export default function Workspace({
     if (!history.length) return;
     finishInlineEdit();
     setSelectedOriginal(null);
-    setFuture(f => [{ ...state, images: pageImages }, ...f]);
+    setFuture(f => [
+      { ...state, images: pageImages, annotations: pdfAnnotationsRef.current, formFields: formFieldsRef.current },
+      ...f
+    ]);
     const next = history[history.length - 1];
     stateRef.current = next;
     setState(next);
     if (next.images) setPageImages(next.images);
+    if (next.annotations) setPdfAnnotations(next.annotations);
+    if (next.formFields) setFormFields(next.formFields);
     setHistory(h => {
       const nextH = h.slice(0, -1);
       historyRef.current = nextH;
       return nextH;
     });
-    setActive(a => Math.min(a, next.pages.length - 1));
+    setActive(a => Math.min(a, Math.max(0, next.pages.length - 1)));
     setSelected(null);
     setDirty(true);
   }
@@ -1230,16 +1695,17 @@ export default function Workspace({
     if (!future.length) return;
     finishInlineEdit();
     setSelectedOriginal(null);
-    setHistory(h => {
-      const nextH = [...h, { ...state, images: pageImages }];
-      historyRef.current = nextH;
-      return nextH;
-    });
+    setHistory(h => [
+      ...h,
+      { ...state, images: pageImages, annotations: pdfAnnotationsRef.current, formFields: formFieldsRef.current }
+    ]);
     const next = future[0];
     stateRef.current = next;
     setState(next);
     if (next.images) setPageImages(next.images);
-    setActive(a => Math.min(a, next.pages.length - 1));
+    if (next.annotations) setPdfAnnotations(next.annotations);
+    if (next.formFields) setFormFields(next.formFields);
+    setActive(a => Math.min(a, Math.max(0, next.pages.length - 1)));
     setFuture(f => {
       const nextF = f.slice(1);
       futureRef.current = nextF;
@@ -1260,6 +1726,9 @@ export default function Workspace({
       return next;
     });
     setBytes(data);
+    setModalBytes(null);
+    setPendingEncryptedBytes(null);
+    setPasswordError("");
     const restoredMarks = initialDraft?.marks || [];
     const restoredRemovals = initialDraft?.removals || [];
     const initialPages = initialDraft?.pageOrder?.length
@@ -1283,11 +1752,17 @@ export default function Workspace({
       setFormFields(initialDraft.formFields);
     } else {
       void extractFormFieldsFromPdf(data).then((fields) => {
-        if (fields.length) setFormFields(fields);
+        if (alive.current && fields.length) {
+          setFormFields(fields);
+          toast.info(`Bu PDF'de ${fields.length} adet doldurulabilir form alanı algılandı — üst çubuktan Formlar'ı açabilirsiniz.`);
+        }
       }).catch(() => {});
     }
     setDetectedImages([]);
     setSelectedImageId(null);
+    setPdfLinks([]);
+    setPendingRedactions([]);
+    setOpenNoteId(null);
     if (initialDraft?.imageEdits?.length || initialDraft?.pageImages?.length) {
       const draftImgs = (initialDraft.imageEdits || initialDraft.pageImages || []).filter(
         (img: any) => img.isModified || img.deleted || !img.isOriginal
@@ -1298,7 +1773,14 @@ export default function Workspace({
     }
     if (initialDraft?.annotations?.length) {
       setPdfAnnotations(initialDraft.annotations);
+    } else {
+      void readAnnotationsFromPdf(data).then((annots) => {
+        if (alive.current && annots.length) setPdfAnnotations(annots);
+      }).catch(() => {});
     }
+    void readBookmarksFromPdf(data).then((bms) => {
+      if (alive.current) setBookmarks(bms);
+    }).catch(() => {});
     if (initialDraft?.zoom) {
       setZoom(initialDraft.zoom);
     }
@@ -1313,9 +1795,25 @@ export default function Workspace({
     }
   }
 
+  const handleUnlockEncryptedPdf = async (password: string) => {
+    if (!pendingEncryptedBytes) return;
+    setPasswordLoading(true);
+    setPasswordError("");
+    try {
+      const unlocked = await decryptPdfWithPassword(pendingEncryptedBytes, password);
+      await installPdf(unlocked);
+      toast.success("PDF kilidi açıldı — belge düzenlemeye hazır!");
+    } catch (err: any) {
+      setPasswordError(err?.message || "Parola hatalı veya PDF çözülemedi. Lütfen tekrar deneyin.");
+    } finally {
+      setPasswordLoading(false);
+    }
+  };
+
   useEffect(() => {
     let stopped = false;
     async function start() {
+      let loadedPdfData: Uint8Array | null = null;
       try {
         const first = files[0];
         if (/\.(docx|txt)$/i.test(first.name)) {
@@ -1335,23 +1833,34 @@ export default function Workspace({
             : files.length > 1
             ? await mergePdf(files)
             : new Uint8Array(await first.arrayBuffer());
+          loadedPdfData = data;
           if (stopped) return;
           await installPdf(data);
           if (intent === "sign") setSignOpen(true);
           if (intent === "stamp") setShowStampModal(true);
           if (intent === "kvkk") setShowSecurity(true);
+          if (intent === "forms") setFormMode("design");
+          if (intent === "annotations") setShowCommentsPanel(true);
+          if (intent === "properties") setShowDocProperties(true);
           if (intent === "convert" || intent === "conversion") setActiveProfessionalTool("conversion");
-          else if (["scanner", "decoration", "navigation", "annotations", "compare", "batch", "page-sizing", "compliance"].includes(intent)) {
+          else if (["scanner", "decoration", "navigation", "compare", "batch", "page-sizing", "signature", "compliance", "enhancer"].includes(intent)) {
             setActiveProfessionalTool(intent as ProfessionalToolId);
           }
         }
       } catch (e) {
-        if (!stopped)
-          setError(
-            /encrypt|password/i.test(String(e))
-              ? "Bu PDF şifreli. Önce parolasını kaldırarak yeniden aç."
-              : "Bu dosya açılamadı. Dosyanın geçerli ve bozulmamış bir PDF veya DOCX olduğundan emin ol."
-          );
+        if (!stopped) {
+          if (/encrypt|password/i.test(String(e)) && loadedPdfData) {
+            setPendingEncryptedBytes(loadedPdfData);
+            setPasswordError("");
+            setError("");
+          } else {
+            setError(
+              /encrypt|password/i.test(String(e))
+                ? "Bu PDF şifreli. Kilidi açmak için parolasını girin."
+                : "Bu dosya açılamadı. Dosyanın geçerli ve bozulmamış bir PDF veya DOCX olduğundan emin ol."
+            );
+          }
+        }
       } finally {
         if (!stopped) setBusy("");
       }
@@ -1474,17 +1983,19 @@ export default function Workspace({
 
   useEffect(() => {
     let stopped = false;
+    const activeDoc = viewPdf || pdf;
+    const activeBytes = viewPdfBytes || bytes || undefined;
     const currentOcr = ocrItemsByPage[current?.index ?? -1] || [];
     if (currentOcr.length > 0) {
       setTextItems(currentOcr);
-    } else {
+    } else if (!activeDoc) {
       setTextItems([]);
     }
-    if (!pdf || !current) return;
+    if (!activeDoc || !current) return;
     setTextLoading(true);
-    void pdf
+    void activeDoc
       .getPage(current.index + 1)
-      .then((p: any) => editablePageText(p, bytes || undefined))
+      .then((p: any) => editablePageText(p, activeBytes))
       .then((items: EditableText[]) => {
         if (!stopped) {
           const ocrItems = ocrItemsByPage[current.index] || [];
@@ -1514,7 +2025,7 @@ export default function Workspace({
     return () => {
       stopped = true;
     };
-  }, [pdf, current?.index, ocrItemsByPage]);
+  }, [viewPdf, pdf, viewPdfBytes, bytes, current?.index, ocrItemsByPage]);
 
   const modifiedImagesKey = pageImages
     .filter(img => img.page === active && (img.deleted || img.isModified))
@@ -1526,6 +2037,7 @@ export default function Workspace({
     let owned: Awaited<ReturnType<typeof loadPdf>> | null = null;
     if (!bytes || !pdf) {
       setViewPdf(null);
+      setViewPdfBytes(null);
       return;
     }
     void (async () => {
@@ -1553,6 +2065,7 @@ export default function Workspace({
 
         if (!state.removals.length && !imageRemovals.length) {
           setViewPdf(pdf);
+          setViewPdfBytes(bytes);
           setRendering(false);
           return;
         }
@@ -1571,6 +2084,7 @@ export default function Workspace({
           return;
         }
         owned = next;
+        setViewPdfBytes(clean);
         setViewPdf(next);
       } catch (e) {
         if (!stopped) {
@@ -1827,27 +2341,27 @@ export default function Workspace({
   function convertOriginalToMark(item: EditableText, updates: Partial<Mark>, isSession = false): Mark {
     const isOcr = Boolean((item as any).isOcr || item.id.startsWith("ocr-"));
     const origBounds = item.ocrOriginalBounds || { x: item.x, y: item.y, w: item.w, h: item.h };
-    const fontVal: PdfFont = item.fontFamily === "serif"
-      ? "serif"
-      : item.fontFamily === "courier"
-      ? "courier"
-      : item.fontFamily === "roboto"
-      ? "roboto"
-      : "sans";
+    const fontVal: PdfFont = classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily);
 
-    // Whole item is targeted: remove entire original item quad to prevent prefix duplication ("Name: Name:")
+    // Whole item is targeted unless surgical substring edit qualifies below
     let removalQuad = item.quad;
+    let removalId = item.id;
+    let originalTextSlice = item.text;
+    let originalWidthSlice = item.originalWidth ?? item.w;
 
     const origNameLower = (item.originalFontName || item.fontName || "").toLowerCase();
     const hasNativeUnicodeFont = Boolean(
       origNameLower.includes("liberation") ||
+      origNameLower.includes("tinos") ||
+      origNameLower.includes("carlito") ||
+      origNameLower.includes("caladea") ||
+      origNameLower.includes("cousine") ||
       origNameLower.includes("roboto") ||
       origNameLower.includes("lora") ||
       origNameLower.includes("couriernew") ||
       (item.originalFontName && previewFontMapRef.current.has(normalizePdfFontKey(item.originalFontName)))
     );
     const isUnicodeApprox = updates.text !== undefined && !canEncodeWinAnsi(updates.text) && !hasNativeUnicodeFont;
-    // Taranmış PDF'de gerçek font bilgisi bulunmadığından daima "görsel eşleştirme" olarak adlandır
     const fontQuality = isOcr ? "görsel eşleştirme" : (isUnicodeApprox ? "yaklaşık eşleşme" : "aynı font korundu");
     const isItemBold = Boolean(
       item.bold ||
@@ -1870,10 +2384,11 @@ export default function Workspace({
     let surgicalMarkW = item.w;
     let surgicalMarkText = rawTargetText;
     let surgicalFontSize = Math.round(item.size * 100) / 100;
+    let surgicalScaleX = item.scaleX ?? 1;
     let surgicalFont: PdfFont = fontVal;
     let surgicalBold = isItemBold;
     let surgicalItalic = isItemItalic;
-    let surgicalColor = item.color || "#1e293b";
+    let surgicalColor = item.color || "#000000";
     let surgicalOriginalFontName = item.originalFontName || item.fontName;
 
     if (!isOcr && updates.text !== undefined && updates.text !== item.text) {
@@ -1896,7 +2411,6 @@ export default function Workspace({
       }
 
       // Snap to token/word boundary so whole words/tokens (like dates) are replaced together
-      // rather than splitting inside a word/number:
       while (prefixLen > 0 && item.text[prefixLen - 1] !== ' ' && item.text[prefixLen - 1] !== '\t') {
         prefixLen--;
       }
@@ -1910,8 +2424,6 @@ export default function Workspace({
 
       if ((prefixLen > 0 || suffixLen > 0) && matchLength > 0) {
         const metrics = calculateSubstringGlyphMetricsSync(item, matchStart, matchLength, replacement);
-        // Only apply substring-only replacement when editing the end of the line (no suffix to collide with)
-        // or when the replacement fits comfortably inside the original substring width!
         let fitsBeforeSuffix = suffixLen === 0;
         if (!fitsBeforeSuffix) {
           let estNewW = (replacement.length / Math.max(1, matchLength)) * metrics.width;
@@ -1924,7 +2436,7 @@ export default function Workspace({
                   : undefined;
                 const fam = resolvePreviewCssFontFamily(metrics.fontFamily, metrics.originalFontName, false, regFam);
                 mc.font = `${metrics.isItalic ? "italic " : ""}${metrics.isBold ? "bold " : ""}${metrics.fontSize}px ${fam}`;
-                estNewW = mc.measureText(replacement).width || estNewW;
+                estNewW = (mc.measureText(replacement).width * (metrics.scaleX || 1)) || estNewW;
               }
             } catch {}
           }
@@ -1932,11 +2444,15 @@ export default function Workspace({
         }
         if (fitsBeforeSuffix) {
           removalQuad = metrics.targetQuad;
+          removalId = `${item.id}-sub-${matchStart}-${matchLength}-${Date.now().toString(36)}`;
+          originalTextSlice = item.text.slice(matchStart, matchStart + matchLength);
+          originalWidthSlice = metrics.width;
           surgicalMarkX = metrics.startX;
           surgicalMarkY = metrics.startY;
           surgicalMarkW = metrics.width;
           surgicalMarkText = replacement;
           surgicalFontSize = Math.round(metrics.fontSize * 100) / 100;
+          surgicalScaleX = metrics.scaleX ?? (item.scaleX ?? 1);
           surgicalFont = metrics.fontFamily;
           surgicalBold = metrics.isBold;
           surgicalItalic = metrics.isItalic;
@@ -2000,21 +2516,30 @@ export default function Workspace({
     const markText = isSurgical ? surgicalMarkText : (isOcr && preservedPrefix ? effectiveTargetText : rawTargetText);
     const markY = isSurgical ? surgicalMarkY : (isOcr ? (origBounds.y + origBounds.h - item.size) : item.y);
     const markSize = isSurgical ? surgicalFontSize : (updates.size ?? (Math.round(item.size * 100) / 100));
+    const markScaleX = isSurgical ? surgicalScaleX : (item.scaleX ?? 1);
     const markFont = isSurgical ? surgicalFont : (updates.font ?? fontVal);
     const markBold = isSurgical ? surgicalBold : (updates.bold ?? isItemBold);
     const markItalic = isSurgical ? surgicalItalic : (updates.italic ?? isItemItalic);
-    const markColor = isSurgical ? surgicalColor : (updates.color ?? item.color ?? "#1e293b");
+    const markColor = isSurgical ? surgicalColor : (updates.color ?? item.color ?? "#000000");
     const markOrigFontName = isSurgical ? surgicalOriginalFontName : (item.originalFontName || item.fontName);
 
-    const removals = state.removals.some(r => r.id === item.id)
-      ? state.removals.map(r => r.id === item.id ? { ...r, quad: removalQuad } : r)
-      : [...state.removals, { id: item.id, page: item.page, quad: removalQuad }];
+    const removals = state.removals.some(r => r.id === removalId)
+      ? state.removals.map(r => r.id === removalId ? { ...r, quad: removalQuad } : r)
+      : [...state.removals, { id: removalId, page: item.page, quad: removalQuad }];
 
-    const existing = state.marks.find(m => m.sourceId === item.id);
+    const existing = isSurgical ? undefined : state.marks.find(m => m.sourceId === item.id);
     const isTextDirty = Boolean(
       updates.ocrTextDirty ||
       (updates.text !== undefined && updates.text !== item.text) ||
       existing?.ocrTextDirty
+    );
+
+    const sampledTransientBg = item.ocrBackgroundColor || sampleCanvasBackgroundColor(
+      canvas.current,
+      { x: markX, y: markY, w: Math.max(10, markW), h: Math.max(10, item.h || markSize * 1.25) },
+      dimensions,
+      current?.rotation || 0,
+      "#ffffff"
     );
 
     const baseMark: Mark = existing
@@ -2025,6 +2550,11 @@ export default function Workspace({
           y: updates.y ?? existing.y ?? markY,
           w: updates.w ?? existing.w ?? markW,
           size: updates.size ?? existing.size ?? markSize,
+          scaleX: existing.scaleX ?? markScaleX,
+          originalWidth: existing.originalWidth ?? originalWidthSlice,
+          originalX: existing.originalX ?? markX,
+          originalY: existing.originalY ?? markY,
+          originalSize: existing.originalSize ?? markSize,
           bold: updates.bold ?? existing.bold ?? markBold,
           italic: updates.italic ?? existing.italic ?? markItalic,
           font: updates.font ?? existing.font ?? markFont,
@@ -2033,7 +2563,7 @@ export default function Workspace({
           fontOverridden: existing.fontOverridden || Boolean(updates.font),
           fontMatchQuality: fontQuality,
           ocrTextDirty: isTextDirty,
-          originalText: (existing as any).originalText || item.text,
+          originalText: (existing as any).originalText || originalTextSlice,
           text: markText
         }
       : {
@@ -2043,21 +2573,26 @@ export default function Workspace({
           y: updates.y ?? markY,
           h: item.h,
           size: markSize,
+          scaleX: markScaleX,
+          originalWidth: originalWidthSlice,
+          originalX: markX,
+          originalY: markY,
+          originalSize: markSize,
           color: markColor,
           font: markFont,
           bold: markBold,
           italic: markItalic,
           angle: item.angle,
-          sourceId: item.id,
+          sourceId: removalId,
           bg: undefined,
           ocrSourceCropDataUrl: item.ocrSourceCropDataUrl,
           ocrOriginalBounds: origBounds,
           ocrTextDirty: isTextDirty,
-          ocrBackgroundColor: item.ocrBackgroundColor || "#f8f6f0",
+          ocrBackgroundColor: isOcr ? (item.ocrBackgroundColor || "#f8f6f0") : sampledTransientBg,
           originalFontName: markOrigFontName,
           fontOverridden: Boolean(updates.font),
           fontMatchQuality: fontQuality,
-          originalText: item.text,
+          originalText: originalTextSlice,
           zIndex: getNextZIndex(state.marks, imageEditsRef.current, item.page),
           ...updates,
           x: updates.x ?? markX,
@@ -2066,7 +2601,7 @@ export default function Workspace({
         };
 
     let nextMarks = [
-      ...state.marks.filter(m => m.id !== baseMark.id && m.sourceId !== item.id && m.id !== `cover-${item.id}` && m.sourceId !== `cover-${item.id}`),
+      ...state.marks.filter(m => m.id !== baseMark.id && m.sourceId !== removalId && m.id !== `cover-${item.id}` && m.sourceId !== `cover-${item.id}`),
       baseMark
     ];
     if (isOcr) {
@@ -2666,10 +3201,13 @@ export default function Workspace({
           w: selOrig.w,
           h: selOrig.h,
           size: Math.round(selOrig.size * 100) / 100,
-          color: selOrig.color || "#1e293b",
+          scaleX: selOrig.scaleX ?? 1,
+          originalWidth: selOrig.originalWidth ?? selOrig.w,
+          color: selOrig.color || "#000000",
           text: selOrig.text,
-          font: selOrig.fontFamily === "serif" ? "serif" : selOrig.fontFamily === "courier" ? "courier" : selOrig.fontFamily === "roboto" ? "roboto" : "sans",
+          font: classifyPdfFontFamily(selOrig.originalFontName || selOrig.fontName || selOrig.fontFamily),
           originalFontName: selOrig.originalFontName || selOrig.fontName,
+          originalText: selOrig.text,
           bold: Boolean(selOrig.bold),
           italic: Boolean(selOrig.italic),
           angle: selOrig.angle,
@@ -2821,10 +3359,13 @@ export default function Workspace({
         w: selOrig.w,
         h: selOrig.h,
         size: Math.round(selOrig.size * 100) / 100,
-        color: selOrig.color || "#1e293b",
+        scaleX: selOrig.scaleX ?? 1,
+        originalWidth: selOrig.originalWidth ?? selOrig.w,
+        color: selOrig.color || "#000000",
         text: selOrig.text,
-        font: selOrig.fontFamily === "serif" ? "serif" : selOrig.fontFamily === "courier" ? "courier" : selOrig.fontFamily === "roboto" ? "roboto" : "sans",
+        font: classifyPdfFontFamily(selOrig.originalFontName || selOrig.fontName || selOrig.fontFamily),
         originalFontName: selOrig.originalFontName || selOrig.fontName,
+        originalText: selOrig.text,
         bold: Boolean(selOrig.bold),
         italic: Boolean(selOrig.italic),
         angle: selOrig.angle,
@@ -3277,7 +3818,7 @@ export default function Workspace({
     const stampMark: Mark = {
       id: crypto.randomUUID(),
       page: current?.index ?? active,
-      kind: "signature",
+      kind: "stamp",
       x: Math.max(50, Math.round((dimensions.baseWidth - stampW) / 2)),
       y: Math.max(50, Math.round((dimensions.baseHeight - stampH) / 2)),
       w: stampW,
@@ -3499,6 +4040,30 @@ export default function Workspace({
       }
       addMark(newMark("signature", p.x, p.y));
       setTool("select");
+    } else if (tool === "note") {
+      const baseH = dimensions.baseHeight || dimensions.height || 842;
+      const pdfMinY = Math.max(4, baseH - p.y - 20);
+      const newNote: PdfAnnotation = {
+        id: `note_${crypto.randomUUID()}`,
+        pageIndex: current.index,
+        type: "text",
+        rect: [p.x, pdfMinY, p.x + 20, pdfMinY + 20],
+        author: noteAuthor.trim() || "Kullanıcı",
+        date: new Date().toISOString(),
+        color: noteColor,
+        opacity: 0.95,
+        contents: "",
+        resolved: false
+      };
+      setPdfAnnotations((prev) => [...prev, newNote]);
+      setOpenNoteId(newNote.id);
+      setDirty(true);
+    } else if (tool === "redact") {
+      gesture.current = { redact: true, start: p };
+      setDraftRedactBox({ x: p.x, y: p.y, w: 0, h: 0 });
+    } else if (tool === "link") {
+      gesture.current = { link: true, start: p };
+      setDraftLinkBox({ x: p.x, y: p.y, w: 0, h: 0 });
     } else {
       const m = newMark(tool, p.x, p.y);
       m.points = [p];
@@ -3543,6 +4108,30 @@ export default function Workspace({
     const g = gesture.current;
     if (!g) return;
     const p = basePoint(e);
+
+    if (g.redact) {
+      const rect = {
+        x: Math.min(p.x, g.start.x),
+        y: Math.min(p.y, g.start.y),
+        w: Math.abs(p.x - g.start.x),
+        h: Math.abs(p.y - g.start.y)
+      };
+      g.rect = rect;
+      setDraftRedactBox(rect);
+      return;
+    }
+
+    if (g.link) {
+      const rect = {
+        x: Math.min(p.x, g.start.x),
+        y: Math.min(p.y, g.start.y),
+        w: Math.abs(p.x - g.start.x),
+        h: Math.abs(p.y - g.start.y)
+      };
+      g.rect = rect;
+      setDraftLinkBox(rect);
+      return;
+    }
 
     if (g.marquee) {
       const rx = Math.min(p.x, g.start.x);
@@ -3706,6 +4295,59 @@ export default function Workspace({
   function pointerUp() {
     const g = gesture.current;
     if (!g) return;
+    if (g.redact) {
+      const r = g.rect as { x: number; y: number; w: number; h: number } | undefined;
+      if (r && r.w > 4 && r.h > 4 && current) {
+        const newRedact: RedactionBox & { id: string } = {
+          id: `redact_${crypto.randomUUID()}`,
+          page: current.index,
+          x: Math.round(r.x * 10) / 10,
+          y: Math.round(r.y * 10) / 10,
+          w: Math.round(r.w * 10) / 10,
+          h: Math.round(r.h * 10) / 10,
+          color: redactColor,
+          overlayText: redactOverlayText.trim() || undefined
+        };
+        setPendingRedactions((prev) => [...prev, newRedact]);
+        toast.info("Sansür alanı işaretlendi — üst çubuktan 'Kalıcı Uygula' ile kalıcı silin.");
+      }
+      setDraftRedactBox(null);
+      gesture.current = null;
+      return;
+    }
+    if (g.link) {
+      const r = g.rect as { x: number; y: number; w: number; h: number } | undefined;
+      if (r && r.w > 6 && r.h > 6 && current) {
+        const check = validateLink(linkTarget, linkType);
+        if (!check.isValid || check.isDangerous) {
+          toast.error(
+            check.isDangerous
+              ? "Güvensiz bağlantı protokolü engellendi."
+              : "Lütfen üst çubukta geçerli bir hedef (URL, e-posta veya sayfa no) girin."
+          );
+        } else {
+          const baseH = dimensions.baseHeight || dimensions.height || 842;
+          const newLink: PdfLinkItem = {
+            id: `link_${crypto.randomUUID()}`,
+            pageIndex: current.index,
+            rect: [
+              Math.round(r.x * 10) / 10,
+              Math.max(0, Math.round((baseH - (r.y + r.h)) * 10) / 10),
+              Math.round((r.x + r.w) * 10) / 10,
+              Math.max(0, Math.round((baseH - r.y) * 10) / 10)
+            ],
+            type: linkType,
+            target: check.sanitized
+          };
+          setPdfLinks((prev) => [...prev, newLink]);
+          setDirty(true);
+          toast.success("Tıklanabilir bağlantı eklendi (dışa aktarımda PDF'e gömülecek).");
+        }
+      }
+      setDraftLinkBox(null);
+      gesture.current = null;
+      return;
+    }
     if (g.marquee) {
       const r = g.rect as { x: number; y: number; w: number; h: number } | undefined;
       if (r && r.w > 6 && r.h > 6) {
@@ -3938,10 +4580,37 @@ export default function Workspace({
         if (format === "pdf") {
           let finalPdf = await exportPdf(bytes, pages, state.marks, state.removals, pageImages, customFonts);
           if (pdfAnnotations.length > 0) {
-            finalPdf = await writeAnnotationsToPdf(finalPdf, pdfAnnotations);
+            const remappedAnnots = pdfAnnotations
+              .map((a) => {
+                const slot = pages.findIndex((p) => p.index === a.pageIndex);
+                return slot >= 0 ? { ...a, pageIndex: slot } : null;
+              })
+              .filter((a): a is PdfAnnotation => Boolean(a));
+            if (remappedAnnots.length > 0) {
+              finalPdf = await writeAnnotationsToPdf(finalPdf, remappedAnnots);
+            }
           }
           if (formFields.length > 0) {
-            finalPdf = await embedFormFieldsInPdf(finalPdf, formFields, flattenForms);
+            const remappedFields = formFields
+              .map((f) => {
+                const slot = pages.findIndex((p) => p.index === f.page);
+                return slot >= 0 ? { ...f, page: slot } : null;
+              })
+              .filter((f): f is FormFieldItem => Boolean(f));
+            if (remappedFields.length > 0) {
+              finalPdf = await embedFormFieldsInPdf(finalPdf, remappedFields, flattenForms);
+            }
+          }
+          if (pdfLinks.length > 0) {
+            const remappedLinks = pdfLinks
+              .map((l) => {
+                const slot = pages.findIndex((p) => p.index === l.pageIndex);
+                return slot >= 0 ? { ...l, pageIndex: slot } : null;
+              })
+              .filter((l): l is PdfLinkItem => Boolean(l));
+            if (remappedLinks.length > 0) {
+              finalPdf = await addLinksToPdf(finalPdf, remappedLinks);
+            }
           }
           if (flattenExport) {
             setBusy("Sayfalar tek katmana düzleştiriliyor…");
@@ -3954,13 +4623,13 @@ export default function Workspace({
           void clearCurrentDraft();
         } else {
           const edited = await exportPdf(bytes, pages, state.marks, state.removals, pageImages, customFonts);
-          const extracted = await extractPdfText(edited);
-          if (!extracted.trim()) throw Error("Bu PDF’de seçilebilir metin bulunamadı. Taranmış belgeler için OCR gerekir.");
-          if (format === "txt") download(new Blob([extracted], { type: "text/plain;charset=utf-8" }), `${name || "belge"}.txt`);
-          else {
-            const div = document.createElement("div");
-            div.textContent = extracted;
-            download(await wordDocx(div.innerHTML.split("\n").map(s => `<p>${s}</p>`).join("")), `${name || "belge"}.docx`);
+          if (format === "txt") {
+            const extracted = await extractPdfText(edited);
+            if (!extracted.trim()) throw Error("Bu PDF’de seçilebilir metin bulunamadı. Taranmış belgeler için OCR gerekir.");
+            download(new Blob([extracted], { type: "text/plain;charset=utf-8" }), `${name || "belge"}.txt`);
+          } else {
+            const docxBlob = await pdfToDocx(edited, { title: name || "belge" });
+            download(docxBlob, `${name || "belge"}.docx`);
           }
         }
       }
@@ -4177,13 +4846,9 @@ export default function Workspace({
               opacity={op}
             />
             {st === "arrow" && (
-              <polyline
-                points={`${ax1},${ay1} ${x2},${y2} ${ax2},${ay2}`}
-                fill="none"
-                stroke={m.color || "#30294d"}
-                strokeWidth={sw}
-                strokeLinecap="round"
-                strokeLinejoin="round"
+              <polygon
+                points={`${x2},${y2} ${ax1},${ay1} ${ax2},${ay2}`}
+                fill={m.color || "#30294d"}
                 opacity={op}
               />
             )}
@@ -4228,8 +4893,8 @@ export default function Workspace({
         {isText ? (
           isEditing ? (
             <foreignObject
-              x={m.x - 4}
-              y={m.y - 2}
+              x={m.x}
+              y={m.y}
               width={Math.max(box.w + 60, 140)}
               height={Math.max(box.h + 40, 80)}
               style={{ overflow: "visible" }}
@@ -4245,6 +4910,7 @@ export default function Workspace({
                   fontFamily: markFontFamily,
                   fontWeight: m.bold ? 700 : 400,
                   fontStyle: m.italic ? "italic" : "normal",
+                  textDecoration: [m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined,
                   color: m.color,
                   lineHeight: lineMult,
                   letterSpacing: letterSp ? `${letterSp}px` : undefined,
@@ -4258,6 +4924,7 @@ export default function Workspace({
                 onKeyDown={e => {
                   e.stopPropagation();
                   if (e.key === "Enter" && !e.shiftKey) {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     e.preventDefault();
                     finishInlineEdit();
                   } else if (e.key === "Escape") {
@@ -4269,13 +4936,13 @@ export default function Workspace({
             </foreignObject>
           ) : (
             <>
-              {m.bg && (
+              {(m.bg || (rendering && m.sourceId && !m.ocrSourceCropDataUrl)) && (
                 <rect
-                  x={m.x - 2}
+                  x={m.x - 1}
                   y={m.y - 1}
-                  width={box.w + 4}
+                  width={Math.max(box.w, m.originalWidth || 0) + 2}
                   height={box.h + 2}
-                  fill={m.bg}
+                  fill={m.bg || m.ocrBackgroundColor || "#ffffff"}
                 />
               )}
               {m.ocrSourceCropDataUrl && !m.ocrTextDirty ? (
@@ -4287,31 +4954,41 @@ export default function Workspace({
                   height={m.h}
                   preserveAspectRatio="none"
                 />
-              ) : (
-                <text
-                  x={m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x}
-                  textAnchor={m.align === "center" ? "middle" : m.align === "right" ? "end" : "start"}
-                  y={m.y + m.size}
-                  fontSize={m.size}
-                  fontFamily={markFontFamily}
-                  fontWeight={m.bold ? 700 : 400}
-                  fontStyle={m.italic ? "italic" : "normal"}
-                  letterSpacing={letterSp ? `${letterSp}px` : undefined}
-                  textRendering="geometricPrecision"
-                  fill={m.color}
-                  opacity={m.opacity ?? 1}
-                >
-                  {(m.text || "").split("\n").map((line, i) => (
-                    <tspan
-                      key={i}
-                      x={m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x}
-                      dy={i ? m.size * lineMult : 0}
-                    >
-                      {line || " "}
-                    </tspan>
-                  ))}
-                </text>
-              )}
+              ) : (() => {
+                const textAnchorX = m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x;
+                const textBaselineY = m.y + m.size;
+                const effScaleX = computePreviewScaleX(m, previewFontMap, customFontCssMap);
+                const scaleTransform = Math.abs(effScaleX - 1) >= 0.015
+                  ? `translate(${textAnchorX} ${textBaselineY}) scale(${effScaleX} 1) translate(${-textAnchorX} ${-textBaselineY})`
+                  : undefined;
+                return (
+                  <text
+                    x={textAnchorX}
+                    textAnchor={m.align === "center" ? "middle" : m.align === "right" ? "end" : "start"}
+                    y={textBaselineY}
+                    transform={scaleTransform}
+                    fontSize={m.size}
+                    fontFamily={markFontFamily}
+                    fontWeight={m.bold ? 700 : 400}
+                    fontStyle={m.italic ? "italic" : "normal"}
+                    textDecoration={[m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined}
+                    letterSpacing={letterSp ? `${letterSp}px` : undefined}
+                    textRendering="geometricPrecision"
+                    fill={m.color}
+                    opacity={m.opacity ?? 1}
+                  >
+                    {(m.text || "").split("\n").map((line, i) => (
+                      <tspan
+                        key={i}
+                        x={textAnchorX}
+                        dy={i ? m.size * lineMult : 0}
+                      >
+                        {line || " "}
+                      </tspan>
+                    ))}
+                  </text>
+                );
+              })()}
             </>
           )
         ) : m.kind === "whiteout" ? (
@@ -4331,7 +5008,15 @@ export default function Workspace({
           m.image ? (
             <image href={m.image} x={m.x} y={m.y} width={m.w} height={m.h} opacity={m.opacity ?? 1} preserveAspectRatio="none" />
           ) : (
-            <rect x={m.x} y={m.y} width={m.w} height={m.h} fill={m.color} opacity={m.opacity ?? 0.35} />
+            <rect
+              x={m.x}
+              y={m.y}
+              width={m.w}
+              height={m.h}
+              fill={m.color}
+              opacity={m.opacity ?? 0.35}
+              style={isCover ? undefined : { mixBlendMode: "multiply" }}
+            />
           )
         ) : m.kind === "signature" || m.kind === "stamp" ? (
           <image
@@ -4408,9 +5093,11 @@ export default function Workspace({
         w: selectedOriginal.w,
         h: selectedOriginal.h,
         size: Math.round(selectedOriginal.size * 100) / 100,
-        color: selectedOriginal.color || "#222222",
+        scaleX: selectedOriginal.scaleX ?? 1,
+        originalWidth: selectedOriginal.originalWidth ?? selectedOriginal.w,
+        color: selectedOriginal.color || "#000000",
         text: selectedOriginal.text,
-        font: selectedOriginal.fontFamily === "serif" ? "serif" : selectedOriginal.fontFamily === "courier" ? "courier" : selectedOriginal.fontFamily === "roboto" ? "roboto" : "sans",
+        font: classifyPdfFontFamily(selectedOriginal.originalFontName || selectedOriginal.fontName || selectedOriginal.fontFamily),
         originalFontName: selectedOriginal.originalFontName || selectedOriginal.fontName,
         bold: Boolean(selectedOriginal.bold),
         italic: Boolean(selectedOriginal.italic),
@@ -4472,35 +5159,35 @@ export default function Workspace({
               type="button"
               className="secondary group whitespace-nowrap hover:border-violet-300 hover:bg-violet-50/50"
               style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
-              onClick={() => setActiveProfessionalTool('enhancer')}
+              onClick={() => void openWithLiveBytes(() => setActiveProfessionalTool('enhancer'))}
               title="Bulanık Yazıları ve Görselleri Kristal Netliğe Kavuştur"
             >
               <Sparkles size={14} className="text-violet-500 group-hover:scale-110 transition-transform" />
-              <span>Netleştir</span>
+              <span className="hidden lg:inline">Netleştir</span>
             </button>
             <button
               type="button"
               className="secondary whitespace-nowrap"
               style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
-              onClick={() => setShowPageOrganizer(true)}
+              onClick={() => void openWithLiveBytes(() => setShowPageOrganizer(true))}
               title="Gelişmiş Sayfa Düzenleyici (Ayır, Döndür, Sil, Sırala)"
             >
               <Layers size={14} />
-              <span>Sayfalar</span>
+              <span className="hidden lg:inline">Sayfalar</span>
             </button>
             <button
               type="button"
               className="secondary whitespace-nowrap"
               style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
-              onClick={() => setShowCompress(true)}
+              onClick={() => void openWithLiveBytes(() => setShowCompress(true))}
               title="PDF Boyutunu Sıkıştır"
             >
               <Archive size={14} />
-              <span>Sıkıştır</span>
+              <span className="hidden xl:inline">Sıkıştır</span>
             </button>
             <button
               type="button"
-              className="secondary whitespace-nowrap bg-blue-500/10 border-blue-400/40 text-blue-400 hover:bg-blue-500/20"
+              className="secondary whitespace-nowrap bg-blue-500/10 border-blue-400/40 text-blue-600 dark:text-blue-400 hover:bg-blue-500/20"
               style={{ minHeight: "34px", padding: "0 10px", fontSize: "12px", gap: "6px" }}
               onClick={() => setShowToolHub(true)}
               title="Tüm Atölye Araçları: Kaşe, Güvenlik, Filigran, OCR, Formlar (Ctrl+K)"
@@ -4508,6 +5195,18 @@ export default function Workspace({
               <Sparkles size={14} />
               <span>Araçlar</span>
             </button>
+            <IconButton label="Yazdır (Ctrl+P)" onClick={() => void handlePrint()}>
+              <Printer size={16} />
+            </IconButton>
+            <IconButton
+              label="Belge Özellikleri & Metadata (Ctrl+I)"
+              onClick={() => void openWithLiveBytes(() => setShowDocProperties(true))}
+            >
+              <Info size={16} />
+            </IconButton>
+            <IconButton label="Klavye Kısayolları (?)" onClick={() => setShowShortcuts(true)}>
+              <Keyboard size={16} />
+            </IconButton>
           </div>
         )}
         <button className="primary whitespace-nowrap shrink-0" disabled={!!busy} onClick={() => setExportOpen(true)}>
@@ -4521,9 +5220,12 @@ export default function Workspace({
           <fieldset disabled={!!busy} className="editor-toolbar">
             <div className="tool-buttons shrink-0">
               {[
-                { id: "select", label: "Seç / Düzenle", icon: MousePointer2 },
+                { id: "select", label: "Seç", icon: MousePointer2 },
                 { id: "text", label: "Metin", icon: Type },
                 { id: "whiteout", label: "Kapat", icon: Eraser },
+                { id: "redact", label: "Sansür", icon: ShieldAlert },
+                { id: "note", label: "Not", icon: MessageSquare },
+                { id: "link", label: "Link", icon: Link2 },
                 { id: "insert-image", label: "Görsel", icon: ImagePlus },
                 { id: "shape", label: "Şekil", icon: Shapes },
                 { id: "highlight", label: "Vurgula", icon: Highlighter },
@@ -4536,12 +5238,28 @@ export default function Workspace({
                   className={tool === t.id ? "active" : ""}
                   aria-pressed={tool === t.id}
                   title={
-                    t.id === "whiteout"
-                      ? "Kapat / Beyazlat (otomatik zemin rengi veya saf beyaz)"
+                    t.id === "select"
+                      ? "Seç / Düzenle (V)"
+                      : t.id === "text"
+                      ? "Metin ekle (T)"
+                      : t.id === "whiteout"
+                      ? "Kapat / Beyazlat — görsel örtme (W)"
+                      : t.id === "redact"
+                      ? "Kalıcı Sansür — alttaki metin ve linkleri tamamen siler (X)"
+                      : t.id === "note"
+                      ? "Yapışkan Not / Yorum bırak (N)"
+                      : t.id === "link"
+                      ? "Tıklanabilir Web / Sayfa / E-posta bağlantısı çiz (L)"
                       : t.id === "insert-image"
-                      ? "Sayfaya PNG / JPG / WebP görsel ekle (veya ekran görüntüsünü Ctrl+V ile yapıştır)"
+                      ? "Sayfaya PNG / JPG / WebP görsel ekle (veya Ctrl+V ile ekran görüntüsü yapıştır)"
                       : t.id === "shape"
-                      ? "Dikdörtgen, daire, çizgi, ok ve form işaretleri"
+                      ? "Dikdörtgen, daire, çizgi, ok ve form işaretleri (R)"
+                      : t.id === "highlight"
+                      ? "Fosforlu vurgu (H)"
+                      : t.id === "draw"
+                      ? "Serbest çizim kalemi (P)"
+                      : t.id === "signature"
+                      ? "Görsel imza yerleştir (S)"
                       : t.label
                   }
                   onClick={() => {
@@ -4564,13 +5282,55 @@ export default function Workspace({
                     }
                   }}
                 >
-                  <t.icon size={16} />
+                  <t.icon size={15} />
                   <span>{t.label}</span>
+                  {t.id === "redact" && pendingRedactions.length > 0 && (
+                    <span className="layers-count-pill" style={{ background: "#fee2e2", color: "#b91c1c" }}>
+                      {pendingRedactions.length}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
 
             <div className="toolbar-spacer" />
+
+            {/* AcroForm Designer / Filler Mode Toggle */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${formMode !== "none" ? "active" : ""}`}
+              aria-pressed={formMode !== "none"}
+              title={
+                formMode === "none"
+                  ? "PDF Form Modu (Doldur / Tasarla)"
+                  : formMode === "fill"
+                  ? "Form Doldurma aktif — Tasarım moduna geçmek için tıkla"
+                  : "Form Tasarımı aktif — Kapatmak için tıkla"
+              }
+              onClick={() => {
+                setFormMode((m) => (m === "none" ? (formFields.length > 0 ? "fill" : "design") : m === "fill" ? "design" : "none"));
+              }}
+            >
+              <FormInput size={14} />
+              <span className="hidden 2xl:inline">
+                {formMode === "fill" ? "Form: Doldur" : formMode === "design" ? "Form: Tasarla" : "Formlar"}
+              </span>
+              {formFields.length > 0 && (
+                <span className="layers-count-pill">{formFields.length}</span>
+              )}
+            </button>
+
+            {/* Precision cm Rulers & Grid Toggle */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${showRulers ? "active" : ""}`}
+              aria-pressed={showRulers}
+              title="Hassas cm Cetveli ve Hizalama Izgarası"
+              onClick={() => setShowRulers((v) => !v)}
+            >
+              <Ruler size={14} />
+              <span className="hidden 2xl:inline">Cetvel</span>
+            </button>
 
             {/* Before/After Original Preview */}
             <button
@@ -4581,7 +5341,31 @@ export default function Workspace({
               onClick={() => setCompareOriginal(v => !v)}
             >
               {compareOriginal ? <EyeOff size={14} /> : <Eye size={14} />}
-              <span className="hidden xl:inline">Orijinal</span>
+              <span className="hidden 2xl:inline">Orijinal</span>
+            </button>
+
+            {/* Docked Comments / Annotations Side Panel Toggle */}
+            <button
+              type="button"
+              className={`toolbar-chip-btn ${showCommentsPanel ? "active" : ""}`}
+              aria-pressed={showCommentsPanel}
+              title="Yorumlar & İnceleme Paneli"
+              onClick={() => {
+                setShowCommentsPanel(v => {
+                  const next = !v;
+                  if (next) {
+                    setShowLayersPanel(false);
+                    setShowVaultPanel(false);
+                  }
+                  return next;
+                });
+              }}
+            >
+              <MessageSquare size={14} />
+              <span className="hidden 2xl:inline">Yorumlar</span>
+              {pdfAnnotations.length > 0 && (
+                <span className="layers-count-pill">{pdfAnnotations.length}</span>
+              )}
             </button>
 
             {/* Unified Layers Panel Toggle */}
@@ -4593,13 +5377,16 @@ export default function Workspace({
               onClick={() => {
                 setShowLayersPanel(v => {
                   const next = !v;
-                  if (next) setShowVaultPanel(false);
+                  if (next) {
+                    setShowVaultPanel(false);
+                    setShowCommentsPanel(false);
+                  }
                   return next;
                 });
               }}
             >
               <Layers size={14} />
-              <span className="hidden lg:inline">Katmanlar</span>
+              <span className="hidden 2xl:inline">Katmanlar</span>
               {panelLayers.length > 0 && (
                 <span className="layers-count-pill">{panelLayers.length}</span>
               )}
@@ -4614,13 +5401,16 @@ export default function Workspace({
               onClick={() => {
                 setShowVaultPanel(v => {
                   const next = !v;
-                  if (next) setShowLayersPanel(false);
+                  if (next) {
+                    setShowLayersPanel(false);
+                    setShowCommentsPanel(false);
+                  }
                   return next;
                 });
               }}
             >
               <Bookmark size={14} />
-              <span className="hidden xl:inline">Kasa</span>
+              <span className="hidden 2xl:inline">Kasa</span>
               {vaultAssets.length > 0 && (
                 <span className="layers-count-pill">{vaultAssets.length}</span>
               )}
@@ -4655,22 +5445,42 @@ export default function Workspace({
 
             <div className="toolbar-divider shrink-0" />
 
-            {/* Zoom controls */}
+            {/* Zoom controls with Adobe-style preset selector */}
             <IconButton label="Uzaklaştır (Ctrl+-)" onClick={() => setZoom(z => Math.max(0.4, Math.round((z - 0.15) * 20) / 20))}>
-              <ZoomOut size={17} />
+              <ZoomOut size={16} />
             </IconButton>
-            <button
-              type="button"
-              className="zoom-label zoom-pill"
-              title="Genişliğe sığdır / %100 sıfırla (Ctrl+0)"
-              onClick={() => (Math.abs(zoom - 1) < 0.04 ? fitToWidth() : setZoom(1))}
+            <select
+              aria-label="Yakınlaştırma oranı"
+              className="zoom-preset-select"
+              value={String(Math.round(zoom * 100))}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === "fit-width") fitToWidth();
+                else if (v === "fit-page") fitToPage();
+                else {
+                  const n = Number(v);
+                  if (Number.isFinite(n) && n >= 40 && n <= 300) {
+                    setZoom(n / 100);
+                  }
+                }
+              }}
             >
-              %{Math.round(zoom * 100)}
-            </button>
+              {![50, 75, 100, 125, 150, 200].includes(Math.round(zoom * 100)) && (
+                <option value={String(Math.round(zoom * 100))}>%{Math.round(zoom * 100)}</option>
+              )}
+              <option value="50">%50</option>
+              <option value="75">%75</option>
+              <option value="100">%100</option>
+              <option value="125">%125</option>
+              <option value="150">%150</option>
+              <option value="200">%200</option>
+              <option value="fit-width">Genişliğe Sığdır</option>
+              <option value="fit-page">Sayfaya Sığdır</option>
+            </select>
             <IconButton label="Yakınlaştır (Ctrl++)" onClick={() => setZoom(z => Math.min(3, Math.round((z + 0.15) * 20) / 20))}>
-              <ZoomIn size={17} />
+              <ZoomIn size={16} />
             </IconButton>
-            <IconButton label="Sayfayı genişliğe sığdır (Ctrl+0)" onClick={fitToWidth}>
+            <IconButton label="Sayfaya sığdır" onClick={fitToPage}>
               <Maximize2 size={15} />
             </IconButton>
           </fieldset>
@@ -4890,6 +5700,45 @@ export default function Workspace({
                 eyedropperActive={eyedropperTarget === "draw"}
                 hasDrawings={state.marks.some(m => m.page === currentPageIdx && m.kind === "draw")}
               />
+            ) : tool === "redact" ? (
+              <RedactControls
+                pendingCount={pendingRedactions.length}
+                overlayText={redactOverlayText}
+                onOverlayTextChange={setRedactOverlayText}
+                color={redactColor}
+                onColorChange={setRedactColor}
+                applying={applyingRedactions}
+                onApplyAll={() => void handleApplyRedactions()}
+                onClearAll={() => {
+                  setPendingRedactions([]);
+                  toast.info("Bekleyen sansür işaretleri temizlendi.");
+                }}
+              />
+            ) : tool === "note" ? (
+              <NoteControls
+                color={noteColor}
+                onColorChange={setNoteColor}
+                author={noteAuthor}
+                onAuthorChange={setNoteAuthor}
+                noteCount={pdfAnnotations.length}
+                onOpenCommentsPanel={() => {
+                  setShowCommentsPanel(true);
+                  setShowLayersPanel(false);
+                  setShowVaultPanel(false);
+                }}
+              />
+            ) : tool === "link" ? (
+              <LinkControls
+                linkType={linkType}
+                onLinkTypeChange={setLinkType}
+                target={linkTarget}
+                onTargetChange={setLinkTarget}
+                linkCount={pdfLinks.filter((l) => l.pageIndex === currentPageIdx).length}
+                onClearPageLinks={() => {
+                  setPdfLinks((prev) => prev.filter((l) => l.pageIndex !== currentPageIdx));
+                  toast.info("Bu sayfadaki bağlantılar temizlendi.");
+                }}
+              />
             ) : tool === "signature" ? (
               <SignatureControls
                 hasSignature={!!sig}
@@ -4907,45 +5756,133 @@ export default function Workspace({
             ) : null}
           </fieldset>
 
-          <div className={`pdf-workarea ${showLayersPanel || showVaultPanel ? "has-layers-panel" : ""}`}>
+          <div className={`pdf-workarea ${showLayersPanel || showVaultPanel || showCommentsPanel ? "has-layers-panel" : ""}`}>
             <aside className="page-panel">
-              <div className="panel-heading">
-                <strong>Sayfalar</strong>
-                <span>{state.pages.length}</span>
+              <div className="sidebar-mode-tabs">
+                <button
+                  type="button"
+                  className={sidebarTab === "pages" ? "active" : ""}
+                  onClick={() => setSidebarTab("pages")}
+                >
+                  Sayfalar ({state.pages.length})
+                </button>
+                <button
+                  type="button"
+                  className={sidebarTab === "bookmarks" ? "active" : ""}
+                  onClick={() => setSidebarTab("bookmarks")}
+                >
+                  Yer İmleri ({bookmarks.length})
+                </button>
               </div>
-              <div className="page-list">
-                {state.pages.map((p, i) => (
-                  <PdfPageThumb
-                    key={`${p.index}-${i}`}
-                    pdf={pdf}
-                    pageIndex={p.index}
-                    displayNumber={i + 1}
-                    rotation={p.rotation}
-                    active={active === i}
-                    onSelect={() => {
-                      setActive(i);
-                      finishInlineEdit();
-                      setSelected(null);
-                      setSelectedOriginal(null);
-                      setSelectedImageId(null);
-                    }}
-                  />
-                ))}
-              </div>
-              <button className="add-pages" disabled={!!busy} onClick={() => mergeInput.current?.click()}>
-                <Plus size={16} /> PDF ekle
-              </button>
-              <p>Eklenen sayfalar sona gelir.</p>
+              {sidebarTab === "pages" ? (
+                <>
+                  <div className="page-list">
+                    {state.pages.map((p, i) => (
+                      <PdfPageThumb
+                        key={`${p.index}-${i}`}
+                        pdf={pdf}
+                        pageIndex={p.index}
+                        displayNumber={i + 1}
+                        slotIndex={i}
+                        rotation={p.rotation}
+                        active={active === i}
+                        canDelete={state.pages.length > 1}
+                        onSelect={() => {
+                          setActive(i);
+                          finishInlineEdit();
+                          setSelected(null);
+                          setSelectedOriginal(null);
+                          setSelectedImageId(null);
+                        }}
+                        onRotatePage={() => handleRotatePageAt(i)}
+                        onDuplicatePage={() => handleDuplicatePageAt(i)}
+                        onDeletePage={() => handleDeletePageAt(i)}
+                        onReorderDrop={handleReorderPageDrop}
+                      />
+                    ))}
+                  </div>
+                  <div className="sidebar-page-btns">
+                    <button
+                      type="button"
+                      className="add-pages"
+                      disabled={!!busy}
+                      onClick={() => void handleInsertBlankPage()}
+                      title="Aktif sayfadan sonra boş A4 sayfa ekle"
+                    >
+                      <FilePlus size={14} /> Boş sayfa
+                    </button>
+                    <button
+                      type="button"
+                      className="add-pages"
+                      disabled={!!busy}
+                      onClick={() => mergeInput.current?.click()}
+                      title="Başka bir PDF dosyasını belgenin sonuna birleştir"
+                    >
+                      <Plus size={14} /> PDF ekle
+                    </button>
+                  </div>
+                  <p>Sürükleyip sırala · Üzerine gelip döndür/sil.</p>
+                </>
+              ) : (
+                <div className="bookmarks-tree">
+                  {bookmarks.length === 0 ? (
+                    <div className="bookmarks-empty">
+                      <span>Bu PDF’de yer imi yok.</span>
+                      <button
+                        type="button"
+                        className="add-pages"
+                        style={{ marginTop: 8, width: "100%" }}
+                        onClick={() => void openWithLiveBytes(() => setActiveProfessionalTool("navigation"))}
+                      >
+                        <Bookmark size={13} /> Yer İmi / İçindekiler Ekle
+                      </button>
+                    </div>
+                  ) : (
+                    (() => {
+                      const renderNode = (bm: PdfBookmarkItem, depth = 0): React.ReactNode => (
+                        <div key={bm.id} style={{ paddingLeft: depth * 10 }}>
+                          <button
+                            type="button"
+                            className={`bookmark-item-btn ${
+                              state.pages[active]?.index === bm.pageIndex ? "active" : ""
+                            }`}
+                            onClick={() => {
+                              const slot = state.pages.findIndex((p) => p.index === bm.pageIndex);
+                              if (slot >= 0) setActive(slot);
+                              else setActive(Math.max(0, Math.min(state.pages.length - 1, bm.pageIndex)));
+                            }}
+                          >
+                            <span className="truncate">{bm.title}</span>
+                            <small>S.{bm.pageIndex + 1}</small>
+                          </button>
+                          {bm.children?.map((ch) => renderNode(ch, depth + 1))}
+                        </div>
+                      );
+                      return bookmarks.map((bm) => renderNode(bm, 0));
+                    })()
+                  )}
+                </div>
+              )}
             </aside>
 
             <div className="page-viewer">
               <div className="page-hint">
                 {compareOriginal
                   ? "Orijinal belge önizlemesi açık — düzenlemeye dönmek için '\\' tuşuna veya Orijinal butonuna tıkla."
+                  : formMode === "design"
+                  ? "Form Tasarım modu aktif — üstteki araçtan Metin, Onay, Liste, Tarih veya İmza alanları ekleyip sürükleyin."
+                  : formMode === "fill"
+                  ? "Form Doldurma modu aktif — PDF üzerindeki interaktif form alanlarını doğrudan doldurup dışa aktarabilirsiniz."
                   : tool === "text"
                   ? "Metin eklemek istediğin yere tıkla ve hemen yaz."
                   : tool === "whiteout"
-                  ? "Kapatmak/beyazlatmak istediğin alanı sürükle — sonra üstüne görsel veya metin ekleyebilirsin."
+                  ? "Görsel kapatma için alanı sürükle (gizli bilgileri kalıcı silmek için Sansür aracını kullan)."
+                  : tool === "redact"
+                  ? "Kalıcı sansürlemek istediğin alanı sürükle — ardından 'Kalıcı Uygula' ile alttaki metin ve linkleri tamamen yok et."
+                  : tool === "note"
+                  ? "Yapışkan not bırakmak istediğin yere tıkla — yorumlar PDF içine standart not olarak kaydedilir."
+                  : tool === "link"
+                  ? "Üst çubuktan hedef URL / sayfa no belirle, ardından sayfada tıklanabilir alanı sürükleyip çiz."
                   : tool === "shape"
                   ? "Şekil çizmek için sürükle veya üst çubuktan tek tıkla ✓ / ✗ / Tarih ekle."
                   : tool === "highlight"
@@ -4954,16 +5891,32 @@ export default function Workspace({
                   ? "Sayfanın üzerinde çizim yap (Seç aracıyla çizimleri seçip taşıyabilir veya katmanını değiştirebilirsin)."
                   : tool === "signature"
                   ? "İmzayı yerleştirmek istediğin yere tıkla."
-                  : "Öğeyi seç, çift tıkla, sağ tıkla veya ekran görüntüsü yapıştır (Ctrl+V · Space+Sürükle: Gezin · Alt: Serbest taşı)."}
+                  : "Öğeyi seç, çift tıkla, sağ tıkla veya ekran görüntüsü yapıştır (Ctrl+V · Space+Sürükle: Gezin · ?: Kısayollar)."}
               </div>
               <FindReplaceBar
                 open={showFindReplace}
-                onClose={() => setShowFindReplace(false)}
+                onClose={() => {
+                  setShowFindReplace(false);
+                  setSearchMatches([]);
+                }}
                 marks={state.marks}
-                originalTexts={allOriginalTexts}
+                originalTexts={
+                  viewPdf && viewPdf !== pdf
+                    ? allOriginalTexts
+                    : allOriginalTexts.filter(
+                        (item) => !state.removals.some((r) => r.id === item.id || (typeof r.id === "string" && r.id.startsWith(`${item.id}-sub-`)))
+                      )
+                }
                 pdfBytes={bytes}
-                currentPage={active}
-                onNavigatePage={(pIdx) => setActive(pIdx)}
+                currentPage={currentPageIdx}
+                onMatchesChange={(m, idx) => {
+                  setSearchMatches(m);
+                  setActiveSearchMatchIdx(idx);
+                }}
+                onNavigatePage={(pIdx) => {
+                  const slot = state.pages.findIndex((p) => p.index === pIdx);
+                  setActive(slot >= 0 ? slot : Math.max(0, Math.min(state.pages.length - 1, pIdx)));
+                }}
                 onUpdateMarks={(newMarks) => change({ ...state, marks: newMarks })}
                 onReplace={({ updatedMarks, newMarks, newRemovals }) => {
                   change({
@@ -4974,7 +5927,7 @@ export default function Workspace({
                 }}
               />
               <div
-                className={`page-scroll ${isSpaceHeld ? "is-panning" : ""} ${isPanningActive ? "is-panning-active" : ""}`}
+                className={`page-scroll ${showRulers ? "has-rulers" : ""} ${isSpaceHeld ? "is-panning" : ""} ${isPanningActive ? "is-panning-active" : ""}`}
                 ref={pageScrollRef}
                 onPointerDown={(e) => {
                   if (!isSpaceHeld || !pageScrollRef.current) return;
@@ -5043,6 +5996,43 @@ export default function Workspace({
                 >
                   <canvas ref={canvas} aria-label={`PDF sayfa ${active + 1}`} style={{ width: "100%", height: "100%" }} />
 
+                  {/* Optional Precision cm Rulers & Alignment Grid */}
+                  {showRulers && (
+                    <PdfPageRulers
+                      widthPt={dimensions.width}
+                      heightPt={dimensions.height}
+                      zoom={zoom}
+                      showGrid={true}
+                    />
+                  )}
+
+                  {/* Layer 8: Live Find & Replace Canvas Match Highlights */}
+                  {!compareOriginal && searchMatches.some((m) => m.pageIndex === currentPageIdx && m.bounds) && (
+                    <svg
+                      className="annotation-layer"
+                      style={{ zIndex: 8, pointerEvents: "none" }}
+                      viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
+                    >
+                      <g transform={transform}>
+                        {searchMatches.map((m, idx) => {
+                          if (m.pageIndex !== currentPageIdx || !m.bounds) return null;
+                          const isActiveMatch = idx === activeSearchMatchIdx;
+                          return (
+                            <rect
+                              key={m.id}
+                              className={`search-match-highlight ${isActiveMatch ? "is-active" : ""}`}
+                              x={m.bounds.x - 1.5}
+                              y={m.bounds.y - 1}
+                              width={Math.max(10, m.bounds.w + 3)}
+                              height={Math.max(10, m.bounds.h + 2)}
+                              rx={2}
+                            />
+                          );
+                        })}
+                      </g>
+                    </svg>
+                  )}
+
                   {/* Layer 10: Original PDF selectable text hitboxes & inline editor */}
                   {!compareOriginal && (
                     <svg
@@ -5055,7 +6045,12 @@ export default function Workspace({
                           !rendering &&
                           !previewError &&
                           textItems
-                            .filter(item => !state.removals.some(r => r.id === item.id || (typeof r.id === "string" && r.id.startsWith(`${item.id}-sub-`))))
+                            .filter(item => {
+                              // When viewPdf already stripped vector removals, remaining prefix/suffix items stay live and editable!
+                              const isOcrItem = Boolean((item as any).isOcr || item.id.startsWith("ocr-"));
+                              if (viewPdf && viewPdf !== pdf && !isOcrItem) return true;
+                              return !state.removals.some(r => r.id === item.id || (typeof r.id === "string" && r.id.startsWith(`${item.id}-sub-`)));
+                            })
                             .map(item => {
                               const isSel = selectedOriginal?.id === item.id;
                               const box = {
@@ -5065,34 +6060,43 @@ export default function Workspace({
                               return (
                                 <g key={item.id} transform={`rotate(${item.angle} ${item.x} ${item.y + item.size})`}>
                                   {editingOriginal?.id === item.id ? (
-                                    <foreignObject
-                                      x={item.x - 4}
-                                      y={item.y - 2}
-                                      width={Math.max(box.w + 60, 140)}
-                                      height={Math.max(box.h + 40, 80)}
-                                      style={{ overflow: "visible" }}
-                                    >
-                                      <textarea
-                                        ref={inlineTextareaRef}
-                                        className="inline-text-editor"
-                                        autoFocus
-                                        style={{
-                                          width: `${Math.max(box.w + 30, 120)}px`,
-                                          minHeight: `${box.h + 4}px`,
-                                          fontSize: `${item.size}px`,
-                                          fontFamily: resolvePreviewCssFontFamily(
-                                            item.fontFamily as PdfFont,
-                                            item.originalFontName || item.fontName,
-                                            false,
-                                            previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
-                                          ),
-                                          fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
-                                          fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
-                                          color: item.color || "#000000",
-                                          lineHeight: 1.25,
-                                          caretColor: "#6552df",
-                                          backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
-                                        }}
+                                    <>
+                                      <rect
+                                        x={item.x - 1}
+                                        y={item.y - 1}
+                                        width={box.w + 2}
+                                        height={box.h + 2}
+                                        fill={editingOriginalBg || item.ocrBackgroundColor || "#ffffff"}
+                                        pointerEvents="none"
+                                      />
+                                      <foreignObject
+                                        x={item.x}
+                                        y={item.y}
+                                        width={Math.max(box.w + 60, 140)}
+                                        height={Math.max(box.h + 40, 80)}
+                                        style={{ overflow: "visible" }}
+                                      >
+                                        <textarea
+                                          ref={inlineTextareaRef}
+                                          className="inline-text-editor"
+                                          autoFocus
+                                          style={{
+                                            width: `${Math.max(box.w + 30, 120)}px`,
+                                            minHeight: `${box.h + 4}px`,
+                                            fontSize: `${item.size}px`,
+                                            fontFamily: resolvePreviewCssFontFamily(
+                                              classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily),
+                                              item.originalFontName || item.fontName,
+                                              false,
+                                              previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
+                                            ),
+                                            fontWeight: (item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600)) ? 700 : 400,
+                                            fontStyle: (item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")) ? "italic" : "normal",
+                                            color: item.color || "#000000",
+                                            lineHeight: 1.15,
+                                            caretColor: "#6552df",
+                                            backgroundColor: editingOriginalBg || item.ocrBackgroundColor || "#ffffff"
+                                          }}
                                         value={editingOriginalDraftText}
                                         onChange={e => {
                                           setEditingOriginalDraftText(e.target.value);
@@ -5105,6 +6109,7 @@ export default function Workspace({
                                         onKeyDown={e => {
                                           e.stopPropagation();
                                           if (e.key === "Enter" && !e.shiftKey) {
+                                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                                             e.preventDefault();
                                             finishInlineEditOriginal();
                                           } else if (e.key === "Escape") {
@@ -5113,7 +6118,8 @@ export default function Workspace({
                                           }
                                         }}
                                       />
-                                    </foreignObject>
+                                      </foreignObject>
+                                    </>
                                   ) : (
                                     <>
                                       <rect
@@ -5282,8 +6288,15 @@ export default function Workspace({
                       );
                     })}
 
-                  {/* Layer 92: Active new-item live draft, marquee selection + magnetic snap guides */}
-                  {!compareOriginal && (isNewDraftMark || snapGuides.length > 0 || marqueeRect) && (
+                  {/* Layer 92: Active new-item live draft, redaction/link drafts, marquee selection + magnetic snap guides */}
+                  {!compareOriginal &&
+                    (isNewDraftMark ||
+                      snapGuides.length > 0 ||
+                      marqueeRect ||
+                      draftRedactBox ||
+                      draftLinkBox ||
+                      pendingRedactions.some((r) => r.page === currentPageIdx) ||
+                      pdfLinks.some((l) => l.pageIndex === currentPageIdx)) && (
                     <svg
                       className="annotation-layer"
                       style={{ zIndex: 92 }}
@@ -5291,6 +6304,95 @@ export default function Workspace({
                     >
                       <g transform={transform}>
                         {isNewDraftMark && draft && drawMark(draft)}
+                        {pendingRedactions
+                          .filter((r) => r.page === currentPageIdx)
+                          .map((r) => {
+                            const rw = r.w ?? r.width ?? 0;
+                            const rh = r.h ?? r.height ?? 0;
+                            return (
+                              <g
+                                key={r.id}
+                                style={{ pointerEvents: "all", cursor: "pointer" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPendingRedactions((prev) => prev.filter((item) => item.id !== r.id));
+                                  toast.info("Sansür işareti kaldırıldı.");
+                                }}
+                              >
+                                <rect
+                                  className="redact-preview-box"
+                                  x={r.x}
+                                  y={r.y}
+                                  width={rw}
+                                  height={rh}
+                                  fill={r.color || "#000000"}
+                                />
+                                {r.overlayText && (
+                                  <text
+                                    x={r.x + rw / 2}
+                                    y={r.y + rh / 2 + 3}
+                                    textAnchor="middle"
+                                    fontSize={Math.max(7, Math.min(11, rh * 0.55))}
+                                    fontWeight={700}
+                                    fill="#ffffff"
+                                    pointerEvents="none"
+                                  >
+                                    {r.overlayText}
+                                  </text>
+                                )}
+                                <title>Kalıcı Sansür (kaldırmak için tıklayın)</title>
+                              </g>
+                            );
+                          })}
+                        {draftRedactBox && (
+                          <rect
+                            className="redact-preview-box is-draft"
+                            x={draftRedactBox.x}
+                            y={draftRedactBox.y}
+                            width={draftRedactBox.w}
+                            height={draftRedactBox.h}
+                          />
+                        )}
+                        {pdfLinks
+                          .filter((l) => l.pageIndex === currentPageIdx)
+                          .map((l) => {
+                            const baseH = dimensions.baseHeight || dimensions.height || 842;
+                            const lx = Math.min(l.rect[0], l.rect[2]);
+                            const lw = Math.abs(l.rect[2] - l.rect[0]);
+                            const lyTop = baseH - Math.max(l.rect[1], l.rect[3]);
+                            const lh = Math.abs(l.rect[3] - l.rect[1]);
+                            return (
+                              <g
+                                key={l.id}
+                                style={{ pointerEvents: "all", cursor: "pointer" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPdfLinks((prev) => prev.filter((item) => item.id !== l.id));
+                                  toast.info("Bağlantı kaldırıldı.");
+                                }}
+                              >
+                                <rect
+                                  className="link-preview-box"
+                                  x={lx}
+                                  y={lyTop}
+                                  width={lw}
+                                  height={lh}
+                                  rx={2}
+                                />
+                                <title>{`Bağlantı (${l.type}): ${l.target} — kaldırmak için tıkla`}</title>
+                              </g>
+                            );
+                          })}
+                        {draftLinkBox && (
+                          <rect
+                            className="link-preview-box is-draft"
+                            x={draftLinkBox.x}
+                            y={draftLinkBox.y}
+                            width={draftLinkBox.w}
+                            height={draftLinkBox.h}
+                            rx={2}
+                          />
+                        )}
                         {marqueeRect && (
                           <rect
                             className="marquee-selection-box"
@@ -5461,6 +6563,117 @@ export default function Workspace({
                       );
                     })()}
 
+                  {/* Interactive Sticky Notes & Inline Note Popover (1:1 synced with Comments Panel & PDF export) */}
+                  {!compareOriginal &&
+                    pdfAnnotations
+                      .filter((a) => a.pageIndex === currentPageIdx)
+                      .map((annot) => {
+                        const baseW = dimensions.baseWidth || dimensions.width || 595;
+                        const baseH = dimensions.baseHeight || dimensions.height || 842;
+                        const rot = ((current?.rotation || 0) % 360 + 360) % 360;
+                        const bx = Math.min(annot.rect[0], annot.rect[2]);
+                        const byTop = Math.max(0, baseH - Math.max(annot.rect[1], annot.rect[3]));
+                        const vx =
+                          rot === 90
+                            ? baseH - (byTop + 20)
+                            : rot === 180
+                            ? baseW - (bx + 20)
+                            : rot === 270
+                            ? byTop
+                            : bx;
+                        const vy =
+                          rot === 90
+                            ? bx
+                            : rot === 180
+                            ? baseH - (byTop + 20)
+                            : rot === 270
+                            ? baseW - (bx + 20)
+                            : byTop;
+                        const isOpen = openNoteId === annot.id;
+                        return (
+                          <React.Fragment key={annot.id}>
+                            <button
+                              type="button"
+                              className={`sticky-note-pin ${annot.resolved ? "is-resolved" : ""} ${isOpen ? "is-open" : ""}`}
+                              style={{
+                                left: Math.max(2, Math.min(dimensions.width * zoom - 26, vx * zoom)),
+                                top: Math.max(2, Math.min(dimensions.height * zoom - 26, vy * zoom)),
+                                backgroundColor: annot.color || "#f59e0b"
+                              }}
+                              title={`${annot.author || "Kullanıcı"}: ${annot.contents || "Boş not (düzenlemek için tıkla)"}`}
+                              onPointerDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenNoteId(isOpen ? null : annot.id);
+                              }}
+                            >
+                              <MessageSquare size={12} />
+                            </button>
+                            {isOpen && (
+                              <div
+                                className="sticky-note-popover"
+                                style={{
+                                  left: Math.max(8, Math.min(dimensions.width * zoom - 246, vx * zoom + 26)),
+                                  top: Math.max(8, Math.min(dimensions.height * zoom - 150, vy * zoom))
+                                }}
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="sticky-note-popover-head">
+                                  <span className="truncate font-semibold">{annot.author || "Kullanıcı"}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setOpenNoteId(null)}
+                                    aria-label="Not penceresini kapat"
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </div>
+                                <textarea
+                                  autoFocus
+                                  rows={3}
+                                  placeholder="Yorum veya inceleme notu yazın…"
+                                  value={annot.contents}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setPdfAnnotations((prev) =>
+                                      prev.map((item) => (item.id === annot.id ? { ...item, contents: val } : item))
+                                    );
+                                    setDirty(true);
+                                  }}
+                                />
+                                <div className="sticky-note-popover-foot">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPdfAnnotations((prev) =>
+                                        prev.map((item) =>
+                                          item.id === annot.id ? { ...item, resolved: !item.resolved } : item
+                                        )
+                                      );
+                                      setDirty(true);
+                                    }}
+                                  >
+                                    {annot.resolved ? "Yeniden Aç" : "Çözüldü"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="danger"
+                                    onClick={() => {
+                                      setPdfAnnotations((prev) => prev.filter((item) => item.id !== annot.id));
+                                      setOpenNoteId(null);
+                                      setDirty(true);
+                                    }}
+                                  >
+                                    Sil
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+
                   {rendering && (
                     <div className="rendering-label" style={{ zIndex: 110 }}>
                       <LoaderCircle className="spin" size={15} /> Sayfa yükleniyor
@@ -5470,18 +6683,19 @@ export default function Workspace({
                   {formMode === "design" && (
                     <FormDesignerOverlay
                       fields={formFields}
-                      pageIndex={active}
+                      pageIndex={currentPageIdx}
+                      zoom={zoom}
                       onAddField={(type: FormFieldItem["type"]) => {
                         const newField: FormFieldItem = {
                           id: `field_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                          page: active,
+                          page: currentPageIdx,
                           type,
                           name: `Alan_${formFields.length + 1}`,
                           label: type === "checkbox" ? "Onay Kutusu" : "Metin Alanı",
                           value: type === "checkbox" ? false : "",
                           options: type === "dropdown" ? ["Seçenek 1", "Seçenek 2"] : undefined,
                           x: 80,
-                          y: 80 + (formFields.filter(f => f.page === active).length % 10) * 45,
+                          y: 80 + (formFields.filter(f => f.page === currentPageIdx).length % 10) * 45,
                           w: type === "checkbox" ? 22 : type === "multiline" ? 260 : 180,
                           h: type === "checkbox" ? 22 : type === "multiline" ? 70 : 28
                         };
@@ -5503,7 +6717,8 @@ export default function Workspace({
                   {formMode === "fill" && (
                     <FormFieldsLayer
                       fields={formFields}
-                      pageIndex={active}
+                      pageIndex={currentPageIdx}
+                      zoom={zoom}
                       onFieldValueChange={(id, val) => {
                         setFormFields(prev => prev.map(f => f.id === id ? { ...f, value: val } : f));
                         setDirty(true);
@@ -5513,12 +6728,42 @@ export default function Workspace({
                 </div>
               </div>
               <div className="page-bottom">
+                <IconButton label="İlk sayfa" disabled={active === 0} onClick={() => setActive(0)}>
+                  <ChevronsLeft size={16} />
+                </IconButton>
                 <IconButton label="Önceki sayfa" disabled={active === 0} onClick={() => setActive(a => a - 1)}>
                   <ChevronLeft size={17} />
                 </IconButton>
-                <span>
-                  {active + 1} / {state.pages.length}
-                </span>
+                <div className="page-jump-box">
+                  <input
+                    aria-label="Sayfa numarasına git"
+                    type="text"
+                    inputMode="numeric"
+                    value={pageInputVal}
+                    onChange={(e) => setPageInputVal(e.target.value.replace(/[^0-9]/g, ""))}
+                    onBlur={() => {
+                      const n = parseInt(pageInputVal, 10);
+                      if (Number.isFinite(n) && n >= 1 && n <= state.pages.length) {
+                        setActive(n - 1);
+                      } else {
+                        setPageInputVal(String(active + 1));
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        const n = parseInt(pageInputVal, 10);
+                        if (Number.isFinite(n) && n >= 1 && n <= state.pages.length) {
+                          setActive(n - 1);
+                        } else {
+                          setPageInputVal(String(active + 1));
+                        }
+                        (e.target as HTMLInputElement).blur();
+                      }
+                    }}
+                  />
+                  <span>/ {state.pages.length}</span>
+                </div>
                 <IconButton
                   label="Sonraki sayfa"
                   disabled={active >= state.pages.length - 1}
@@ -5526,6 +6771,16 @@ export default function Workspace({
                 >
                   <ChevronRight size={17} />
                 </IconButton>
+                <IconButton
+                  label="Son sayfa"
+                  disabled={active >= state.pages.length - 1}
+                  onClick={() => setActive(state.pages.length - 1)}
+                >
+                  <ChevronsRight size={16} />
+                </IconButton>
+                <span className="page-size-pill" title="Aktif sayfanın fiziksel boyutu">
+                  {Math.round(dimensions.width * 0.352778)} × {Math.round(dimensions.height * 0.352778)} mm
+                </span>
               </div>
             </div>
 
@@ -5565,6 +6820,30 @@ export default function Workspace({
               onDeleteAsset={(id) => void handleDeleteVaultAsset(id)}
               onUploadLogoAsset={(f) => void handleUploadLogoToVault(f)}
               onSaveTextAsset={(title, body) => void handleSaveTextToVault(title, body)}
+            />
+
+            {/* Collapsible Right-Side Docked Comments & Review Panel */}
+            <AnnotationSidePanel
+              isOpen={showCommentsPanel}
+              onClose={() => setShowCommentsPanel(false)}
+              annotations={pdfAnnotations}
+              onAddQuickNote={handleAddQuickNoteOnPage}
+              onUpdateAnnotation={(annot) => {
+                setPdfAnnotations((prev) => prev.map((a) => (a.id === annot.id ? annot : a)));
+                setDirty(true);
+              }}
+              onDeleteAnnotation={(id) => {
+                setPdfAnnotations((prev) => prev.filter((a) => a.id !== id));
+                if (openNoteId === id) setOpenNoteId(null);
+                setDirty(true);
+              }}
+              onJumpToAnnotation={(annot) => {
+                const slot = state.pages.findIndex((p) => p.index === annot.pageIndex);
+                if (slot >= 0) setActive(slot);
+                setOpenNoteId(annot.id);
+              }}
+              pageCount={state.pages.length}
+              documentName={`${name || "belge"}.pdf`}
             />
           </div>
 
@@ -5856,11 +7135,26 @@ export default function Workspace({
       <SignatureDialog
         open={signOpen}
         onOpenChange={setSignOpen}
-        onSave={data => {
+        onSave={async (data, saveToVault) => {
           setSig(data);
           setSignOpen(false);
           setTool("signature");
           setSelected(null);
+          if (saveToVault) {
+            try {
+              const saved = await saveVaultAsset({
+                kind: "signature",
+                name: `İmza (${new Date().toLocaleDateString("tr-TR")})`,
+                dataUrl: data,
+                format: "png",
+                width: 180,
+                height: 68
+              });
+              setVaultAssets((prev) => [saved, ...prev]);
+              toast.success("İmza oluşturuldu ve Kasaya kaydedildi — sayfaya tıklayıp yerleştirin.");
+              return;
+            } catch {}
+          }
           toast("İmzayı yerleştirmek için sayfaya tıkla.");
         }}
       />
@@ -5977,31 +7271,48 @@ export default function Workspace({
 
       <CompressDialog
         open={showCompress}
-        onOpenChange={setShowCompress}
-        pdfBytes={bytes || undefined}
+        onOpenChange={(v) => {
+          setShowCompress(v);
+          if (!v) setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes || undefined}
         fileName={files[0]?.name}
+        onApplyCompressedBytes={(compressedBytes) => {
+          void handleApplyProfessionalPdf(compressedBytes, active);
+        }}
       />
 
       <PageOrganizerModal
         open={showPageOrganizer}
-        onOpenChange={setShowPageOrganizer}
+        onOpenChange={(v) => {
+          setShowPageOrganizer(v);
+          if (!v) setModalBytes(null);
+        }}
         pages={state.pages}
-        pdfBytes={bytes || undefined}
+        pdfBytes={modalBytes || bytes || undefined}
         fileName={files[0]?.name}
         onApplyPages={(newPages, newPdfBytes) => {
           if (newPdfBytes) {
-            setBytes(newPdfBytes);
+            void handleApplyProfessionalPdf(newPdfBytes, Math.min(active, Math.max(0, newPages.length - 1)));
+          } else {
+            change({ ...state, pages: newPages });
+            setActive((a) => Math.max(0, Math.min(newPages.length - 1, a)));
           }
-          change({ ...state, pages: newPages });
         }}
       />
 
       <SecurityDialog
         open={showSecurity}
-        onOpenChange={setShowSecurity}
-        pdfBytes={bytes || undefined}
+        onOpenChange={(v) => {
+          setShowSecurity(v);
+          if (!v) setModalBytes(null);
+        }}
+        defaultTab={securityDefaultTab}
+        pdfBytes={modalBytes || bytes || undefined}
         fileName={files[0]?.name}
-        onApplySanitizedBytes={(newBytes) => setBytes(newBytes)}
+        onApplySanitizedBytes={(newBytes) => {
+          void handleApplyProfessionalPdf(newBytes, active);
+        }}
       />
 
       <StampGeneratorModal
@@ -6012,31 +7323,75 @@ export default function Workspace({
 
       <WatermarkRemovalModal
         open={showWatermarkModal}
-        onOpenChange={setShowWatermarkModal}
-        pdfBytes={bytes}
+        onOpenChange={(v) => {
+          setShowWatermarkModal(v);
+          if (!v) setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         currentPage={active + 1}
         totalPages={state.pages.length}
         onApplyRemoval={async (cleanedBytes, count) => {
-          await handleApplyProfessionalPdf(cleanedBytes);
+          await handleApplyProfessionalPdf(cleanedBytes, active);
           toast.success(`Seçtiğiniz filigran adayları kaldırıldı (${count} adet nesne). Önemli belgelerde sonucu kontrol ederek dışa aktarın.`);
         }}
       />
+
+      <PdfDocumentPropertiesModal
+        open={showDocProperties}
+        onOpenChange={(v) => {
+          setShowDocProperties(v);
+          if (!v) setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
+        fileName={`${name || "belge"}.pdf`}
+        onApplyMetadata={async (updated) => {
+          await handleApplyProfessionalPdf(updated, active);
+        }}
+      />
+
+      <PdfPasswordPromptModal
+        open={Boolean(pendingEncryptedBytes)}
+        fileName={files[0]?.name || "belge.pdf"}
+        errorText={passwordError}
+        loading={passwordLoading}
+        onSubmit={(pwd) => void handleUnlockEncryptedPdf(pwd)}
+        onCancel={() => {
+          setPendingEncryptedBytes(null);
+          onClose();
+        }}
+      />
+
+      <PdfShortcutsModal open={showShortcuts} onOpenChange={setShowShortcuts} />
 
       <ToolHubModal
         isOpen={showToolHub}
         onClose={() => setShowToolHub(false)}
         onSelectTool={(toolId) => {
+          setShowToolHub(false);
           if (toolId === 'watermark-removal') {
-            setShowToolHub(false);
-            setShowWatermarkModal(true);
+            void openWithLiveBytes(() => setShowWatermarkModal(true));
           } else if (toolId === 'stamp') {
-            setShowToolHub(false);
             setShowStampModal(true);
           } else if (toolId === 'kvkk') {
-            setShowToolHub(false);
-            setShowSecurity(true);
-          } else {
+            setSecurityDefaultTab("kvkk");
+            void openWithLiveBytes(() => setShowSecurity(true));
+          } else if (toolId === 'ocr') {
+            setShowOcr(true);
+          } else if (toolId === 'forms') {
+            setFormMode((m) => (m === "none" ? "design" : m));
+            toast.info("Form Tasarım modu açıldı — sayfaya form alanları ekleyebilirsiniz.");
+          } else if (toolId === 'compress') {
+            void openWithLiveBytes(() => setShowCompress(true));
+          } else if (toolId === 'properties') {
+            void openWithLiveBytes(() => setShowDocProperties(true));
+          } else if (toolId === 'annotations') {
+            setShowCommentsPanel(true);
+            setShowLayersPanel(false);
+            setShowVaultPanel(false);
+          } else if (toolId === 'scanner' || toolId === 'batch') {
             setActiveProfessionalTool(toolId);
+          } else {
+            void openWithLiveBytes(() => setActiveProfessionalTool(toolId));
           }
         }}
       />
@@ -6045,40 +7400,31 @@ export default function Workspace({
         isOpen={activeProfessionalTool === 'scanner'}
         onClose={() => setActiveProfessionalTool(null)}
         onImportToWorkspace={(newPdfBytes) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, 0);
           setActiveProfessionalTool(null);
         }}
       />
 
       <PageDecorationModal
         isOpen={activeProfessionalTool === 'decoration'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         onApplyToWorkspace={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
 
-      <AnnotationSidePanel
-        isOpen={activeProfessionalTool === 'annotations'}
-        onClose={() => setActiveProfessionalTool(null)}
-        annotations={pdfAnnotations}
-        onUpdateAnnotation={(annot) => {
-          setPdfAnnotations((prev) => prev.map((a) => (a.id === annot.id ? annot : a)));
-          setDirty(true);
-        }}
-        onDeleteAnnotation={(id) => {
-          setPdfAnnotations((prev) => prev.filter((a) => a.id !== id));
-          setDirty(true);
-        }}
-        pageCount={state.pages.length}
-      />
-
       <PdfCompareModal
         isOpen={activeProfessionalTool === 'compare'}
-        onClose={() => setActiveProfessionalTool(null)}
-        currentPdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        currentPdfBytes={modalBytes || bytes}
         currentFileName={files[0]?.name}
       />
 
@@ -6089,63 +7435,81 @@ export default function Workspace({
 
       <NavigationModal
         isOpen={activeProfessionalTool === 'navigation'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         pageCount={state.pages.length}
         onApplyToWorkspace={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
 
       <PageSizingModal
         isOpen={activeProfessionalTool === 'page-sizing'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         onApply={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
 
       <AdvancedConversionModal
         isOpen={activeProfessionalTool === 'conversion'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         fileName={files[0]?.name}
         onOpenConvertedPdf={(newPdfBytes) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, 0);
           setActiveProfessionalTool(null);
         }}
       />
 
       <DigitalSignatureModal
         isOpen={activeProfessionalTool === 'signature'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         onApply={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
 
       <ComplianceModal
         isOpen={activeProfessionalTool === 'compliance'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         onApply={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
 
       <DocumentEnhancerModal
         isOpen={activeProfessionalTool === 'enhancer'}
-        onClose={() => setActiveProfessionalTool(null)}
-        pdfBytes={bytes}
+        onClose={() => {
+          setActiveProfessionalTool(null);
+          setModalBytes(null);
+        }}
+        pdfBytes={modalBytes || bytes}
         fileName={files[0]?.name}
         onImportToWorkspace={(newPdfBytes: Uint8Array) => {
-          handleApplyProfessionalPdf(newPdfBytes);
+          void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
         }}
       />
@@ -6224,19 +7588,34 @@ function SignatureDialog({
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
-  onSave: (data: string) => void;
+  onSave: (data: string, saveToVault?: boolean) => void;
 }) {
   const [mode, setMode] = useState("draw");
   const [name, setName] = useState("");
   const [drawn, setDrawn] = useState(false);
+  const [inkColor, setInkColor] = useState("#111827");
+  const [strokeWidth, setStrokeWidth] = useState(3);
+  const [typeStyle, setTypeStyle] = useState<"serif" | "cursive" | "modern">("serif");
+  const [uploadedDataUrl, setUploadedDataUrl] = useState<string | null>(null);
+  const [removeWhiteBg, setRemoveWhiteBg] = useState(true);
+  const [saveToVault, setSaveToVault] = useState(true);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const uploadRef = useRef<HTMLInputElement>(null);
   const drawing = useRef(false);
+
+  const INK_SWATCHES = [
+    { label: "Siyah Mürekkep", value: "#111827" },
+    { label: "Resmi Lacivert", value: "#1e3a8a" },
+    { label: "Kraliyet Mavisi", value: "#1d4ed8" },
+    { label: "Kırmızı Kalem", value: "#b91c1c" }
+  ];
 
   useEffect(() => {
     if (open) {
       queueMicrotask(() => {
         setDrawn(false);
         setName("");
+        setUploadedDataUrl(null);
         setMode("draw");
       });
     }
@@ -6256,8 +7635,8 @@ function SignatureDialog({
       ctx.beginPath();
       ctx.moveTo(x, y);
     } else if (drawing.current) {
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "#282c48";
+      ctx.lineWidth = strokeWidth;
+      ctx.strokeStyle = inkColor;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
       ctx.lineTo(x, y);
@@ -6266,33 +7645,121 @@ function SignatureDialog({
     }
   }
 
+  async function handleUploadSignatureFile(file: File) {
+    try {
+      const readerUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => (typeof reader.result === "string" ? resolve(reader.result) : reject());
+        reader.onerror = () => reject();
+        reader.readAsDataURL(file);
+      });
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject();
+        el.src = readerUrl;
+      });
+      const c = document.createElement("canvas");
+      const maxW = 640;
+      const maxH = 260;
+      const sc = Math.min(1, maxW / Math.max(1, img.naturalWidth), maxH / Math.max(1, img.naturalHeight));
+      c.width = Math.max(40, Math.round(img.naturalWidth * sc));
+      c.height = Math.max(40, Math.round(img.naturalHeight * sc));
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+
+      if (removeWhiteBg) {
+        const imgData = ctx.getImageData(0, 0, c.width, c.height);
+        const d = imgData.data;
+        for (let i = 0; i < d.length; i += 4) {
+          const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          if (lum > 225) {
+            d[i + 3] = 0;
+          } else if (lum > 190) {
+            d[i + 3] = Math.round(((225 - lum) / 35) * d[i + 3]);
+          }
+        }
+        ctx.putImageData(imgData, 0, 0);
+      }
+      setUploadedDataUrl(c.toDataURL("image/png"));
+    } catch {
+      toast.error("İmza görseli işlenemedi.");
+    }
+  }
+
   function save() {
     if (mode === "draw") {
-      if (drawn && canvas.current) onSave(canvas.current.toDataURL("image/png"));
+      if (drawn && canvas.current) onSave(canvas.current.toDataURL("image/png"), saveToVault);
+    } else if (mode === "upload") {
+      if (uploadedDataUrl) onSave(uploadedDataUrl, saveToVault);
     } else if (name.trim()) {
       const c = document.createElement("canvas");
       c.width = 640;
       c.height = 240;
       const ctx = c.getContext("2d")!;
-      ctx.fillStyle = "#282c48";
-      ctx.font = "italic 64px Georgia, serif";
+      ctx.fillStyle = inkColor;
+      ctx.font =
+        typeStyle === "cursive"
+          ? "italic 66px 'Brush Script MT', 'Segoe Script', cursive"
+          : typeStyle === "modern"
+          ? "600 54px 'Plus Jakarta Sans', Arial, sans-serif"
+          : "italic 64px Georgia, serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(name.trim(), 320, 120, 600);
-      onSave(c.toDataURL("image/png"));
+      onSave(c.toDataURL("image/png"), saveToVault);
     }
   }
 
+  const canSubmit =
+    mode === "draw" ? drawn : mode === "upload" ? Boolean(uploadedDataUrl) : Boolean(name.trim());
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="forma-dialog signature-dialog">
-        <DialogTitle>İmzanı oluştur</DialogTitle>
-        <DialogDescription>İmzanı çiz veya adını yazarak oluştur. Sonra PDF’de yerine koy.</DialogDescription>
+      <DialogContent className="forma-dialog signature-dialog bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+        <DialogTitle>İmza Stüdyosu</DialogTitle>
+        <DialogDescription>İmzanı çiz, yaz veya fotoğrafından şeffaf PNG olarak yükle.</DialogDescription>
+
+        {/* Ink color + stroke width bar */}
+        <div className="flex items-center justify-between gap-3 py-1.5 px-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Mürekkep:</span>
+            {INK_SWATCHES.map((s) => (
+              <button
+                key={s.value}
+                type="button"
+                title={s.label}
+                onClick={() => setInkColor(s.value)}
+                style={{ backgroundColor: s.value }}
+                className={`w-5 h-5 rounded-full transition-transform ${
+                  inkColor === s.value ? "ring-2 ring-indigo-500 ring-offset-1 dark:ring-offset-slate-900 scale-110" : "opacity-80 hover:opacity-100"
+                }`}
+              />
+            ))}
+          </div>
+          {mode === "draw" && (
+            <label className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 !mt-0">
+              <span>Kalınlık</span>
+              <input
+                type="range"
+                min={1.5}
+                max={6}
+                step={0.5}
+                value={strokeWidth}
+                onChange={(e) => setStrokeWidth(Number(e.target.value))}
+                className="w-20 accent-indigo-600"
+              />
+            </label>
+          )}
+        </div>
+
         <Tabs value={mode} onValueChange={setMode}>
-          <TabsList>
-            <TabsTrigger value="draw">İmza çiz</TabsTrigger>
-            <TabsTrigger value="type">Yazarak oluştur</TabsTrigger>
+          <TabsList className="w-full grid grid-cols-3">
+            <TabsTrigger value="draw">İmza Çiz</TabsTrigger>
+            <TabsTrigger value="type">Yazarak Oluştur</TabsTrigger>
+            <TabsTrigger value="upload">Görsel Yükle</TabsTrigger>
           </TabsList>
+
           <TabsContent value="draw" forceMount hidden={mode !== "draw"}>
             <canvas
               ref={canvas}
@@ -6306,6 +7773,7 @@ function SignatureDialog({
               onPointerCancel={() => (drawing.current = false)}
             />
             <button
+              type="button"
               className="clear-signature"
               onClick={() => {
                 canvas.current?.getContext("2d")?.clearRect(0, 0, 640, 240);
@@ -6315,16 +7783,108 @@ function SignatureDialog({
               <Trash2 size={14} /> Temizle
             </button>
           </TabsContent>
-          <TabsContent value="type">
+
+          <TabsContent value="type" className="space-y-3">
             <label>
               Adın ve soyadın
               <input autoFocus value={name} onChange={e => setName(e.target.value)} maxLength={60} placeholder="Ad Soyad" />
             </label>
-            <div className="typed-signature">{name || "İmzan burada"}</div>
+            <div className="flex items-center gap-1.5 text-xs">
+              {(
+                [
+                  { id: "serif", label: "Klasik Serif" },
+                  { id: "cursive", label: "El Yazısı" },
+                  { id: "modern", label: "Modern" }
+                ] as const
+              ).map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => setTypeStyle(st.id)}
+                  className={`px-2.5 py-1 rounded-md border text-xs ${
+                    typeStyle === st.id
+                      ? "bg-indigo-50 dark:bg-indigo-950/60 border-indigo-400 text-indigo-700 dark:text-indigo-200 font-semibold"
+                      : "border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+            </div>
+            <div
+              className="typed-signature"
+              style={{
+                color: inkColor,
+                fontFamily:
+                  typeStyle === "cursive"
+                    ? "'Brush Script MT', 'Segoe Script', cursive"
+                    : typeStyle === "modern"
+                    ? "'Plus Jakarta Sans', sans-serif"
+                    : "Georgia, serif",
+                fontStyle: typeStyle === "modern" ? "normal" : "italic"
+              }}
+            >
+              {name || "İmzan burada"}
+            </div>
+          </TabsContent>
+
+          <TabsContent value="upload" className="space-y-3 pt-2">
+            <input
+              ref={uploadRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="sr-only"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) void handleUploadSignatureFile(f);
+                e.target.value = "";
+              }}
+            />
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <label className="flex items-center gap-2 !mt-0 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={removeWhiteBg}
+                  onChange={(e) => setRemoveWhiteBg(e.target.checked)}
+                  className="accent-indigo-600"
+                />
+                <span>Beyaz kağıt zeminini otomatik şeffaflaştır</span>
+              </label>
+              <button
+                type="button"
+                className="secondary !min-h-[34px] !px-3 text-xs"
+                onClick={() => uploadRef.current?.click()}
+              >
+                <Upload size={14} /> Fotoğraf Seç
+              </button>
+            </div>
+            {uploadedDataUrl ? (
+              <div className="p-4 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 flex items-center justify-center min-h-[130px]">
+                <img src={uploadedDataUrl} alt="Yüklenen imza önizlemesi" className="max-h-28 object-contain" />
+              </div>
+            ) : (
+              <div
+                onClick={() => uploadRef.current?.click()}
+                className="p-6 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 text-center text-xs text-slate-500 dark:text-slate-400 cursor-pointer hover:border-indigo-400"
+              >
+                Beyaz kağıda attığınız imzanın fotoğrafını veya PNG dosyasını yükleyin
+              </div>
+            )}
           </TabsContent>
         </Tabs>
-        <p className="conversion-note">Bu araç belgeye görsel imza ekler; sertifikalı elektronik imza oluşturmaz.</p>
-        <button className="primary" disabled={mode === "draw" ? !drawn : !name.trim()} onClick={save}>
+
+        <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 !mt-1 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={saveToVault}
+            onChange={(e) => setSaveToVault(e.target.checked)}
+            className="accent-indigo-600"
+          />
+          <span>Bu imzayı daha sonra tek tıkla kullanmak için Kasaya kaydet</span>
+        </label>
+
+        <p className="conversion-note">Bu araç belgeye görsel imza ekler; sertifikalı kriptografik imza için Araçlar → Dijital İmza modülünü kullanın.</p>
+        <button className="primary" disabled={!canSubmit} onClick={save}>
           <Check size={17} /> İmzayı kullan
         </button>
       </DialogContent>

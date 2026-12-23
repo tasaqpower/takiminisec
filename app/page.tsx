@@ -91,6 +91,7 @@ export default function Home() {
 
   const [showToolHub, setShowToolHub] = useState(false);
   const [activeStandaloneTool, setActiveStandaloneTool] = useState<ProfessionalToolId | null>(null);
+  const [conversionInitialTab, setConversionInitialTab] = useState<string>("pdf-to-docx");
   const [EnhancerModal, setEnhancerModal] = useState<React.ComponentType<any> | null>(null);
   const [ConversionModal, setConversionModal] = useState<React.ComponentType<any> | null>(null);
 
@@ -102,7 +103,8 @@ export default function Home() {
     setActiveStandaloneTool("enhancer");
   }
 
-  async function showConversion() {
+  async function showConversion(tab: string = "pdf-to-docx") {
+    setConversionInitialTab(tab);
     if (!ConversionModal) {
       const m = await import("@/features/conversion/AdvancedConversionModal");
       setConversionModal(() => m.AdvancedConversionModal);
@@ -222,8 +224,20 @@ export default function Home() {
       void showEnhancer();
       return;
     }
-    if (action === "convert" || action === "conversion" || action === "pdf-to-img" || action === "img-to-pdf" || action === "pdf-to-excel") {
-      void showConversion();
+    if (action === "convert" || action === "conversion") {
+      void showConversion("pdf-to-docx");
+      return;
+    }
+    if (action === "pdf-to-img") {
+      void showConversion("pdf-to-img");
+      return;
+    }
+    if (action === "img-to-pdf") {
+      void showConversion("img-to-pdf");
+      return;
+    }
+    if (action === "pdf-to-excel") {
+      void showConversion("pdf-to-xlsx");
       return;
     }
     if (action === "scanner") {
@@ -250,7 +264,7 @@ export default function Home() {
           ? ".docx,.txt"
           : action === "pdf-to-word"
           ? ".pdf"
-          : ["edit", "sign", "merge", "pages", "compress", "ocr", "watermark", "decoration", "navigation", "annotations", "compliance", "stamp", "kvkk"].includes(action)
+          : ["edit", "sign", "signature", "merge", "pages", "page-sizing", "compress", "ocr", "watermark", "decoration", "navigation", "annotations", "compliance", "stamp", "kvkk", "forms", "properties"].includes(action)
           ? ".pdf"
           : ".pdf,.docx,.txt,.png,.jpg,.jpeg,.xlsx,.xls,.csv";
         input.current.click();
@@ -263,7 +277,7 @@ export default function Home() {
     if (toolId === "enhancer") {
       void showEnhancer();
     } else if (toolId === "conversion") {
-      void showConversion();
+      void showConversion("pdf-to-docx");
     } else if (toolId === "scanner") {
       setActiveStandaloneTool("scanner");
     } else if (toolId === "compare") {
@@ -273,13 +287,21 @@ export default function Home() {
     } else if (toolId === "watermark-removal") {
       pick("watermark");
     } else if (toolId === "page-sizing") {
-      pick("pages");
+      pick("page-sizing");
     } else if (toolId === "signature") {
-      pick("sign");
+      pick("signature");
     } else if (toolId === "stamp") {
       pick("stamp");
     } else if (toolId === "kvkk") {
       pick("kvkk");
+    } else if (toolId === "ocr") {
+      pick("ocr");
+    } else if (toolId === "forms") {
+      pick("forms");
+    } else if (toolId === "compress") {
+      pick("compress");
+    } else if (toolId === "properties") {
+      pick("properties");
     } else {
       pick(toolId);
     }
@@ -287,6 +309,22 @@ export default function Home() {
 
   async function newDoc() {
     await open([new globalThis.File([""], "Adsız belge.txt", { type: "text/plain" })], "word");
+  }
+
+  async function newBlankPdf() {
+    try {
+      setLoading(true);
+      const { createBlankPdf } = await import("@/lib/documents");
+      const blankBytes = await createBlankPdf({ pageSize: "A4", orientation: "portrait", pageCount: 1 });
+      const blankFile = new globalThis.File([blankBytes as unknown as BlobPart], "Yeni_Belge.pdf", {
+        type: "application/pdf",
+      });
+      await open([blankFile], "edit");
+    } catch (err: any) {
+      toast.error("Boş PDF oluşturulamadı: " + (err?.message || ""));
+    } finally {
+      setLoading(false);
+    }
   }
 
   if (activeMode === "selection") {
@@ -457,8 +495,11 @@ export default function Home() {
                 >
                   <Film size={17} /> Video Düzenle
                 </button>
+                <button className="secondary create-doc" style={{ marginTop: 0 }} onClick={() => void newBlankPdf()}>
+                  <FilePlus2 size={17} /> Boş PDF Oluştur
+                </button>
                 <button className="secondary create-doc" style={{ marginTop: 0 }} onClick={newDoc}>
-                  <FilePlus2 size={17} /> Yeni belge
+                  <FileType2 size={17} /> Yeni Word Belgesi
                 </button>
               </div>
             </div>
@@ -605,9 +646,12 @@ export default function Home() {
               <span className="strip-icon"><Sparkles size={23} /></span>
               <div>
                 <h3>Boş sayfa, yeni bir başlangıç.</h3>
-                <p>Sıfırdan bir belge oluştur; Word veya PDF olarak indir.</p>
+                <p>Sıfırdan boş bir PDF veya Word belgesi oluşturup hemen düzenlemeye başla.</p>
               </div>
-              <button onClick={newDoc}>Belge oluştur <ArrowRight size={17} /></button>
+              <div style={{ display: "flex", gap: "8px", marginLeft: "auto" }}>
+                <button onClick={() => void newBlankPdf()}>Boş PDF <ArrowRight size={15} /></button>
+                <button onClick={newDoc}>Word Belgesi <ArrowRight size={15} /></button>
+              </div>
             </section>
             <footer className="dashboard-footer">
               <span><LockKeyhole size={13} /> Dosyalar cihazından ayrılmaz.</span>
@@ -633,10 +677,10 @@ export default function Home() {
           <DialogTitle>Forma ile başla</DialogTitle>
           <DialogDescription>Belgeni aç, araçlarını seç ve sonucu indir.</DialogDescription>
           <div className="help-list">
-            <p><strong>PDF düzenle</strong>Metin, vurgu, çizim ve görsel imza ekle. Sayfaları döndür, sil, sırala veya ayır.</p>
-            <p><strong>Word düzenle</strong>DOCX ve TXT belgelerini aç. Metni ve temel biçimlendirmeyi düzenle; DOCX veya PDF indir.</p>
-            <p><strong>Dönüştür</strong>PDF metnini Word’e, Word’ü PDF’ye veya görselleri PDF’ye dönüştür. Karmaşık Word yerleşimleri sadeleşebilir; taranmış PDF’lerde metin tanıma bulunmaz.</p>
-            <p><strong>Gizlilik</strong>Dosyalar tarayıcı belleğinde işlenir. Sayfayı kapatmadan önce değişikliklerini indir.</p>
+            <p><strong>PDF düzenle</strong>Metin, kalıcı sansür (Redaction), yapışkan not, bağlantı, vurgu, şekil, görsel, form alanı ve imza ekle. Sayfaları sürükle-bırak sırala, döndür, çoğalt, sil veya ayır.</p>
+            <p><strong>Güvenlik &amp; OCR</strong>ISO 32000 AES-256 parola şifreleme, şifreli PDF açma, KVKK hassas veri sansürleme, dijital sertifika imzalama ve çevrimdışı Türkçe OCR.</p>
+            <p><strong>Dönüştür</strong>PDF ↔ Word (.docx), Excel (.xlsx), PowerPoint (.pptx) ve yüksek çözünürlüklü Görsel (PNG/JPG) dönüşümleri tam Türkçe karakter desteğiyle çalışır.</p>
+            <p><strong>Gizlilik</strong>Dosyalar %100 tarayıcı belleğinde işlenir; hiçbir sunucuya yüklenmez.</p>
           </div>
           <button className="primary" onClick={() => setHelp(false)}>
             <Check size={17} /> Anladım
@@ -712,6 +756,7 @@ export default function Home() {
           isOpen={activeStandaloneTool === 'conversion'}
           onClose={() => setActiveStandaloneTool(null)}
           pdfBytes={null}
+          initialTab={conversionInitialTab}
           onOpenConvertedPdf={async (newPdfBytes: Uint8Array, newFileName: string) => {
             setActiveStandaloneTool(null);
             const convertedFile = new globalThis.File(

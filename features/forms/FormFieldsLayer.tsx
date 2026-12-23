@@ -6,26 +6,29 @@ import type { FormFieldItem } from "./formTypes";
 interface FormFieldsLayerProps {
   fields: FormFieldItem[];
   pageIndex: number;
+  zoom?: number;
   onFieldValueChange: (id: string, value: string | boolean) => void;
 }
 
 export function FormFieldsLayer({
   fields,
   pageIndex,
+  zoom = 1,
   onFieldValueChange
 }: FormFieldsLayerProps) {
   const pageFields = fields.filter((f) => f.page === pageIndex);
   if (pageFields.length === 0) return null;
 
   return (
-    <div className="absolute inset-0 pointer-events-none z-10">
+    <div className="absolute inset-0 pointer-events-none z-40">
       {pageFields.map((f) => {
         const style: React.CSSProperties = {
           position: "absolute",
-          left: `${f.x}px`,
-          top: `${f.y}px`,
-          width: `${f.w}px`,
-          height: `${f.h}px`,
+          left: `${f.x * zoom}px`,
+          top: `${f.y * zoom}px`,
+          width: `${f.w * zoom}px`,
+          height: `${f.h * zoom}px`,
+          fontSize: `${Math.max(10, Math.round(12 * zoom))}px`,
           pointerEvents: "auto"
         };
 

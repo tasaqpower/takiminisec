@@ -407,10 +407,11 @@ export function WatermarkRemovalModal({
 
       let hitItem: EditableText | null = null;
       for (const item of pageTextItems) {
+        // editablePageText already returns top-left viewport coordinates — do NOT invert Y!
         const itemCanvasX = item.x * scaleX;
-        const itemCanvasY = previewCanvasRef.current.height - (item.y + item.h) * scaleY;
+        const itemCanvasY = item.y * scaleY;
         const itemCanvasW = item.w * scaleX;
-        const itemCanvasH = item.h * scaleY;
+        const itemCanvasH = Math.max(item.h, item.size * 1.15) * scaleY;
 
         if (
           x >= itemCanvasX - 4 &&
@@ -479,10 +480,11 @@ export function WatermarkRemovalModal({
 
       let hitItem: EditableText | null = null;
       for (const item of pageTextItems) {
+        // editablePageText already returns top-left viewport coordinates — do NOT invert Y!
         const itemCanvasX = item.x * scaleX;
-        const itemCanvasY = previewCanvasRef.current.height - (item.y + item.h) * scaleY;
+        const itemCanvasY = item.y * scaleY;
         const itemCanvasW = item.w * scaleX;
-        const itemCanvasH = item.h * scaleY;
+        const itemCanvasH = Math.max(item.h, item.size * 1.15) * scaleY;
 
         if (
           x >= itemCanvasX - 4 &&

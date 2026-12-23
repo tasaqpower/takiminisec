@@ -1,17 +1,51 @@
 import {
   PDFDocument,
   PDFName,
+  PDFArray,
+  PDFDict,
   PDFString,
   PDFHexString,
   PDFNumber,
   rgb,
 } from 'pdf-lib';
 import forge from 'node-forge';
+import { embedUnicodeFontSet, pdfUnicodeString, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import type {
   DigitalCertificateInfo,
   SignPdfOptions,
   SignatureVerificationResult,
 } from './signatureTypes';
+
+/** Pure Uint8Array <-> binary string helpers (100% browser-safe, zero Node Buffer dependency) */
+function bytesToBinaryString(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let out = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    out += String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK, bytes.length)));
+  }
+  return out;
+}
+
+function binaryStringToBytes(str: string): Uint8Array {
+  const arr = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) {
+    arr[i] = str.charCodeAt(i) & 0xff;
+  }
+  return arr;
+}
+
+function writeAsciiAt(target: Uint8Array, ascii: string, offset: number): void {
+  for (let i = 0; i < ascii.length; i++) {
+    target[offset + i] = ascii.charCodeAt(i) & 0xff;
+  }
+}
+
+function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
 
 /**
  * Generates a cryptographically secure random password using crypto.getRandomValues
@@ -65,15 +99,13 @@ export function generateSelfSignedCertificate(options: {
   // Self-sign with SHA-256
   cert.sign(keys.privateKey, forge.md.sha256.create());
 
-  // Generate strong random password if not supplied
   const password = options.password || generateSecurePassword(16);
 
-  // Package to PKCS#12
   const p12Asn1 = forge.pkcs12.toPkcs12Asn1(keys.privateKey, cert, password, {
     algorithm: '3des',
   });
   const p12Der = forge.asn1.toDer(p12Asn1).getBytes();
-  const p12Bytes = new Uint8Array(Buffer.from(p12Der, 'binary'));
+  const p12Bytes = binaryStringToBytes(p12Der);
 
   return { cert, key: keys.privateKey, p12Bytes, password };
 }
@@ -85,7 +117,7 @@ export function parseP12Certificate(
   p12Bytes: Uint8Array,
   password: string = ''
 ): { cert: forge.pki.Certificate; key: forge.pki.rsa.PrivateKey; certInfo: DigitalCertificateInfo } {
-  const der = Buffer.from(p12Bytes).toString('binary');
+  const der = bytesToBinaryString(p12Bytes);
   const p12Asn1 = forge.asn1.fromDer(der);
   const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, password);
 
@@ -109,16 +141,16 @@ export function parseP12Certificate(
   const rawIssuer = cert.issuer.getField('CN')?.value || rawCN;
 
   let commonName = String(rawCN);
-  try { commonName = forge.util.decodeUtf8(commonName); } catch (_) {}
+  try { commonName = forge.util.decodeUtf8(commonName); } catch {}
 
   let organization = rawOrg ? String(rawOrg) : '';
-  try { organization = forge.util.decodeUtf8(organization); } catch (_) {}
+  try { organization = forge.util.decodeUtf8(organization); } catch {}
 
   let country = rawCountry ? String(rawCountry) : '';
-  try { country = forge.util.decodeUtf8(country); } catch (_) {}
+  try { country = forge.util.decodeUtf8(country); } catch {}
 
   let issuer = String(rawIssuer);
-  try { issuer = forge.util.decodeUtf8(issuer); } catch (_) {}
+  try { issuer = forge.util.decodeUtf8(issuer); } catch {}
 
   const certInfo: DigitalCertificateInfo = {
     commonName,
@@ -135,6 +167,7 @@ export function parseP12Certificate(
 
 /**
  * Sign a PDF document using detached CMS / PKCS#7 (ISO 32000-1 Adobe.PPKLite)
+ * 100% browser-safe and full Unicode/Turkish visual stamp support.
  */
 export async function signPdf(
   pdfBytes: Uint8Array,
@@ -158,16 +191,16 @@ export async function signPdf(
     throw new Error('İmzalama için PKCS#12 sertifikası veya imzalayan bilgisi gereklidir.');
   }
 
-  const doc = await PDFDocument.load(pdfBytes);
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const now = new Date();
 
-  // Draw visual widget if requested
+  // Draw visual signature box with native Unicode TTF font (Turkish-safe!)
   if (options.visual?.showVisual) {
+    const fonts = await embedUnicodeFontSet(doc, true);
     const pIdx = Math.min(Math.max(0, options.visual.pageIndex || 0), doc.getPageCount() - 1);
     const page = doc.getPage(pIdx);
     const { x, y, width, height } = options.visual;
 
-    // Visual signature stamp box
     page.drawRectangle({
       x,
       y,
@@ -178,40 +211,44 @@ export async function signPdf(
       color: rgb(0.96, 0.98, 1.0),
     });
 
-    page.drawText('DİJİTAL İMZA İLE TASDİKLENMİŞTİR', {
+    page.drawText(safePdfDrawText('DİJİTAL İMZA İLE TASDİKLENMİŞTİR', fonts.isUnicode), {
       x: x + 12,
       y: y + height - 20,
-      size: 10,
+      size: 9.5,
+      font: fonts.bold,
       color: rgb(0.1, 0.3, 0.7),
     });
 
-    page.drawText(`İmzalayan: ${signerName}`, {
+    page.drawText(safePdfDrawText(`İmzalayan: ${signerName}`, fonts.isUnicode), {
       x: x + 12,
       y: y + height - 36,
       size: 9,
+      font: fonts.regular,
       color: rgb(0.15, 0.15, 0.15),
     });
 
     if (options.reason) {
-      page.drawText(`Sebep: ${options.reason}`, {
+      page.drawText(safePdfDrawText(`Sebep: ${options.reason}`, fonts.isUnicode), {
         x: x + 12,
         y: y + height - 50,
         size: 8,
+        font: fonts.regular,
         color: rgb(0.35, 0.35, 0.35),
       });
     }
 
     const dateStr = now.toLocaleDateString('tr-TR') + ' ' + now.toLocaleTimeString('tr-TR');
-    page.drawText(`Tarih: ${dateStr} (ISO 32000)`, {
+    page.drawText(safePdfDrawText(`Tarih: ${dateStr} (ISO 32000)`, fonts.isUnicode), {
       x: x + 12,
       y: y + 10,
       size: 8,
+      font: fonts.regular,
       color: rgb(0.45, 0.45, 0.45),
     });
   }
 
-  // Signature Dictionary Placeholder
-  const placeholderHexLen = 4096;
+  // Signature Dictionary Placeholder (8192 hex chars = 4 KB capacity for larger cert chains)
+  const placeholderHexLen = 8192;
   const placeholderHex = '0'.repeat(placeholderHexLen);
 
   const brArr = doc.context.obj([
@@ -227,44 +264,53 @@ export async function signPdf(
     Subtype: 'adbe.pkcs7.detached',
     ByteRange: brArr,
     Contents: PDFHexString.of(placeholderHex),
-    Reason: PDFString.of(options.reason || 'Doküman Aslı Tasdiki'),
+    Reason: pdfUnicodeString(options.reason || 'Doküman Aslı Tasdiki'),
     M: PDFString.of(`D:${now.toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z`),
-    Name: PDFString.of(signerName),
-    Location: PDFString.of(options.location || 'Türkiye'),
+    Name: pdfUnicodeString(signerName),
+    Location: pdfUnicodeString(options.location || 'Türkiye'),
   });
 
   const sigDictRef = doc.context.register(sigDict);
 
-  // Set in catalog AcroForm
-  const acroForm = doc.context.obj({
-    Fields: [sigDictRef],
-    SigFlags: 3,
-  });
-  doc.catalog.set(PDFName.of('AcroForm'), doc.context.register(acroForm));
+  // Preserve existing AcroForm fields when attaching digital signature
+  const existingAcroForm = doc.catalog.lookupMaybe(PDFName.of('AcroForm'), PDFDict);
+  if (existingAcroForm) {
+    const existingFields = existingAcroForm.lookupMaybe(PDFName.of('Fields'), PDFArray);
+    if (existingFields) {
+      existingFields.push(sigDictRef);
+    } else {
+      existingAcroForm.set(PDFName.of('Fields'), doc.context.obj([sigDictRef]));
+    }
+    existingAcroForm.set(PDFName.of('SigFlags'), PDFNumber.of(3));
+  } else {
+    const acroForm = doc.context.obj({
+      Fields: [sigDictRef],
+      SigFlags: 3,
+    });
+    doc.catalog.set(PDFName.of('AcroForm'), doc.context.register(acroForm));
+  }
 
-  // Save PDF without object streams to ensure readable dictionary offsets
+  // Save PDF without object streams so dictionary byte offsets are deterministic
   const savedPdfBytes = await doc.save({ useObjectStreams: false });
-  const pdfBuffer = Buffer.from(savedPdfBytes);
-  const pdfString = pdfBuffer.toString('latin1');
+  const pdfBuffer = new Uint8Array(savedPdfBytes);
+  const pdfString = bytesToBinaryString(pdfBuffer);
 
-  // Locate /Contents <
-  const contentsMarker = '/Contents <';
-  const cIndex = pdfString.indexOf(contentsMarker);
-  if (cIndex === -1) throw new Error('/Contents marker not found in PDF bytes');
+  // Locate the placeholder /Contents <0000...>
+  const placeholderMarker = `/Contents <${placeholderHex.slice(0, 64)}`;
+  const cIndex = pdfString.lastIndexOf(placeholderMarker);
+  if (cIndex === -1) throw new Error('/Contents placeholder not found in PDF bytes');
 
-  const hexStartIndex = cIndex + contentsMarker.length;
+  const hexStartIndex = cIndex + '/Contents <'.length;
   const hexEndIndex = hexStartIndex + placeholderHexLen;
   if (pdfString[hexEndIndex] !== '>') {
     throw new Error('Hex placeholder end marker not found');
   }
 
-  // Calculate exact byte ranges
   const part1Start = 0;
-  const part1Len = hexStartIndex - 1; // up to and including '<'
+  const part1Len = hexStartIndex - 1; // up to '<'
   const part2Start = hexEndIndex + 1; // right after '>'
-  const part2Len = savedPdfBytes.length - part2Start;
+  const part2Len = pdfBuffer.length - part2Start;
 
-  // Format replacement ByteRange array string
   const n0 = String(part1Start).padStart(10, '0');
   const n1 = String(part1Len).padStart(10, '0');
   const n2 = String(part2Start).padStart(10, '0');
@@ -273,19 +319,17 @@ export async function signPdf(
   const oldRangePattern = '[ 1000000000 2000000000 3000000000 4000000000 ]';
   const newRange = `[ ${n0} ${n1} ${n2} ${n3} ]`;
 
-  const brIndex = pdfString.indexOf(oldRangePattern);
+  const brIndex = pdfString.lastIndexOf(oldRangePattern);
   if (brIndex === -1) throw new Error('ByteRange placeholder pattern not found');
 
-  pdfBuffer.write(newRange, brIndex, 'latin1');
+  writeAsciiAt(pdfBuffer, newRange, brIndex);
 
-  // Extract signed data chunks
   const chunk1 = pdfBuffer.subarray(part1Start, part1Start + part1Len);
   const chunk2 = pdfBuffer.subarray(part2Start, part2Start + part2Len);
-  const dataToSign = Buffer.concat([chunk1, chunk2]);
+  const dataToSign = concatUint8(chunk1, chunk2);
 
-  // Create PKCS#7 detached signature
   const p7 = forge.pkcs7.createSignedData();
-  p7.content = forge.util.createBuffer(dataToSign.toString('binary'), 'raw');
+  p7.content = forge.util.createBuffer(bytesToBinaryString(dataToSign), 'raw');
   p7.addCertificate(cert);
   p7.addSigner({
     key,
@@ -301,25 +345,23 @@ export async function signPdf(
     throw new Error(`İmza boyutu (${hexSig.length}) ayrılan alanı (${placeholderHexLen}) aştı.`);
   }
 
-  // Pad signature with zeros to fill placeholder
   const paddedHexSig = hexSig.padEnd(placeholderHexLen, '0');
-  pdfBuffer.write(paddedHexSig, hexStartIndex, 'latin1');
+  writeAsciiAt(pdfBuffer, paddedHexSig, hexStartIndex);
 
-  return new Uint8Array(pdfBuffer);
+  return pdfBuffer;
 }
 
 /**
- * Verify signatures in a PDF document
+ * Verify cryptographic PKCS#7 signatures in a PDF document (100% browser-safe)
  */
 export async function verifyPdfSignatures(
   pdfBytes: Uint8Array
 ): Promise<SignatureVerificationResult[]> {
-  const pdfBuffer = Buffer.from(pdfBytes);
-  const pdfString = pdfBuffer.toString('latin1');
+  const pdfBuffer = new Uint8Array(pdfBytes);
+  const pdfString = bytesToBinaryString(pdfBuffer);
 
   const results: SignatureVerificationResult[] = [];
 
-  // Match /ByteRange [ ... ]
   const brRegex = /\/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g;
   let match: RegExpExecArray | null;
 
@@ -330,7 +372,6 @@ export async function verifyPdfSignatures(
     const b3 = parseInt(match[4], 10);
 
     try {
-      // Check byte range boundaries
       if (b0 !== 0 || b1 <= 0 || b2 <= b1 || b3 <= 0 || b2 + b3 > pdfBuffer.length) {
         results.push({
           isSigned: true,
@@ -341,12 +382,10 @@ export async function verifyPdfSignatures(
         continue;
       }
 
-      // Extract chunks
       const chunk1 = pdfBuffer.subarray(b0, b0 + b1);
       const chunk2 = pdfBuffer.subarray(b2, b2 + b3);
-      const signedData = Buffer.concat([chunk1, chunk2]);
+      const signedData = concatUint8(chunk1, chunk2);
 
-      // Extract signature hex between b1 and b2
       const sigSection = pdfString.slice(b1, b2);
       const hexMatch = sigSection.match(/<([0-9A-Fa-f]+)>/);
       if (!hexMatch) {
@@ -362,7 +401,6 @@ export async function verifyPdfSignatures(
       const rawHex = hexMatch[1];
       const derBytes = forge.util.hexToBytes(rawHex);
 
-      // Parse ASN.1 PKCS#7 with non-strict parsing for padded zeros
       const p7Asn1 = (forge.asn1.fromDer as any)(derBytes, { parseAllBytes: false });
       const p7 = forge.pkcs7.messageFromAsn1(p7Asn1) as any;
 
@@ -377,22 +415,24 @@ export async function verifyPdfSignatures(
       }
 
       const cert = p7.certificates[0];
-      const cn = cert.subject.getField('CN')?.value || 'Bilinmeyen İmzalayan';
-      const org = cert.subject.getField('O')?.value || '';
-      const issuer = cert.issuer.getField('CN')?.value || cn;
+      let cn = String(cert.subject.getField('CN')?.value || 'Bilinmeyen İmzalayan');
+      try { cn = forge.util.decodeUtf8(cn); } catch {}
+      let org = String(cert.subject.getField('O')?.value || '');
+      try { org = forge.util.decodeUtf8(org); } catch {}
+      let issuer = String(cert.issuer.getField('CN')?.value || cn);
+      try { issuer = forge.util.decodeUtf8(issuer); } catch {}
 
       const certInfo: DigitalCertificateInfo = {
-        commonName: String(cn),
-        organization: org ? String(org) : undefined,
+        commonName: cn,
+        organization: org || undefined,
         validFrom: cert.validity.notBefore.toISOString(),
         validTo: cert.validity.notAfter.toISOString(),
         serialNumber: cert.serialNumber,
-        issuer: String(issuer),
+        issuer,
       };
 
-      // Compute digest of signed data
       const md = forge.md.sha256.create();
-      md.update(signedData.toString('binary'), 'raw');
+      md.update(bytesToBinaryString(signedData), 'raw');
 
       let isValid = false;
       let isTampered = true;
@@ -400,25 +440,43 @@ export async function verifyPdfSignatures(
       try {
         isValid = cert.publicKey.verify(md.digest().bytes(), p7.rawCapture.signature);
         isTampered = !isValid;
-      } catch (_vErr) {
+      } catch {
         isValid = false;
         isTampered = true;
       }
 
-      // Extract Name / Reason / Location from surrounding dict
-      const nameMatch = sigSection.match(/\/Name\s*\(([^)]+)\)/);
-      const reasonMatch = sigSection.match(/\/Reason\s*\(([^)]+)\)/);
-      const locMatch = sigSection.match(/\/Location\s*\(([^)]+)\)/);
-      const mMatch = sigSection.match(/\/M\s*\(([^)]+)\)/);
+      // Inspect surrounding signature dictionary window (before b1 and after b2)
+      const dictWindow =
+        pdfString.slice(Math.max(0, b1 - 600), b1) +
+        ' ' +
+        pdfString.slice(b2, Math.min(pdfString.length, b2 + 600));
+
+      const decodeSigField = (win: string, key: string): string | undefined => {
+        const hexRe = new RegExp(`\\/${key}\\s*<([0-9A-Fa-f]+)>`);
+        const hm = win.match(hexRe);
+        if (hm) {
+          try {
+            return PDFHexString.of(hm[1]).decodeText();
+          } catch {}
+        }
+        const litRe = new RegExp(`\\/${key}\\s*\\(([^)]+)\\)`);
+        const lm = win.match(litRe);
+        return lm ? lm[1] : undefined;
+      };
+
+      const parsedName = decodeSigField(dictWindow, 'Name');
+      const parsedReason = decodeSigField(dictWindow, 'Reason');
+      const parsedLocation = decodeSigField(dictWindow, 'Location');
+      const parsedTime = decodeSigField(dictWindow, 'M');
 
       results.push({
         isSigned: true,
         isValid,
         isTampered,
-        signerName: nameMatch ? nameMatch[1] : String(cn),
-        reason: reasonMatch ? reasonMatch[1] : undefined,
-        location: locMatch ? locMatch[1] : undefined,
-        signingTime: mMatch ? mMatch[1] : undefined,
+        signerName: parsedName || cn,
+        reason: parsedReason,
+        location: parsedLocation,
+        signingTime: parsedTime,
         certificate: certInfo,
         byteRange: [b0, b1, b2, b3],
       });

@@ -1,6 +1,7 @@
 import type { Worker } from "tesseract.js";
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import { PDFDocument, rgb } from "pdf-lib";
 import { applyImageFilters, type FilterOptions } from "./imageFilters.ts";
+import { embedUnicodeFont, safePdfDrawText } from "../../lib/pdf-unicode-font.ts";
 
 export interface OcrWord {
   text: string;
@@ -637,33 +638,15 @@ export async function performOcrOnCanvas(
 }
 
 /**
- * Creates a searchable PDF by embedding recognized text invisibly
- * over each scanned PDF page.
+ * Creates a searchable PDF by embedding recognized Unicode/Turkish text invisibly
+ * over each scanned PDF page (with proper fontkit registration!).
  */
 export async function exportSearchablePdf(
   originalPdfBytes: Uint8Array,
   ocrResults: OcrPageResult[]
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(originalPdfBytes);
-  let font: any = null;
-  try {
-    if (typeof window !== "undefined" && !(typeof process !== "undefined" && Boolean(process?.versions?.node))) {
-      const res = await fetch("/fonts/LiberationSans-Regular.ttf");
-      if (res.ok) {
-        font = await pdfDoc.embedFont(await res.arrayBuffer(), { subset: true });
-      }
-    } else {
-      const fs = await import("node:fs");
-      const path = await import("node:path");
-      const fontPath = path.resolve("public/fonts/LiberationSans-Regular.ttf");
-      if (fs.existsSync(fontPath)) {
-        font = await pdfDoc.embedFont(fs.readFileSync(fontPath), { subset: true });
-      }
-    }
-  } catch {}
-  if (!font) {
-    font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  }
+  const pdfDoc = await PDFDocument.load(originalPdfBytes, { ignoreEncryption: true });
+  const { font, isUnicode } = await embedUnicodeFont(pdfDoc, "regular", false);
   const pages = pdfDoc.getPages();
 
   for (const res of ocrResults) {
@@ -678,22 +661,22 @@ export async function exportSearchablePdf(
     for (const line of res.lines) {
       for (const word of line.words) {
         const textX = word.bbox.x * scaleX;
-        // PDF coordinate origin is bottom-left
-        const textY = pageHeight - (word.bbox.y * scaleY) - (word.bbox.height * scaleY);
+        const textY = pageHeight - word.bbox.y * scaleY - word.bbox.height * scaleY;
         const fontSize = Math.max(5, word.bbox.height * scaleY * 0.85);
+        const safeWord = safePdfDrawText(word.text, isUnicode);
+        if (!safeWord.trim()) continue;
 
         try {
-          // Render invisible selectable text over scanned image
-          page.drawText(word.text, {
+          page.drawText(safeWord, {
             x: textX,
             y: textY,
             size: fontSize,
             font,
             color: rgb(0, 0, 0),
-            opacity: 0 // Invisible layer for native PDF text selection & search!
+            opacity: 0,
           });
         } catch {
-          // Continue if any non-standard character fails standard font encoding
+          // Skip unencodable control glyphs
         }
       }
     }
@@ -703,7 +686,7 @@ export async function exportSearchablePdf(
 }
 
 /**
- * Exports OCR results to a Word document (.docx)
+ * Exports OCR results to a Word document (.docx) safely in both Browser and Node.js
  */
 export async function exportDocxFromOcr(ocrResults: OcrPageResult[]): Promise<Blob> {
   const { Document, Packer, Paragraph, TextRun } = await import("docx");
@@ -717,10 +700,10 @@ export async function exportDocxFromOcr(ocrResults: OcrPageResult[]): Promise<Bl
             text: `--- Sayfa ${res.pageNumber} ---`,
             bold: true,
             size: 24,
-            color: "4F46E5"
-          })
+            color: "4F46E5",
+          }),
         ],
-        spacing: { before: 200, after: 120 }
+        spacing: { before: 200, after: 120 },
       })
     );
 
@@ -730,10 +713,10 @@ export async function exportDocxFromOcr(ocrResults: OcrPageResult[]): Promise<Bl
           children: [
             new TextRun({
               text: line.text,
-              size: 22
-            })
+              size: 22,
+            }),
           ],
-          spacing: { after: 80 }
+          spacing: { after: 80 },
         })
       );
     }
@@ -743,14 +726,17 @@ export async function exportDocxFromOcr(ocrResults: OcrPageResult[]): Promise<Bl
     sections: [
       {
         properties: {},
-        children: paragraphs
-      }
-    ]
+        children: paragraphs,
+      },
+    ],
   });
 
+  if (typeof window !== "undefined") {
+    return await Packer.toBlob(doc);
+  }
   const buffer = await Packer.toBuffer(doc);
   return new Blob([new Uint8Array(buffer)], {
-    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   });
 }
 

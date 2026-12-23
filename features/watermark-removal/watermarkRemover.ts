@@ -1,6 +1,6 @@
 import { removePdfText, removePdfTextObjects, removePdfRasterWatermarks, removePdfImages, editablePageText, extractPdfImageBitmap, computeImageContentHash, type TextRemoval, type ImageRemoval } from "../../lib/pdf-text.ts";
 import { loadPdf } from "../../lib/documents.ts";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, PDFName, rgb } from "pdf-lib";
 import { normalizeTurkish, reconstructPageLines } from "./watermarkDetector.ts";
 import { findVisualTextBounds } from "./visualWatermarkDetector.ts";
 import type {
@@ -623,9 +623,9 @@ export async function removeWatermarks(
         const annotObj = pdfLibDoc.context.lookup(annotRef) as any;
         if (!annotObj) continue;
 
-        const subtype = annotObj.get?.("Subtype")?.toString();
-        const contents = annotObj.get?.("Contents")?.toString() || "";
-        const name = annotObj.get?.("NM")?.toString() || "";
+        const subtype = annotObj.get?.(PDFName.of("Subtype"))?.toString();
+        const contents = annotObj.get?.(PDFName.of("Contents"))?.toString() || "";
+        const name = annotObj.get?.(PDFName.of("NM"))?.toString() || "";
         const normContents = normalizeTurkish(contents).trim().toLowerCase();
         const normName = normalizeTurkish(name).trim().toLowerCase();
         const searchNorm = options.customText ? normalizeTurkish(options.customText).trim().toLowerCase() : "";

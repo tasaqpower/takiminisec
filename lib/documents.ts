@@ -7,23 +7,35 @@ import {
   decodePDFRawStream,
   degrees,
   rgb,
+  BlendMode,
   StandardFonts,
   LineCapStyle,
+  LineJoinStyle,
   pushGraphicsState,
   popGraphicsState,
   translate,
   rotateDegrees,
   scale,
   setLineWidth,
+  setLineCap,
+  setLineJoin,
   setStrokingRgbColor,
+  setFillingRgbColor,
+  setGraphicsState,
   setTextRenderingMode,
   TextRenderingMode,
+  moveTo,
+  lineTo,
+  closePath,
+  stroke,
+  fill,
 } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
 import DOMPurify from "dompurify";
 import { removePdfText, applyPdfTextReplacements, type PdfTextReplacement, removePdfImages, type TextRemoval } from "./pdf-text.ts";
 import { fontFile, normalizePdfFontKey, classifyPdfFontFamily, type PdfFont } from "./pdf-fonts.ts";
 import { sortUnifiedLayers } from "./pdf-layers.ts";
+import { parseColorToRgb, parseColorToRgbComponents } from "./pdf-unicode-font.ts";
 
 export type Mark = {
   id: string;
@@ -41,12 +53,19 @@ export type Mark = {
   font?: PdfFont;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
   angle?: number;
   sourceId?: string;
   opacity?: number;
   align?: "left" | "center" | "right";
   lineHeight?: number;
   letterSpacing?: number;
+  scaleX?: number;
+  originalWidth?: number;
+  originalX?: number;
+  originalY?: number;
+  originalSize?: number;
   customFontId?: string;
   bg?: string;
   zIndex?: number;
@@ -78,16 +97,20 @@ type ExtractedPdfFont = {
 };
 
 /**
- * Extracts embedded TrueType/OpenType (`/FontFile2`) font programs from a loaded `PDFDocument`
- * so text edits can reuse the document's exact original typeface when all glyphs are present.
+ * Extracts embedded TrueType/OpenType (`/FontFile2` & `/FontFile3` OpenType) font programs from
+ * a loaded `PDFDocument` (including fonts inside nested Form XObjects) so text edits can reuse
+ * the document's exact original typeface whenever all glyphs are present.
  */
 export function extractEmbeddedPdfFonts(pdfDoc: PDFDocument): Map<string, ExtractedPdfFont> {
   const result = new Map<string, ExtractedPdfFont>();
-  try {
-    for (const page of pdfDoc.getPages()) {
-      const res = page.node.Resources?.();
-      const fontDict = res?.lookupMaybe?.(PDFName.of("Font"), PDFDict);
-      if (!fontDict) continue;
+  const visitedRes = new Set<any>();
+
+  const scanResources = (res: PDFDict | undefined, depth = 0) => {
+    if (!res || depth > 3 || visitedRes.has(res)) return;
+    visitedRes.add(res);
+
+    const fontDict = res.lookupMaybe?.(PDFName.of("Font"), PDFDict);
+    if (fontDict) {
       for (const [, val] of fontDict.entries()) {
         try {
           const fObj = pdfDoc.context.lookupMaybe(val, PDFDict);
@@ -104,12 +127,26 @@ export function extractEmbeddedPdfFonts(pdfDoc: PDFDocument): Map<string, Extrac
           const rawName = (descBaseFont || baseFont).replace(/^\//, "");
           const key = normalizePdfFontKey(rawName);
           if (!key || !fdObj) continue;
-          const ff2Ref = fdObj.get(PDFName.of("FontFile2"));
-          if (!ff2Ref) continue;
-          const ff2Stream = pdfDoc.context.lookup(ff2Ref);
-          if (!(ff2Stream instanceof PDFStream)) continue;
-          const decoded = decodePDFRawStream(ff2Stream as any).decode();
+
+          let fontRef = fdObj.get(PDFName.of("FontFile2"));
+          let isFontFile3 = false;
+          if (!fontRef) {
+            fontRef = fdObj.get(PDFName.of("FontFile3"));
+            isFontFile3 = Boolean(fontRef);
+          }
+          if (!fontRef) continue;
+          const ffStream = pdfDoc.context.lookup(fontRef);
+          if (!(ffStream instanceof PDFStream)) continue;
+          const decoded = decodePDFRawStream(ffStream as any).decode();
           if (!decoded || decoded.length < 256) continue;
+          // For FontFile3, accept only valid SFNT/OpenType containers (`OTTO`, `\x00\x01\x00\x00`, `true`)
+          if (isFontFile3) {
+            const isOt =
+              (decoded[0] === 0x4f && decoded[1] === 0x54 && decoded[2] === 0x54 && decoded[3] === 0x4f) ||
+              (decoded[0] === 0x00 && decoded[1] === 0x01 && decoded[2] === 0x00 && decoded[3] === 0x00) ||
+              (decoded[0] === 0x74 && decoded[1] === 0x72 && decoded[2] === 0x75 && decoded[3] === 0x65);
+            if (!isOt) continue;
+          }
           const isSubset = /^[A-Z]{6}\+/.test(rawName);
           const prev = result.get(key);
           // Prefer non-subset or larger font program if the same font name appears multiple times
@@ -118,6 +155,29 @@ export function extractEmbeddedPdfFonts(pdfDoc: PDFDocument): Map<string, Extrac
           }
         } catch {}
       }
+    }
+
+    // Also inspect Form XObjects for embedded fonts (Canva/InDesign/LaTeX/Word headers)
+    const xobjDict = res.lookupMaybe?.(PDFName.of("XObject"), PDFDict);
+    if (xobjDict) {
+      for (const [, xval] of xobjDict.entries()) {
+        try {
+          const xStream = pdfDoc.context.lookup(xval);
+          if (xStream instanceof PDFStream) {
+            const sub = xStream.dict.get(PDFName.of("Subtype"))?.toString();
+            if (sub === "/Form") {
+              const formRes = xStream.dict.lookupMaybe(PDFName.of("Resources"), PDFDict);
+              if (formRes) scanResources(formRes, depth + 1);
+            }
+          }
+        } catch {}
+      }
+    }
+  };
+
+  try {
+    for (const page of pdfDoc.getPages()) {
+      scanResources(page.node.Resources?.(), 0);
     }
   } catch {}
   return result;
@@ -179,6 +239,10 @@ export function isFontCharacterSupported(
   // Embedded TrueType fonts with native Turkish/Unicode support
   const isUnicodeFont = (
     norm.includes("liberation") ||
+    norm.includes("tinos") ||
+    norm.includes("carlito") ||
+    norm.includes("caladea") ||
+    norm.includes("cousine") ||
     norm.includes("roboto") ||
     norm.includes("lora") ||
     norm.includes("couriernew")
@@ -224,8 +288,8 @@ export async function pdfRenderer() {
   const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
   if (isNode) {
     const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
-    const { pathToFileURL } = await import("node:url");
-    const path = await import("node:path");
+    const { pathToFileURL } = await import(/* @vite-ignore */ "node:url");
+    const path = await import(/* @vite-ignore */ "node:path");
     pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(
       path.resolve("node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs")
     ).href;
@@ -237,13 +301,20 @@ export async function pdfRenderer() {
   }
   return pdfjs;
 }
-export async function loadPdf(bytes:Uint8Array){
+export async function loadPdf(bytes: Uint8Array, password?: string) {
   if (typeof window !== "undefined" && import.meta.env?.DEV && process.env.NEXT_PUBLIC_ENABLE_TEST_API === "true") {
     if ((window as any).__dragTestCounters) (window as any).__dragTestCounters.loadPdfCount++;
   }
-  const p=await pdfRenderer();
+  const p = await pdfRenderer();
   const pureBytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const task=p.getDocument({data:pureBytes.slice(),cMapUrl:"/cmaps/",cMapPacked:true,standardFontDataUrl:"/standard_fonts/",wasmUrl:"/wasm/"});
+  const task = p.getDocument({
+    data: pureBytes.slice(),
+    ...(password ? { password } : {}),
+    cMapUrl: "/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "/standard_fonts/",
+    wasmUrl: "/wasm/",
+  });
   try {
     const doc = await task.promise;
     (doc as any)._sourceBytes = pureBytes;
@@ -257,10 +328,50 @@ export async function loadPdf(bytes:Uint8Array){
       return page;
     };
     return doc;
-  } catch(error) {
+  } catch (error) {
     await task.destroy();
     throw error;
   }
+}
+
+export const BLANK_PDF_PRESETS: Record<string, [number, number]> = {
+  A4: [595.28, 841.89],
+  Letter: [612, 792],
+  A3: [841.89, 1190.55],
+  A5: [419.53, 595.28],
+};
+
+/** Creates a crisp blank vector PDF document with the chosen standard paper size and orientation. */
+export async function createBlankPdf(options?: {
+  pageSize?: "A4" | "Letter" | "A3" | "A5";
+  orientation?: "portrait" | "landscape";
+  pageCount?: number;
+}): Promise<Uint8Array> {
+  const doc = await PDFDocument.create();
+  const base = BLANK_PDF_PRESETS[options?.pageSize || "A4"] || BLANK_PDF_PRESETS.A4;
+  const [w, h] = options?.orientation === "landscape" ? [base[1], base[0]] : [base[0], base[1]];
+  const count = Math.max(1, Math.min(50, options?.pageCount || 1));
+  for (let i = 0; i < count; i++) {
+    doc.addPage([w, h]);
+  }
+  doc.setCreator("Forma Belge Atölyesi");
+  doc.setProducer("Forma PDF Studio");
+  return await doc.save();
+}
+
+/** Appends or inserts a true blank page (matching existing page dimensions) directly into a PDF byte stream. */
+export async function insertBlankPageIntoPdf(
+  bytes: Uint8Array,
+  insertAtIndex?: number,
+  size?: [number, number]
+): Promise<{ bytes: Uint8Array; insertedPageIndex: number }> {
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+  const refPage = doc.getPageCount() > 0 ? doc.getPage(Math.max(0, Math.min(doc.getPageCount() - 1, (insertAtIndex ?? doc.getPageCount()) - 1))) : null;
+  const dims: [number, number] = size || (refPage ? [refPage.getSize().width, refPage.getSize().height] : [595.28, 841.89]);
+  const targetIdx = insertAtIndex !== undefined ? Math.max(0, Math.min(doc.getPageCount(), insertAtIndex)) : doc.getPageCount();
+  doc.insertPage(targetIdx, dims);
+  const outBytes = await doc.save();
+  return { bytes: outBytes, insertedPageIndex: targetIdx };
 }
 export function safeHtml(html:string){
  DOMPurify.addHook("uponSanitizeAttribute",(_node,data)=>{if(data.attrName==="src"&&!/^data:image\/(png|jpeg|jpg|gif);base64,/i.test(data.attrValue))data.keepAttr=false;if(data.attrName==="style"){const allowed=["font-weight","font-style","text-decoration","text-align","color","background-color"];data.attrValue=data.attrValue.split(";").filter(rule=>{const [key,value]=rule.split(":");return allowed.includes(key?.trim().toLowerCase())&&!!value&&/^[a-z0-9#(),.%\s-]+$/i.test(value)&&! /url|expression|var/i.test(value)}).join(";")}});
@@ -270,7 +381,9 @@ export function download(data:Blob|Uint8Array,name:string,type="application/pdf"
 export function stem(name:string){return name.replace(/\.[^.]+$/,"")||"belge"}
 export async function imagePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const bytes=await file.arrayBuffer();const image=/\.png$/i.test(file.name)?await out.embedPng(bytes):await out.embedJpg(bytes);const page=out.addPage([595.28,841.89]);const scale=Math.min(515/image.width,762/image.height);const w=image.width*scale,h=image.height*scale;page.drawImage(image,{x:(595.28-w)/2,y:(841.89-h)/2,width:w,height:h})}return out.save()}
 export async function mergePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const doc=await PDFDocument.load(await file.arrayBuffer());for(const page of await out.copyPages(doc,doc.getPageIndices()))out.addPage(page)}return out.save()}
-function col(hex:string){const n=parseInt(hex.replace("#",""),16);return rgb(((n>>16)&255)/255,((n>>8)&255)/255,(n&255)/255)}
+function col(hex: string) {
+  return parseColorToRgb(hex, { r: 0, g: 0, b: 0 });
+}
 export async function exportPdf(
   bytes: Uint8Array,
   pages: PageItem[],
@@ -283,12 +396,27 @@ export async function exportPdf(
   const pageRemovals = removals.filter(r=>!r.id.startsWith("ocr-")&&pages.some(p=>p.index===r.page));
   const replacements: PdfTextReplacement[] = [];
   for (const m of visibleMarksInput) {
+    const wasMoved =
+      (typeof m.originalX === "number" && Math.abs(m.x - m.originalX) > 0.75) ||
+      (typeof m.originalY === "number" && Math.abs(m.y - m.originalY) > 0.75);
+    const wasResized =
+      typeof m.originalSize === "number" && Math.abs(m.size - m.originalSize) > 0.25;
+    const hasCustomStyling = Boolean(
+      m.customFontId ||
+      m.underline ||
+      m.strikethrough ||
+      (typeof m.opacity === "number" && m.opacity < 0.99) ||
+      (m.align && m.align !== "left") ||
+      (typeof m.scaleX === "number" && Math.abs(m.scaleX - 1) >= 0.015) ||
+      (m.letterSpacing && Math.abs(m.letterSpacing) >= 0.01) ||
+      (m.lineHeight && Math.abs(m.lineHeight - 1.25) >= 0.01)
+    );
     if (
       m.kind === "text" &&
       m.sourceId &&
-      !m.customFontId &&
-      (!m.letterSpacing || Math.abs(m.letterSpacing) < 0.01) &&
-      (!m.lineHeight || Math.abs(m.lineHeight - 1.25) < 0.01)
+      !wasMoved &&
+      !wasResized &&
+      !hasCustomStyling
     ) {
       const rem = pageRemovals.find(r => r.id === m.sourceId && r.page === m.page);
       if (rem && Array.isArray(rem.quad) && rem.quad.length === 8 && rem.quad.every(Number.isFinite)) {
@@ -388,8 +516,8 @@ export async function exportPdf(
        const origKey = normalizePdfFontKey(origStr);
        const candidate = embeddedOrigFontStreams.get(origKey);
        if (candidate) {
-         // Prefer our complete static TTFs when the PDF only embedded a subset of the exact same bundled font
-         const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|roboto|couriernew)/.test(origKey);
+         // Prefer our complete static TTFs when the PDF only embedded a subset of the exact same bundled open-source font
+         const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|tinos|carlito|caladea|cousine|roboto|couriernew)/.test(origKey);
          if (!isBundledEquiv) {
            let cached = embeddedOrigFontCache.get(candidate.key);
            if (cached === undefined) {
@@ -409,8 +537,7 @@ export async function exportPdf(
      }
 
      const isCourier = Boolean(
-       (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "courier") ||
-       (m.font === "courier" && (m.fontOverridden || !origStr))
+       (!m.fontOverridden && origStr && /^courier(?:[- ]?(?:bold|oblique|boldoblique))?$/i.test(origStr.replace(/^\//, "").replace(/^[A-Z]{6}\+/, "")))
      );
      if (isCourier && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
@@ -424,8 +551,7 @@ export async function exportPdf(
      }
 
      const isTimes = Boolean(
-       (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "serif") ||
-       (m.font === "serif" && m.fontOverridden)
+       (!m.fontOverridden && origStr && /^times(?:[- ]?(?:roman|bold|italic|bolditalic))?$/i.test(origStr.replace(/^\//, "").replace(/^[A-Z]{6}\+/, "")))
      );
      if (isTimes && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
@@ -439,7 +565,7 @@ export async function exportPdf(
      }
      const isLiberation = Boolean(!m.fontOverridden && origStr.toLowerCase().includes("liberation"));
      const isHelvetica = !isLiberation && Boolean(
-       (!m.fontOverridden && /helvetica/i.test(origStr))
+       (!m.fontOverridden && /^helvetica(?:[- ]?(?:bold|oblique|boldoblique))?$/i.test(origStr.replace(/^\//, "").replace(/^[A-Z]{6}\+/, "")))
      );
      if (isHelvetica && canEncodeWinAnsi(textVal)) {
        const stdName = isBold
@@ -455,8 +581,8 @@ export async function exportPdf(
      if(!fonts.has(file)){
        let fontBuffer: ArrayBuffer | Uint8Array;
        if (typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node))) {
-         const fs = await import("node:fs");
-         const path = await import("node:path");
+         const fs = await import(/* @vite-ignore */ "node:fs");
+         const path = await import(/* @vite-ignore */ "node:path");
          fontBuffer = fs.readFileSync(path.resolve("public/fonts", file));
        } else {
          const response=await fetch('/fonts/'+file);
@@ -564,16 +690,11 @@ export async function exportPdf(
          embeddedFontSupportsText(cachedOrigFont, textVal, origCandidate.isSubset)
        );
 
-       const isCourier = Boolean(
-         (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "courier") ||
-         (m.font === "courier" && (m.fontOverridden || !origStr))
-       );
-       const isTimes = Boolean(
-         (!m.fontOverridden && origStr && classifyPdfFontFamily(origStr) === "serif") ||
-         (m.font === "serif" && m.fontOverridden)
-       );
+       const cleanOrigNoPrefix = origStr.replace(/^\//, "").replace(/^[A-Z]{6}\+/, "");
+       const isCourier = Boolean(!m.fontOverridden && /^courier(?:[- ]?(?:bold|oblique|boldoblique))?$/i.test(cleanOrigNoPrefix));
+       const isTimes = Boolean(!m.fontOverridden && /^times(?:[- ]?(?:roman|bold|italic|bolditalic))?$/i.test(cleanOrigNoPrefix));
        const isLiberation = Boolean(!m.fontOverridden && origStr.toLowerCase().includes("liberation"));
-       const isHelv = !isLiberation && Boolean(!m.fontOverridden && /helvetica/i.test(origStr));
+       const isHelv = !isLiberation && Boolean(!m.fontOverridden && /^helvetica(?:[- ]?(?:bold|oblique|boldoblique))?$/i.test(cleanOrigNoPrefix));
 
        const isTimesAllowed = isTimes && canEncodeWinAnsi(textVal);
        const isCourierAllowed = isCourier && canEncodeWinAnsi(textVal);
@@ -582,27 +703,30 @@ export async function exportPdf(
        let fontObj: Awaited<ReturnType<typeof out.embedFont>>;
        let needsObliqueItalic = false;
        let needsSyntheticBold = false;
+       let usedExactOriginalFont = false;
        if (m.customFontId && fonts.has("CUSTOM_" + m.customFontId)) {
          fontObj = fonts.get("CUSTOM_" + m.customFontId)!;
          if (isItalic) needsObliqueItalic = true;
          if (isBold) needsSyntheticBold = true;
        } else if (useOrigFont && origCandidate) {
          fontObj = fonts.get("ORIG_" + origCandidate.key)!;
+         usedExactOriginalFont = true;
        } else if (isCourierAllowed && fonts.has("Courier_" + stdCourierName)) {
          fontObj = fonts.get("Courier_" + stdCourierName)!;
+         usedExactOriginalFont = true;
        } else if (isTimesAllowed && fonts.has("Times_" + stdTimesName)) {
          fontObj = fonts.get("Times_" + stdTimesName)!;
+         usedExactOriginalFont = true;
        } else if (isHelvAllowed && fonts.has("Helvetica_" + stdHelvName)) {
          fontObj = fonts.get("Helvetica_" + stdHelvName)!;
+         usedExactOriginalFont = true;
        } else {
          const file = fontFile(effectiveFontCat, isBold, isItalic);
          fontObj = fonts.get(file)!;
-         // CourierNew and Lora lack separate Italic/Bold TTF files in /fonts: simulate cleanly
-         if (isItalic && (effectiveFontCat === "courier" || effectiveFontCat === "serif")) {
-           needsObliqueItalic = true;
-         }
-         if (isBold && effectiveFontCat === "serif") {
-           needsSyntheticBold = true;
+         // Only Lora ("serif") lacks separate Bold/Italic TTFs; Tinos, Carlito, Caladea, Cousine, LiberationSans all have native 4-style TTFs!
+         if (effectiveFontCat === "serif") {
+           if (isItalic) needsObliqueItalic = true;
+           if (isBold) needsSyntheticBold = true;
          }
        }
        const fontSizePdf = m.size / unit;
@@ -612,42 +736,76 @@ export async function exportPdf(
        const lineH = m.size * lineMult;
        const letterSp = (typeof m.letterSpacing === "number" && Number.isFinite(m.letterSpacing)) ? m.letterSpacing : 0;
 
+       // Adobe-grade automatic horizontal scale (Tz) calibration:
+       // Preserves original PDF horizontal scaling (scaleX) AND matches fallback glyph advance widths
+       // to the original PDF's real rendered width so replaced words never look wider or narrower!
+       let effectiveScaleX = typeof m.scaleX === "number" && Number.isFinite(m.scaleX) && m.scaleX > 0.4 && m.scaleX < 2.2
+         ? m.scaleX
+         : 1;
+       if (!usedExactOriginalFont && !m.fontOverridden && m.originalText && m.originalWidth && m.originalWidth > 4) {
+         try {
+           const origClean = m.originalText.trim();
+           if (origClean.length >= 2) {
+             const origRefSizePdf = (m.originalSize || m.size) / unit;
+             const fallbackOrigW = fontObj.widthOfTextAtSize(origClean, origRefSizePdf) * unit;
+             if (fallbackOrigW > 2) {
+               const expectedUnscaledOrigW = m.originalWidth / effectiveScaleX;
+               const ratio = expectedUnscaledOrigW / fallbackOrigW;
+               if (Number.isFinite(ratio) && ratio > 0.75 && ratio < 1.35) {
+                 const clampedRatio = Math.max(0.86, Math.min(1.16, ratio));
+                 if (Math.abs(clampedRatio - 1) >= 0.015) {
+                   effectiveScaleX *= clampedRatio;
+                 }
+               }
+             }
+           }
+         } catch {}
+       }
+       const applyHorizontalScale = Math.abs(effectiveScaleX - 1) >= 0.015;
+
        const measureLineWidth = (lineStr: string): number => {
          const chars = Array.from(lineStr);
          try {
-           const baseW = fontObj.widthOfTextAtSize(lineStr || " ", fontSizePdf) * unit;
+           const baseW = fontObj.widthOfTextAtSize(lineStr || " ", fontSizePdf) * unit * effectiveScaleX;
            return baseW + Math.max(0, chars.length - 1) * letterSp;
          } catch {
-           return (chars.length || 1) * m.size * 0.55 + Math.max(0, chars.length - 1) * letterSp;
+           return (chars.length || 1) * m.size * 0.55 * effectiveScaleX + Math.max(0, chars.length - 1) * letterSp;
          }
        };
 
        const drawTextRun = (str: string, lx: number, ly: number) => {
          const [px, py] = point(lx, ly);
+         const rotDeg = originalRotation - (m.angle || 0);
+         const drawAtOrigin = applyHorizontalScale;
          const drawOpts: any = {
-           x: px,
-           y: py,
+           x: drawAtOrigin ? 0 : px,
+           y: drawAtOrigin ? 0 : py,
            size: fontSizePdf,
            font: fontObj,
            color: col(m.color),
            opacity: m.opacity ?? 1,
-           rotate: degrees(originalRotation - (m.angle || 0)),
+           rotate: drawAtOrigin ? degrees(0) : degrees(rotDeg),
            lineHeight: lineH / unit,
          };
          if (needsObliqueItalic) {
            drawOpts.ySkew = degrees(12);
          }
-         if (needsSyntheticBold) {
-           const nCol = parseInt((m.color || "#000000").replace("#", ""), 16);
-           const cr = ((nCol >> 16) & 255) / 255;
-           const cg = ((nCol >> 8) & 255) / 255;
-           const cb = (nCol & 255) / 255;
-           page.pushOperators(
-             pushGraphicsState(),
-             setTextRenderingMode(TextRenderingMode.FillAndOutline),
-             setLineWidth(Math.max(0.2, fontSizePdf * 0.032)),
-             setStrokingRgbColor(cr, cg, cb)
-           );
+         if (drawAtOrigin || needsSyntheticBold) {
+           const ops: any[] = [pushGraphicsState()];
+           if (drawAtOrigin) {
+             ops.push(translate(px, py));
+             if (Math.abs(rotDeg) > 0.01) ops.push(rotateDegrees(rotDeg));
+             ops.push(scale(effectiveScaleX, 1));
+           }
+           if (needsSyntheticBold) {
+             const { r: cr, g: cg, b: cb } = parseColorToRgbComponents(m.color, { r: 0, g: 0, b: 0 });
+             ops.push(
+               setTextRenderingMode(TextRenderingMode.FillAndOutline),
+               setLineWidth(Math.max(0.2, fontSizePdf * 0.032)),
+               setStrokingRgbColor(cr, cg, cb)
+             );
+           }
+           page.pushOperators(...ops);
            page.drawText(str, drawOpts);
            page.pushOperators(popGraphicsState());
          } else {
@@ -655,22 +813,50 @@ export async function exportPdf(
          }
        };
 
-       const drawSingleLine = (lineStr: string, lx: number, ly: number) => {
+       const drawSingleLine = (lineStr: string, lx: number, ly: number, lineW: number) => {
+         const angDeg = m.angle || 0;
+         const angRad = (angDeg * Math.PI) / 180;
          if (Math.abs(letterSp) > 0.01) {
-           let cx = lx;
+           let along = 0;
            for (const ch of Array.from(lineStr)) {
-             drawTextRun(ch, cx, ly);
-             let chW = m.size * 0.55;
-             try { chW = fontObj.widthOfTextAtSize(ch, fontSizePdf) * unit; } catch {}
-             cx += chW + letterSp;
+             const cx = lx + along * Math.cos(angRad);
+             const cy = ly + along * Math.sin(angRad);
+             drawTextRun(ch, cx, cy);
+             let chW = m.size * 0.55 * effectiveScaleX;
+             try { chW = fontObj.widthOfTextAtSize(ch, fontSizePdf) * unit * effectiveScaleX; } catch {}
+             along += chW + letterSp;
            }
          } else {
            drawTextRun(lineStr, lx, ly);
          }
+         // Draw underline or strikethrough decoration along the rotated text baseline
+         if ((m.underline || m.strikethrough) && lineW > 0.5) {
+           const decoThick = Math.max(0.6, (m.size * 0.065) / unit);
+           const drawDeco = (yOff: number) => {
+             const sx = lx - yOff * Math.sin(angRad);
+             const sy = ly + yOff * Math.cos(angRad);
+             const ex = sx + lineW * Math.cos(angRad);
+             const ey = sy + lineW * Math.sin(angRad);
+             const pA = point(sx, sy);
+             const pB = point(ex, ey);
+             page.drawLine({
+               start: { x: pA[0], y: pA[1] },
+               end: { x: pB[0], y: pB[1] },
+               thickness: decoThick,
+               color: col(m.color),
+               opacity: m.opacity ?? 1,
+             });
+           };
+           if (m.underline) drawDeco(m.size * 0.14);
+           if (m.strikethrough) drawDeco(-m.size * 0.30);
+         }
        };
 
        const lines = textVal.split("\n");
-       if (m.align === "center" || m.align === "right" || Math.abs(letterSp) > 0.01 || lines.length > 1) {
+       const angRad = ((m.angle || 0) * Math.PI) / 180;
+       const cosA = Math.cos(angRad);
+       const sinA = Math.sin(angRad);
+       if (m.align === "center" || m.align === "right" || Math.abs(letterSp) > 0.01 || lines.length > 1 || m.underline || m.strikethrough) {
          const lineWidths = lines.map(measureLineWidth);
          const boxW = Math.max(m.w || 0, ...lineWidths);
          lines.forEach((lineStr, idx) => {
@@ -681,7 +867,10 @@ export async function exportPdf(
                : m.align === "right"
                ? (boxW - lw)
                : 0;
-           drawSingleLine(lineStr, m.x + offsetX, m.y + m.size + idx * lineH);
+           const lineOffsetY = idx * lineH;
+           const lx = m.x + offsetX * cosA - lineOffsetY * sinA;
+           const ly = m.y + m.size + offsetX * sinA + lineOffsetY * cosA;
+           drawSingleLine(lineStr, lx, ly, lw);
          });
        } else {
          drawTextRun(textVal, m.x, m.y + m.size);
@@ -738,35 +927,58 @@ export async function exportPdf(
           const y2 = m.y2 ?? (m.y + m.h);
           const a = point(m.x, m.y), b = point(x2, y2);
           const c = col(m.color || "#30294d");
+          const cParts = parseColorToRgbComponents(m.color || "#30294d", { r: 0.19, g: 0.16, b: 0.3 });
           const thick = Math.max(0.5, strokeW);
+          const dx = b[0] - a[0];
+          const dy = b[1] - a[1];
+          const segLen = Math.hypot(dx, dy);
+          const ang = Math.atan2(dy, dx);
+          const headLen = Math.max(8, thick * 4.2);
+          const shaftEnd =
+            st === "arrow" && segLen > headLen
+              ? { x: b[0] - headLen * 0.65 * Math.cos(ang), y: b[1] - headLen * 0.65 * Math.sin(ang) }
+              : { x: b[0], y: b[1] };
+
           page.drawLine({
-            start:{x:a[0],y:a[1]},
-            end:{x:b[0],y:b[1]},
-            thickness:thick,
-            color:c,
-            opacity:op,
-            lineCap:LineCapStyle.Round
+            start: { x: a[0], y: a[1] },
+            end: shaftEnd,
+            thickness: thick,
+            color: c,
+            opacity: op,
+            lineCap: LineCapStyle.Round,
           });
-          if (st === "arrow") {
-            const ang = Math.atan2(b[1] - a[1], b[0] - a[0]);
-            const headLen = Math.max(8, thick * 4.2);
-            const spread = Math.PI / 6.5;
-            const p1 = { x: b[0] - headLen * Math.cos(ang - spread), y: b[1] - headLen * Math.sin(ang - spread) };
-            const p2 = { x: b[0] - headLen * Math.cos(ang + spread), y: b[1] - headLen * Math.sin(ang + spread) };
-            page.drawLine({ start:{x:b[0],y:b[1]}, end:p1, thickness:thick, color:c, opacity:op, lineCap:LineCapStyle.Round });
-            page.drawLine({ start:{x:b[0],y:b[1]}, end:p2, thickness:thick, color:c, opacity:op, lineCap:LineCapStyle.Round });
+          if (st === "arrow" && segLen > 1) {
+            const spread = Math.PI / 6.2;
+            const p1x = b[0] - headLen * Math.cos(ang - spread);
+            const p1y = b[1] - headLen * Math.sin(ang - spread);
+            const p2x = b[0] - headLen * Math.cos(ang + spread);
+            const p2y = b[1] - headLen * Math.sin(ang + spread);
+            const gsKey = page.node.newExtGState("ArrowGS", out.context.obj({ Type: "ExtGState", ca: op, CA: op }));
+            page.pushOperators(
+              pushGraphicsState(),
+              setGraphicsState(gsKey),
+              setFillingRgbColor(cParts.r, cParts.g, cParts.b),
+              moveTo(b[0], b[1]),
+              lineTo(p1x, p1y),
+              lineTo(p2x, p2y),
+              closePath(),
+              fill(),
+              popGraphicsState()
+            );
           }
         }
       }
       if(m.kind==="highlight"){
         const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
+        const isCoverPatch = Boolean(m.image || m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
         page.drawRectangle({
           x:Math.min(a[0],b[0]),
           y:Math.min(a[1],b[1]),
           width:Math.abs(a[0]-b[0]),
           height:Math.abs(a[1]-b[1]),
           color:col(m.color),
-          opacity:m.opacity??1
+          opacity:m.opacity??(isCoverPatch ? 1 : 0.35),
+          blendMode: isCoverPatch ? BlendMode.Normal : BlendMode.Multiply
         });
         if(m.image){
           try {
@@ -789,7 +1001,30 @@ export async function exportPdf(
           }
         }
       }
-      if(m.kind==="draw"){const pts=m.points||[];for(let i=1;i<pts.length;i++){const a=point(pts[i-1].x,pts[i-1].y),b=point(pts[i].x,pts[i].y);page.drawLine({start:{x:a[0],y:a[1]},end:{x:b[0],y:b[1]},thickness:m.size/unit,color:col(m.color),opacity:m.opacity??1,lineCap:LineCapStyle.Round})}}
+      if(m.kind==="draw"){
+        const pts = m.points || [];
+        if (pts.length >= 2) {
+          const op = m.opacity ?? 1;
+          const cParts = parseColorToRgbComponents(m.color || "#30294d", { r: 0.19, g: 0.16, b: 0.3 });
+          const gsKey = page.node.newExtGState("DrawGS", out.context.obj({ Type: "ExtGState", CA: op, ca: op }));
+          const [startX, startY] = point(pts[0].x, pts[0].y);
+          const ops: any[] = [
+            pushGraphicsState(),
+            setGraphicsState(gsKey),
+            setLineWidth(Math.max(0.4, (m.size || 2) / unit)),
+            setLineCap(LineCapStyle.Round),
+            setLineJoin(LineJoinStyle.Round),
+            setStrokingRgbColor(cParts.r, cParts.g, cParts.b),
+            moveTo(startX, startY),
+          ];
+          for (let i = 1; i < pts.length; i++) {
+            const [px, py] = point(pts[i].x, pts[i].y);
+            ops.push(lineTo(px, py));
+          }
+          ops.push(stroke(), popGraphicsState());
+          page.pushOperators(...ops);
+        }
+      }
       if((m.kind==="signature"||m.kind==="stamp")&&m.image){
         const image=await out.embedPng(m.image);
         const wPdf = m.w / unit;

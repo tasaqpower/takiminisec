@@ -41,7 +41,7 @@ const COVER_SWATCHES = [
   { label: "Saf Beyaz", value: "#ffffff" },
   { label: "Krem Kağıt", value: "#faf8f2" },
   { label: "Açık Gri", value: "#f1f5f9" },
-  { label: "Siyah Sansür", value: "#111827" }
+  { label: "Siyah Kapatıcı (Görsel)", value: "#111827" }
 ];
 
 export function WhiteoutControls({

@@ -1,4 +1,5 @@
-import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
+import { embedUnicodeFontSet, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import type {
   CompareOptions,
   CompareSummary,
@@ -6,6 +7,83 @@ import type {
   PageDiffResult,
   TextDiffItem,
 } from './compareTypes';
+
+function escapeHtml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function loadPdfjsDoc(pdfBytes: Uint8Array): Promise<{ task: any; doc: any }> {
+  if (typeof (Promise as any).withResolvers !== 'function') {
+    (Promise as any).withResolvers = function <T>() {
+      let resolve!: (v: T) => void;
+      let reject!: (r?: any) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+  }
+  const isNode =
+    typeof window === 'undefined' ||
+    (typeof process !== 'undefined' && Boolean(process?.versions?.node));
+  let pdfjsLib: any;
+  if (isNode) {
+    pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const { pathToFileURL } = await import(/* @vite-ignore */ 'node:url');
+    const path = await import(/* @vite-ignore */ 'node:path');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(
+      path.resolve('node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs')
+    ).href;
+  } else {
+    pdfjsLib = await import('pdfjs-dist');
+    if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+    }
+  }
+  const task = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+  const doc = await task.promise;
+  return { task, doc };
+}
+
+async function extractLinesFromPdfjsPage(page: any): Promise<string[]> {
+  const tc = await page.getTextContent();
+  const rows = new Map<number, { x: number; str: string }[]>();
+  for (const item of tc.items as any[]) {
+    if (!item.str || !item.str.trim()) continue;
+    const tx = item.transform?.[4] ?? 0;
+    const ty = item.transform?.[5] ?? 0;
+    let bucket: number | null = null;
+    for (const k of rows.keys()) {
+      if (Math.abs(k - ty) <= 4) {
+        bucket = k;
+        break;
+      }
+    }
+    if (bucket === null) {
+      rows.set(ty, [{ x: tx, str: item.str }]);
+    } else {
+      rows.get(bucket)!.push({ x: tx, str: item.str });
+    }
+  }
+  const sortedYs = Array.from(rows.keys()).sort((a, b) => b - a);
+  return sortedYs
+    .map((y) =>
+      rows
+        .get(y)!
+        .sort((a, b) => a.x - b.x)
+        .map((c) => c.str)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .filter(Boolean);
+}
 
 /**
  * Longest Common Subsequence (LCS) Diff Algorithm for Lines
@@ -26,7 +104,6 @@ export function computeLineDiff(
   const n = linesA.length;
   const m = linesB.length;
 
-  // DP table for LCS
   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
 
   for (let i = 0; i < n; i++) {
@@ -39,7 +116,6 @@ export function computeLineDiff(
     }
   }
 
-  // Backtrack to assemble diff
   const rawDiff: { type: DiffType; text: string; oldText?: string }[] = [];
   let i = n;
   let j = m;
@@ -60,7 +136,6 @@ export function computeLineDiff(
 
   rawDiff.reverse();
 
-  // Consolidate adjacent deleted + added into 'modified'
   const result: { type: DiffType; text: string; oldText?: string }[] = [];
   for (let k = 0; k < rawDiff.length; k++) {
     const cur = rawDiff[k];
@@ -71,7 +146,7 @@ export function computeLineDiff(
         text: next.text,
         oldText: cur.text,
       });
-      k++; // skip next
+      k++;
     } else {
       result.push(cur);
     }
@@ -106,13 +181,11 @@ export function diffPixelBuffers(
 
     if (dist > threshold) {
       diffCount++;
-      // Highlight difference in high-contrast red/magenta
-      diffData[i] = 239;     // R
-      diffData[i + 1] = 68;  // G
-      diffData[i + 2] = 68;  // B
-      diffData[i + 3] = 220; // A
+      diffData[i] = 239;
+      diffData[i + 1] = 68;
+      diffData[i + 2] = 68;
+      diffData[i + 3] = 220;
     } else {
-      // Dim unchanged background
       const lum = 0.299 * r2 + 0.587 * g2 + 0.114 * b2;
       diffData[i] = lum;
       diffData[i + 1] = lum;
@@ -121,12 +194,32 @@ export function diffPixelBuffers(
     }
   }
 
-  const diffPercent = totalPixels > 0 ? (diffCount / totalPixels) * 100 : 0;
+  const diffPercent = totalPixels > 0 ? Math.round((diffCount / totalPixels) * 10000) / 100 : 0;
   return { diffPixelCount: diffCount, diffPercent, diffData };
 }
 
+async function renderPageToCanvas(page: any, targetWidth = 480): Promise<HTMLCanvasElement | null> {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') return null;
+  try {
+    const baseVp = page.getViewport({ scale: 1 });
+    const scale = Math.min(1.5, Math.max(0.5, targetWidth / Math.max(1, baseVp.width)));
+    const vp = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(vp.width));
+    canvas.height = Math.max(1, Math.round(vp.height));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, canvas, viewport: vp }).promise;
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Compare two PDF files (by text, visual, or combined)
+ * Genuine PDF comparison using PDF.js text extraction + LCS diff + real pixel-buffer visual diff.
  */
 export async function comparePdfs(
   pdfBytesA: Uint8Array,
@@ -135,103 +228,160 @@ export async function comparePdfs(
   onProgress?: (curr: number, total: number, msg: string) => void
 ): Promise<CompareSummary> {
   const startTime = Date.now();
+  const [loadedA, loadedB] = await Promise.all([
+    loadPdfjsDoc(pdfBytesA),
+    loadPdfjsDoc(pdfBytesB),
+  ]);
 
-  const docA = await PDFDocument.load(pdfBytesA);
-  const docB = await PDFDocument.load(pdfBytesB);
+  try {
+    const docA = loadedA.doc;
+    const docB = loadedB.doc;
+    const pageCountA = docA.numPages;
+    const pageCountB = docB.numPages;
+    const maxPages = Math.max(pageCountA, pageCountB);
 
-  const pageCountA = docA.getPageCount();
-  const pageCountB = docB.getPageCount();
-  const maxPages = Math.max(pageCountA, pageCountB);
+    let totalDiffs = 0;
+    let addedCount = 0;
+    let deletedCount = 0;
+    let modifiedCount = 0;
 
-  let totalDiffs = 0;
-  let addedCount = 0;
-  let deletedCount = 0;
-  let modifiedCount = 0;
+    const pageDiffs: PageDiffResult[] = [];
+    const doVisual =
+      (options.mode === 'visual' || options.mode === 'combined') &&
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function';
 
-  const pageDiffs: PageDiffResult[] = [];
+    for (let i = 0; i < maxPages; i++) {
+      onProgress?.(i + 1, maxPages, `Sayfa ${i + 1}/${maxPages} karşılaştırılıyor...`);
 
-  // Helper to extract rough text lines from PDF bytes using pdfjs-dist or string scan
-  const extractPageLines = async (pdfDoc: PDFDocument, pageIdx: number): Promise<string[]> => {
-    if (pageIdx >= pdfDoc.getPageCount()) return [];
-    try {
-      const page = pdfDoc.getPage(pageIdx);
-      // Scan content streams for literal strings / text
-      const nodeAny = page.node as any;
-      const content = typeof nodeAny?.getTextContent === 'function' ? await nodeAny.getTextContent() : '';
-      if (typeof content === 'string' && content.trim()) {
-        return content.split('\n').filter((l) => l.trim().length > 0);
-      }
-    } catch {}
-    return [`[Sayfa ${pageIdx + 1} İçeriği]`];
-  };
+      const pageA = i < pageCountA ? await docA.getPage(i + 1) : null;
+      const pageB = i < pageCountB ? await docB.getPage(i + 1) : null;
 
-  for (let i = 0; i < maxPages; i++) {
-    if (onProgress) {
-      onProgress(i + 1, maxPages, `Sayfa ${i + 1}/${maxPages} karşılaştırılıyor...`);
-    }
+      const linesA = pageA ? await extractLinesFromPdfjsPage(pageA) : [];
+      const linesB = pageB ? await extractLinesFromPdfjsPage(pageB) : [];
 
-    const linesA = await extractPageLines(docA, i);
-    const linesB = await extractPageLines(docB, i);
+      let textDiffs: TextDiffItem[] = [];
+      let hasTextDiff = false;
 
-    let textDiffs: TextDiffItem[] = [];
-    let hasDiff = false;
-
-    if (i >= pageCountA) {
-      // Entire page was added in Doc B
-      hasDiff = true;
-      addedCount += Math.max(1, linesB.length);
-      textDiffs = linesB.map((l) => ({ type: 'added', text: l, pageIndex: i }));
-    } else if (i >= pageCountB) {
-      // Entire page was deleted in Doc B
-      hasDiff = true;
-      deletedCount += Math.max(1, linesA.length);
-      textDiffs = linesA.map((l) => ({ type: 'deleted', text: l, pageIndex: i }));
-    } else {
-      // Both pages exist: run LCS line diff
-      const lineDiffs = computeLineDiff(linesA, linesB, options.ignoreWhitespace, options.caseSensitive);
-      for (const d of lineDiffs) {
-        if (d.type !== 'unchanged') {
-          hasDiff = true;
-          if (d.type === 'added') addedCount++;
-          else if (d.type === 'deleted') deletedCount++;
-          else if (d.type === 'modified') modifiedCount++;
+      if (!pageA && pageB) {
+        hasTextDiff = true;
+        addedCount += Math.max(1, linesB.length);
+        textDiffs = linesB.map((l) => ({ type: 'added', text: l, pageIndex: i }));
+      } else if (pageA && !pageB) {
+        hasTextDiff = true;
+        deletedCount += Math.max(1, linesA.length);
+        textDiffs = linesA.map((l) => ({ type: 'deleted', text: l, pageIndex: i }));
+      } else {
+        const lineDiffs = computeLineDiff(
+          linesA,
+          linesB,
+          options.ignoreWhitespace,
+          options.caseSensitive
+        );
+        for (const d of lineDiffs) {
+          if (d.type !== 'unchanged') {
+            hasTextDiff = true;
+            if (d.type === 'added') addedCount++;
+            else if (d.type === 'deleted') deletedCount++;
+            else if (d.type === 'modified') modifiedCount++;
+          }
+          textDiffs.push({
+            type: d.type,
+            text: d.type === 'modified' && d.oldText ? `${d.oldText}  →  ${d.text}` : d.text,
+            pageIndex: i,
+          });
         }
-        textDiffs.push({
-          type: d.type,
-          text: d.text,
-          pageIndex: i,
-        });
       }
+
+      // Real pixel-by-pixel visual comparison in browser
+      let diffPixelCount = 0;
+      let diffPercent = 0;
+      let diffImageUrl: string | undefined;
+
+      if (doVisual && pageA && pageB) {
+        const [cvsA, cvsB] = await Promise.all([
+          renderPageToCanvas(pageA),
+          renderPageToCanvas(pageB),
+        ]);
+        if (cvsA && cvsB) {
+          const w = Math.max(cvsA.width, cvsB.width);
+          const h = Math.max(cvsA.height, cvsB.height);
+          const normA = document.createElement('canvas');
+          const normB = document.createElement('canvas');
+          normA.width = normB.width = w;
+          normA.height = normB.height = h;
+          const ctxA = normA.getContext('2d', { willReadFrequently: true });
+          const ctxB = normB.getContext('2d', { willReadFrequently: true });
+          if (ctxA && ctxB) {
+            ctxA.fillStyle = '#ffffff';
+            ctxA.fillRect(0, 0, w, h);
+            ctxA.drawImage(cvsA, 0, 0);
+            ctxB.fillStyle = '#ffffff';
+            ctxB.fillRect(0, 0, w, h);
+            ctxB.drawImage(cvsB, 0, 0);
+
+            const dataA = ctxA.getImageData(0, 0, w, h).data;
+            const dataB = ctxB.getImageData(0, 0, w, h).data;
+            const pxRes = diffPixelBuffers(
+              dataA,
+              dataB,
+              w,
+              h,
+              options.pixelThreshold ?? 30
+            );
+            diffPixelCount = pxRes.diffPixelCount;
+            diffPercent = pxRes.diffPercent;
+
+            const diffCvs = document.createElement('canvas');
+            diffCvs.width = w;
+            diffCvs.height = h;
+            const dCtx = diffCvs.getContext('2d');
+            if (dCtx) {
+              const imgData = dCtx.createImageData(w, h);
+              imgData.data.set(pxRes.diffData);
+              dCtx.putImageData(imgData, 0, 0);
+              diffImageUrl = diffCvs.toDataURL('image/png');
+            }
+          }
+        }
+      } else if (!pageA || !pageB) {
+        diffPercent = 100;
+        diffPixelCount = 1;
+      }
+
+      const hasDiff = hasTextDiff || diffPixelCount > 0;
+      if (hasDiff) totalDiffs++;
+
+      pageDiffs.push({
+        pageIndex: i,
+        hasDifferences: hasDiff,
+        textDiffs,
+        diffPixelCount,
+        diffPercent,
+        diffImageDataUrl: diffImageUrl,
+        leftPageNumber: i < pageCountA ? i + 1 : -1,
+        rightPageNumber: i < pageCountB ? i + 1 : -1,
+      });
     }
 
-    if (hasDiff) totalDiffs++;
-
-    pageDiffs.push({
-      pageIndex: i,
-      hasDifferences: hasDiff,
-      textDiffs,
-      diffPixelCount: hasDiff ? 120 : 0,
-      diffPercent: hasDiff ? 4.5 : 0,
-      leftPageNumber: i < pageCountA ? i + 1 : -1,
-      rightPageNumber: i < pageCountB ? i + 1 : -1,
-    });
+    return {
+      mode: options.mode,
+      totalDifferences: totalDiffs,
+      addedCount,
+      deletedCount,
+      modifiedCount,
+      pageDiffs,
+      leftPageCount: pageCountA,
+      rightPageCount: pageCountB,
+      executionTimeMs: Date.now() - startTime,
+    };
+  } finally {
+    await Promise.allSettled([loadedA.task.destroy(), loadedB.task.destroy()]);
   }
-
-  return {
-    mode: options.mode,
-    totalDifferences: totalDiffs,
-    addedCount,
-    deletedCount,
-    modifiedCount,
-    pageDiffs,
-    leftPageCount: pageCountA,
-    rightPageCount: pageCountB,
-    executionTimeMs: Date.now() - startTime,
-  };
 }
 
 /**
- * Export Compare Results
+ * Export Compare Results (XSS-safe HTML + Unicode/Turkish-safe Summary PDF)
  */
 export async function exportCompareReport(
   summary: CompareSummary,
@@ -244,6 +394,8 @@ export async function exportCompareReport(
   }
 
   if (format === 'html') {
+    const safeNameA = escapeHtml(nameA);
+    const safeNameB = escapeHtml(nameB);
     return `<!DOCTYPE html>
 <html lang="tr">
 <head>
@@ -253,8 +405,8 @@ export async function exportCompareReport(
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 40px; background: #0f172a; color: #e2e8f0; }
     h1 { font-size: 24px; color: #f8fafc; margin-bottom: 8px; }
     .meta { font-size: 13px; color: #94a3b8; margin-bottom: 24px; }
-    .stats { display: flex; gap: 16px; margin-bottom: 24px; }
-    .stat-card { background: #1e293b; padding: 12px 20px; rounded: 8px; border: 1px solid #334155; }
+    .stats { display: flex; gap: 16px; margin-bottom: 24px; flex-wrap: wrap; }
+    .stat-card { background: #1e293b; padding: 12px 20px; border-radius: 8px; border: 1px solid #334155; }
     .stat-num { font-size: 20px; font-weight: bold; }
     .added { color: #22c55e; }
     .deleted { color: #ef4444; }
@@ -271,9 +423,9 @@ export async function exportCompareReport(
 <body>
   <h1>Forma PDF Karşılaştırma Raporu</h1>
   <div class="meta">
-    Eski Belge: <strong>${nameA}</strong> (${summary.leftPageCount} Sayfa) |
-    Yeni Belge: <strong>${nameB}</strong> (${summary.rightPageCount} Sayfa) |
-    Mod: ${summary.mode.toUpperCase()}
+    Eski Belge: <strong>${safeNameA}</strong> (${summary.leftPageCount} Sayfa) |
+    Yeni Belge: <strong>${safeNameB}</strong> (${summary.rightPageCount} Sayfa) |
+    Mod: ${escapeHtml(summary.mode.toUpperCase())}
   </div>
 
   <div class="stats">
@@ -288,9 +440,14 @@ export async function exportCompareReport(
     .map(
       (p) => `
     <div class="page-box">
-      <div class="page-title">Sayfa ${p.pageIndex + 1}</div>
+      <div class="page-title">Sayfa ${p.pageIndex + 1} ${p.diffPercent ? `(Görsel fark: %${p.diffPercent})` : ''}</div>
       ${p.textDiffs
-        .map((d) => `<div class="diff-item diff-${d.type}">${d.type === 'added' ? '+ ' : d.type === 'deleted' ? '- ' : d.type === 'modified' ? '~ ' : '  '}${d.text}</div>`)
+        .map(
+          (d) =>
+            `<div class="diff-item diff-${d.type}">${
+              d.type === 'added' ? '+ ' : d.type === 'deleted' ? '- ' : d.type === 'modified' ? '~ ' : '  '
+            }${escapeHtml(d.text)}</div>`
+        )
         .join('')}
     </div>`
     )
@@ -299,28 +456,33 @@ export async function exportCompareReport(
 </html>`;
   }
 
-  // Summary PDF
+  // Summary PDF with full Turkish Unicode font
   const reportDoc = await PDFDocument.create();
-  const page = reportDoc.addPage([595.28, 841.89]);
-  const fontBold = await reportDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontRegular = await reportDoc.embedFont(StandardFonts.Helvetica);
+  const fonts = await embedUnicodeFontSet(reportDoc, true);
+  let page = reportDoc.addPage([595.28, 841.89]);
 
-  page.drawText('FORMA PDF KARŞILAŞTIRMA ÖZET RAPORU', {
+  page.drawText(safePdfDrawText('FORMA PDF KARŞILAŞTIRMA ÖZET RAPORU', fonts.isUnicode), {
     x: 50,
     y: 790,
     size: 16,
-    font: fontBold,
+    font: fonts.bold,
     color: rgb(0.1, 0.1, 0.2),
   });
 
   page.drawText(
-    `Belge A: ${nameA} (${summary.leftPageCount} s.)  |  Belge B: ${nameB} (${summary.rightPageCount} s.)`,
-    { x: 50, y: 770, size: 10, font: fontRegular, color: rgb(0.4, 0.4, 0.5) }
+    safePdfDrawText(
+      `Belge A: ${nameA} (${summary.leftPageCount} s.)  |  Belge B: ${nameB} (${summary.rightPageCount} s.)`,
+      fonts.isUnicode
+    ),
+    { x: 50, y: 770, size: 10, font: fonts.regular, color: rgb(0.4, 0.4, 0.5) }
   );
 
   page.drawText(
-    `Sonuç: +${summary.addedCount} Eklenen  |  -${summary.deletedCount} Silinen  |  ~${summary.modifiedCount} Değiştirilen  |  ${summary.totalDifferences} Farklı Sayfa`,
-    { x: 50, y: 750, size: 11, font: fontBold, color: rgb(0.2, 0.2, 0.4) }
+    safePdfDrawText(
+      `Sonuç: +${summary.addedCount} Eklenen  |  -${summary.deletedCount} Silinen  |  ~${summary.modifiedCount} Değiştirilen  |  ${summary.totalDifferences} Farklı Sayfa`,
+      fonts.isUnicode
+    ),
+    { x: 50, y: 750, size: 10.5, font: fonts.bold, color: rgb(0.2, 0.2, 0.4) }
   );
 
   page.drawLine({
@@ -332,37 +494,49 @@ export async function exportCompareReport(
 
   let curY = 710;
   for (const pd of summary.pageDiffs) {
-    if (curY < 60) break;
     if (!pd.hasDifferences) continue;
+    if (curY < 70) {
+      page = reportDoc.addPage([595.28, 841.89]);
+      curY = 790;
+    }
 
-    page.drawText(`Sayfa ${pd.pageIndex + 1}:`, {
-      x: 50,
-      y: curY,
-      size: 10,
-      font: fontBold,
-      color: rgb(0.2, 0.2, 0.3),
-    });
-    curY -= 14;
+    page.drawText(
+      safePdfDrawText(
+        `Sayfa ${pd.pageIndex + 1}${pd.diffPercent ? ` (Görsel Fark: %${pd.diffPercent})` : ''}:`,
+        fonts.isUnicode
+      ),
+      {
+        x: 50,
+        y: curY,
+        size: 10,
+        font: fonts.bold,
+        color: rgb(0.2, 0.2, 0.3),
+      }
+    );
+    curY -= 15;
 
     for (const d of pd.textDiffs) {
-      if (curY < 50) break;
       if (d.type === 'unchanged') continue;
+      if (curY < 55) {
+        page = reportDoc.addPage([595.28, 841.89]);
+        curY = 790;
+      }
 
-      let col = rgb(0.1, 0.7, 0.2);
+      let col = rgb(0.1, 0.65, 0.25);
       let prefix = '[EKLEME]';
       if (d.type === 'deleted') {
-        col = rgb(0.9, 0.2, 0.2);
+        col = rgb(0.85, 0.2, 0.2);
         prefix = '[SİLME]';
       } else if (d.type === 'modified') {
-        col = rgb(0.8, 0.6, 0.1);
+        col = rgb(0.75, 0.55, 0.08);
         prefix = '[DEĞİŞİM]';
       }
 
-      page.drawText(`${prefix} ${d.text.slice(0, 85)}`, {
+      page.drawText(safePdfDrawText(`${prefix} ${d.text.slice(0, 88)}`, fonts.isUnicode), {
         x: 65,
         y: curY,
         size: 9,
-        font: fontRegular,
+        font: fonts.regular,
         color: col,
       });
       curY -= 14;

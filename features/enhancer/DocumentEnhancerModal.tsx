@@ -112,15 +112,16 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
               origCtx.fillRect(0, 0, origCanvas.width, origCanvas.height);
               await page.render({ canvasContext: origCtx, viewport, canvas: origCanvas }).promise;
 
-              // 2. Render Enhanced Canvas
+              // 2. Render Enhanced Canvas (paint the returned enhanced canvas back onto preview!)
               const enhCanvas = enhancedCanvasRef.current;
               if (enhCanvas) {
                 enhCanvas.width = origCanvas.width;
                 enhCanvas.height = origCanvas.height;
                 const enhCtx = enhCanvas.getContext('2d');
                 if (enhCtx) {
-                  enhCtx.drawImage(origCanvas, 0, 0);
-                  enhanceCanvas(enhCanvas, { mode, intensity, despeckle });
+                  const processed = enhanceCanvas(origCanvas, { mode, intensity, despeckle });
+                  enhCtx.clearRect(0, 0, enhCanvas.width, enhCanvas.height);
+                  enhCtx.drawImage(processed, 0, 0);
                 }
               }
             }
@@ -160,8 +161,9 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                   enhCanvas.height = h;
                   const enhCtx = enhCanvas.getContext('2d');
                   if (enhCtx) {
-                    enhCtx.drawImage(origCanvas, 0, 0);
-                    enhanceCanvas(enhCanvas, { mode, intensity, despeckle });
+                    const processed = enhanceCanvas(origCanvas, { mode, intensity, despeckle });
+                    enhCtx.clearRect(0, 0, enhCanvas.width, enhCanvas.height);
+                    enhCtx.drawImage(processed, 0, 0);
                   }
                 }
               }

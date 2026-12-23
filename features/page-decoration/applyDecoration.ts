@@ -1,18 +1,6 @@
-import { PDFDocument, rgb, degrees, StandardFonts } from 'pdf-lib';
+import { PDFDocument, rgb, degrees } from 'pdf-lib';
+import { embedUnicodeFont, parseColorToRgbComponents, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import type { PageDecorationConfig, PageNumberFormat, NinePosition } from './decorationTypes';
-
-function hexToRgb(hex: string): { r: number; g: number; b: number } {
-  let clean = hex.replace('#', '');
-  if (clean.length === 3) {
-    clean = clean.split('').map((c) => c + c).join('');
-  }
-  const num = parseInt(clean, 16) || 0;
-  return {
-    r: ((num >> 16) & 255) / 255,
-    g: ((num >> 8) & 255) / 255,
-    b: (num & 255) / 255,
-  };
-}
 
 function toRoman(num: number): string {
   const lookup: [number, string][] = [
@@ -62,8 +50,8 @@ export async function applyPageDecorations(
   pdfBytes: Uint8Array,
   config: PageDecorationConfig
 ): Promise<Uint8Array> {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
-  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const { font, isUnicode } = await embedUnicodeFont(pdfDoc, 'regular', true);
   const pageCount = pdfDoc.getPageCount();
 
   const now = new Date();
@@ -101,16 +89,15 @@ export async function applyPageDecorations(
 
       if (shouldApply) {
         const rot = degrees(config.watermark.rotation || 45);
-        const wmColor = hexToRgb(config.watermark.color || '#94a3b8');
+        const wmColor = parseColorToRgbComponents(config.watermark.color || '#94a3b8');
         const opacity = Math.min(1, Math.max(0.01, config.watermark.opacity ?? 0.2));
 
         if (config.watermark.type === 'text' && config.watermark.text) {
-          const text = config.watermark.text;
+          const text = safePdfDrawText(config.watermark.text, isUnicode);
           const fontSize = config.watermark.fontSize || 48;
           const textWidth = font.widthOfTextAtSize(text, fontSize);
 
           if (config.watermark.tile) {
-            // Tiled grid across page
             const stepX = Math.max(150, textWidth + 60);
             const stepY = 160;
             for (let ty = 60; ty < height; ty += stepY) {
@@ -127,7 +114,6 @@ export async function applyPageDecorations(
               }
             }
           } else {
-            // Single watermark at specified or center position
             const posX = (width * (config.watermark.position?.xPercent ?? 50)) / 100 - textWidth / 2;
             const posY = (height * (config.watermark.position?.yPercent ?? 50)) / 100;
 
@@ -187,14 +173,15 @@ export async function applyPageDecorations(
         const offset = pageNum1Based - startsAt;
         const currentVal = (pn.startNumber || 1) + offset;
         const formattedNum = formatPageNumber(currentVal, pn.format);
-        const text = (pn.template || '{n}')
+        const rawText = (pn.template || '{n}')
           .replace(/{n}/g, formattedNum)
           .replace(/{total}/g, String(pageCount));
+        const text = safePdfDrawText(rawText, isUnicode);
 
         const fontSize = pn.fontSize || 10;
         const textWidth = font.widthOfTextAtSize(text, fontSize);
         const margin = pn.margin ?? 24;
-        const col = hexToRgb(pn.color || '#475569');
+        const col = parseColorToRgbComponents(pn.color || '#475569');
 
         let x = margin;
         let y = margin;
@@ -226,16 +213,17 @@ export async function applyPageDecorations(
       if (!(hf.excludeCover && isCover)) {
         const fontSize = hf.fontSize || 9;
         const margin = hf.margin ?? 24;
-        const col = hexToRgb(hf.color || '#475569');
+        const col = parseColorToRgbComponents(hf.color || '#475569');
 
         const replaceVars = (template: string) => {
           if (!template) return '';
-          return template
+          const replaced = template
             .replace(/{tarih}|{date}/g, dateStr)
             .replace(/{saat}|{time}/g, timeStr)
             .replace(/{dosya}|{filename}/g, fileNameStr)
             .replace(/{sayfa}|{page}/g, String(pageNum1Based))
             .replace(/{toplam}|{total}/g, String(pageCount));
+          return safePdfDrawText(replaced, isUnicode);
         };
 
         const drawZone = (str: string, xPos: 'left' | 'center' | 'right', isTop: boolean) => {
@@ -257,12 +245,10 @@ export async function applyPageDecorations(
           });
         };
 
-        // Header zones (top)
         drawZone(hf.headerLeft, 'left', true);
         drawZone(hf.headerCenter, 'center', true);
         drawZone(hf.headerRight, 'right', true);
 
-        // Footer zones (bottom)
         drawZone(hf.footerLeft, 'left', false);
         drawZone(hf.footerCenter, 'center', false);
         drawZone(hf.footerRight, 'right', false);

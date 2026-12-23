@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   pdfToImagesZip,
   imagesToPdf,
@@ -13,11 +13,21 @@ import type {
   ImageToPdfItem,
 } from './conversionTypes';
 
+export type ConversionTabId =
+  | 'pdf-to-docx'
+  | 'docx-to-pdf'
+  | 'xlsx-to-pdf'
+  | 'pdf-to-xlsx'
+  | 'pdf-to-img'
+  | 'img-to-pdf'
+  | 'pdf-to-pptx';
+
 interface AdvancedConversionModalProps {
   isOpen: boolean;
   onClose: () => void;
   pdfBytes: Uint8Array | null;
   fileName?: string;
+  initialTab?: ConversionTabId;
   onOpenConvertedPdf?: (newPdfBytes: Uint8Array, newFileName: string) => void;
 }
 
@@ -26,13 +36,41 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   onClose,
   pdfBytes,
   fileName = 'belge',
+  initialTab,
   onOpenConvertedPdf,
 }) => {
-  const [activeTab, setActiveTab] = useState<'pdf-to-docx' | 'docx-to-pdf' | 'xlsx-to-pdf' | 'pdf-to-xlsx' | 'pdf-to-img' | 'img-to-pdf' | 'pdf-to-pptx'>('pdf-to-docx');
+  const [activeTab, setActiveTab] = useState<ConversionTabId>(initialTab || 'pdf-to-docx');
+  const [localPdfBytes, setLocalPdfBytes] = useState<Uint8Array | null>(null);
+  const [localPdfName, setLocalPdfName] = useState<string>('');
   const [docxFile, setDocxFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [progressText, setProgressText] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setActiveTab(initialTab);
+    }
+    if (isOpen) {
+      setError(null);
+    }
+  }, [isOpen, initialTab]);
+
+  const effectivePdfBytes = pdfBytes || localPdfBytes;
+  const effectiveFileName = pdfBytes ? fileName : (localPdfName || fileName);
+
+  const handleLocalPdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const buf = await f.arrayBuffer();
+      setLocalPdfBytes(new Uint8Array(buf));
+      setLocalPdfName(f.name);
+      setError(null);
+    } catch {
+      setError('PDF dosyası okunamadı.');
+    }
+  };
 
   // PDF to Image state
   const [imgFormat, setImgFormat] = useState<ImageFormat>('png');
@@ -69,16 +107,16 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
 
 
   const handlePdfToDocx = async () => {
-    if (!pdfBytes) {
-      setError('Lütfen önce bir PDF belgesi açın.');
+    if (!effectivePdfBytes) {
+      setError('Lütfen dönüştürülecek bir PDF belgesi seçin.');
       return;
     }
     try {
       setLoading(true);
       setError(null);
       setProgressText('PDF taranıyor ve Word (.docx) formatına aktarılıyor...');
-      const baseName = fileName.replace(/\.[^/.]+$/, '');
-      const docxBytes = await pdfToDocx(pdfBytes, { title: baseName });
+      const baseName = effectiveFileName.replace(/\.[^/.]+$/, '');
+      const docxBytes = await pdfToDocx(effectivePdfBytes, { title: baseName });
       downloadBlob(
         docxBytes,
         `${baseName}_duzenlenebilir.docx`,
@@ -128,19 +166,19 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   };
 
   const handlePdfToImg = async () => {
-    if (!pdfBytes) {
-      setError('Lütfen önce bir PDF belgesi açın.');
+    if (!effectivePdfBytes) {
+      setError('Lütfen dönüştürülecek bir PDF belgesi seçin.');
       return;
     }
     try {
       setLoading(true);
       setError(null);
       const zipBytes = await pdfToImagesZip(
-        pdfBytes,
+        effectivePdfBytes,
         { format: imgFormat, dpi: imgDpi },
         (c, t, msg) => setProgressText(msg)
       );
-      const baseName = fileName.replace(/\.[^/.]+$/, '');
+      const baseName = effectiveFileName.replace(/\.[^/.]+$/, '');
       downloadBlob(zipBytes, `${baseName}_goruntuler.zip`, 'application/zip');
       onClose();
     } catch (err: any) {
@@ -194,15 +232,15 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   };
 
   const handlePdfToExcel = async () => {
-    if (!pdfBytes) {
-      setError('Lütfen önce bir PDF belgesi açın.');
+    if (!effectivePdfBytes) {
+      setError('Lütfen dönüştürülecek bir PDF belgesi seçin.');
       return;
     }
     try {
       setLoading(true);
       setError(null);
-      const baseName = fileName.replace(/\.[^/.]+$/, '');
-      const xlsxBytes = await pdfToExcel(pdfBytes, { sheetName });
+      const baseName = effectiveFileName.replace(/\.[^/.]+$/, '');
+      const xlsxBytes = await pdfToExcel(effectivePdfBytes, { sheetName });
       downloadBlob(
         xlsxBytes,
         `${baseName}_tablo.xlsx`,
@@ -254,15 +292,15 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   };
 
   const handlePdfToPptx = async () => {
-    if (!pdfBytes) {
-      setError('Lütfen önce bir PDF belgesi açın.');
+    if (!effectivePdfBytes) {
+      setError('Lütfen dönüştürülecek bir PDF belgesi seçin.');
       return;
     }
     try {
       setLoading(true);
       setError(null);
-      const baseName = fileName.replace(/\.[^/.]+$/, '');
-      const pptxBytes = await pdfToPptx(pdfBytes);
+      const baseName = effectiveFileName.replace(/\.[^/.]+$/, '');
+      const pptxBytes = await pdfToPptx(effectivePdfBytes);
       downloadBlob(
         pptxBytes,
         `${baseName}_sunum.pptx`,
@@ -382,6 +420,30 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
             </div>
           )}
 
+          {!pdfBytes && ['pdf-to-docx', 'pdf-to-xlsx', 'pdf-to-img', 'pdf-to-pptx'].includes(activeTab) && (
+            <div className="p-3.5 bg-slate-950/80 border border-dashed border-indigo-500/60 rounded-xl flex items-center justify-between gap-3">
+              <div className="text-xs">
+                <div className="font-semibold text-white">
+                  {localPdfName ? `Seçili PDF: ${localPdfName}` : 'Dönüştürülecek PDF dosyasını seçin'}
+                </div>
+                <div className="text-slate-400 mt-0.5">
+                  {localPdfName
+                    ? `${Math.round((localPdfBytes?.byteLength || 0) / 1024)} KB hazır — aşağıdan dönüştürmeyi başlatabilirsiniz.`
+                    : 'Açık çalışma alanı yok; bilgisayarınızdan doğrudan bir PDF seçerek dönüştürebilirsiniz.'}
+                </div>
+              </div>
+              <label className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap transition-colors">
+                {localPdfName ? 'Değiştir' : 'PDF Seç'}
+                <input
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  className="sr-only"
+                  onChange={handleLocalPdfUpload}
+                />
+              </label>
+            </div>
+          )}
+
                     {/* TAB: PDF to DOCX */}
           {activeTab === 'pdf-to-docx' && (
             <div className="space-y-4">
@@ -405,7 +467,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
               </div>
 
               <button
-                disabled={loading || !pdfBytes}
+                disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToDocx}
                 className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all shadow-lg shadow-indigo-600/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
               >
@@ -596,7 +658,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 Tüm sayfalar bağımsız yüksek çözünürlüklü görsel dosyalarına dönüştürülerek tek bir .zip arşivi olarak indirilir.
               </p>
               <button
-                disabled={loading || !pdfBytes}
+                disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToImg}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
               >
@@ -709,7 +771,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 <p>💡 Sayfa sonları otomatik olarak [Sayfa X] ayırıcıları ile Excel satırlarına yansıtılır.</p>
               </div>
               <button
-                disabled={loading || !pdfBytes}
+                disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToExcel}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
               >
@@ -726,7 +788,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 <p>🎨 Başlık ve gövde metinleri düzenlenebilir OpenXML şekilleri olarak aktarılır.</p>
               </div>
               <button
-                disabled={loading || !pdfBytes}
+                disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToPptx}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
               >

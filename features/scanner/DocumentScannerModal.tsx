@@ -138,12 +138,18 @@ export function DocumentScannerModal({
   }, [isOpen]);
 
   const handleStartCamera = async () => {
-    if (!videoRef.current) return;
     setCameraError(null);
+    setIsCameraActive(true);
+    // Wait a tick for the video element to be visible and attach the camera stream
+    await new Promise((r) => requestAnimationFrame(r));
+    if (!videoRef.current) {
+      setCameraError("Kamera önizleme alanı başlatılamadı.");
+      setIsCameraActive(false);
+      return;
+    }
     const res = await startCamera(videoRef.current);
     if (res.success && res.stream) {
       cameraStreamRef.current = res.stream;
-      setIsCameraActive(true);
     } else {
       setCameraError(res.error || "Kamera başlatılamadı.");
       setIsCameraActive(false);
@@ -544,21 +550,19 @@ export function DocumentScannerModal({
               </div>
             )}
 
-            {/* Video preview when camera active */}
-            {isCameraActive && (
-              <div className="relative mb-4 flex flex-col items-center justify-center bg-black rounded-lg overflow-hidden border border-slate-800 min-h-[300px]">
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="max-h-[360px] w-auto rounded"
-                />
-                <p className="mt-2 text-xs text-slate-400">
-                  Belgeyi kadrajın ortasına hizalayıp &quot;Fotoğraf Çek&quot; butonuna basın.
-                </p>
-              </div>
-            )}
+            {/* Video preview — always mounted so ref is immediately attachable */}
+            <div className={`${isCameraActive ? "relative mb-4 flex flex-col items-center justify-center bg-black rounded-lg overflow-hidden border border-slate-800 min-h-[300px]" : "hidden"}`}>
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted
+                className="max-h-[360px] w-auto rounded"
+              />
+              <p className="mt-2 text-xs text-slate-400">
+                Belgeyi kadrajın ortasına hizalayıp &quot;Fotoğraf Çek&quot; butonuna basın.
+              </p>
+            </div>
 
             {/* Page Display Area */}
             {activePage ? (

@@ -41,6 +41,8 @@ export function BatchProcessingModal({ isOpen, onClose }: BatchProcessingModalPr
   const [items, setItems] = useState<BatchFileItem[]>([]);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [cancelledIds, setCancelledIds] = useState<Set<string>>(new Set());
+  const cancelledIdsRef = useRef<Set<string>>(new Set());
+  cancelledIdsRef.current = cancelledIds;
 
   const [config, setConfig] = useState<BatchConfig>({
     operation: "compress",
@@ -80,7 +82,9 @@ export function BatchProcessingModal({ isOpen, onClose }: BatchProcessingModalPr
     }
 
     setIsRunning(true);
-    setCancelledIds(new Set());
+    const freshCancel = new Set<string>();
+    cancelledIdsRef.current = freshCancel;
+    setCancelledIds(freshCancel);
 
     try {
       const results = await runBatchQueue(
@@ -89,7 +93,7 @@ export function BatchProcessingModal({ isOpen, onClose }: BatchProcessingModalPr
         (_itemId, _itemProg, _completed, _total, _msg) => {
           setItems((prev) => [...prev]);
         },
-        (id) => cancelledIds.has(id)
+        (id) => cancelledIdsRef.current.has(id)
       );
       setItems(results);
     } catch (err: unknown) {

@@ -22,6 +22,7 @@ interface FormDesignerOverlayProps {
   onDeleteField: (id: string) => void;
   pageWidth: number;
   pageHeight: number;
+  zoom?: number;
 }
 
 const HANDLE_SIZE = 8;
@@ -33,7 +34,8 @@ export function FormDesignerOverlay({
   onUpdateField,
   onDeleteField,
   pageWidth,
-  pageHeight
+  pageHeight,
+  zoom = 1
 }: FormDesignerOverlayProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingProps, setEditingProps] = useState<FormFieldItem | null>(null);
@@ -56,8 +58,9 @@ export function FormDesignerOverlay({
     if (!dragState || !selectedField) return;
 
     const handlePointerMove = (e: PointerEvent) => {
-      const dx = e.clientX - dragState.startX;
-      const dy = e.clientY - dragState.startY;
+      const z = zoom > 0 ? zoom : 1;
+      const dx = (e.clientX - dragState.startX) / z;
+      const dy = (e.clientY - dragState.startY) / z;
 
       if (dragState.type === "move") {
         const nextX = Math.max(0, Math.min(pageWidth - selectedField.w, dragState.initialX + dx));
@@ -105,12 +108,12 @@ export function FormDesignerOverlay({
       window.removeEventListener("pointermove", handlePointerMove);
       window.removeEventListener("pointerup", handlePointerUp);
     };
-  }, [dragState, selectedField, pageWidth, pageHeight, onUpdateField]);
+  }, [dragState, selectedField, pageWidth, pageHeight, zoom, onUpdateField]);
 
   return (
-    <div className="absolute inset-0 pointer-events-none z-20">
+    <div className="absolute inset-0 pointer-events-none z-40">
       {/* Floating Toolbar to Add Form Fields */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 pointer-events-auto flex items-center gap-1 bg-white/95 backdrop-blur-md shadow-lg border border-slate-200/90 px-2.5 py-1.5 rounded-full text-xs">
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 pointer-events-auto flex items-center gap-1 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-lg border border-slate-200/90 dark:border-slate-700 px-2.5 py-1.5 rounded-full text-xs">
         <span className="text-[11px] font-semibold text-slate-500 px-1">Alan Ekle:</span>
         <button
           type="button"
@@ -175,10 +178,10 @@ export function FormDesignerOverlay({
             }}
             style={{
               position: "absolute",
-              left: `${f.x}px`,
-              top: `${f.y}px`,
-              width: `${f.w}px`,
-              height: `${f.h}px`,
+              left: `${f.x * zoom}px`,
+              top: `${f.y * zoom}px`,
+              width: `${f.w * zoom}px`,
+              height: `${f.h * zoom}px`,
               pointerEvents: "auto",
               cursor: isSelected ? "move" : "pointer"
             }}

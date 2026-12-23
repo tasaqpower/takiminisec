@@ -1,6 +1,7 @@
 import { Document, Paragraph, TextRun, Packer, HeadingLevel, Table, TableRow, TableCell, WidthType, BorderStyle, AlignmentType } from "docx";
 import mammoth from "mammoth";
-import { PDFDocument, StandardFonts, rgb, degrees } from "pdf-lib";
+import { PDFDocument, rgb } from "pdf-lib";
+import { embedUnicodeFontSet, safePdfDrawText } from "../../lib/pdf-unicode-font.ts";
 
 export interface PdfToDocxOptions {
   title?: string;
@@ -339,19 +340,23 @@ export async function pdfToDocx(
     ]
   });
 
+  if (typeof window !== "undefined") {
+    const blob = await Packer.toBlob(wordDoc);
+    return new Uint8Array(await blob.arrayBuffer());
+  }
   const buffer = await Packer.toBuffer(wordDoc);
   return new Uint8Array(buffer);
 }
 
 /**
- * 2. Convert Word (.docx) bytes into a vector A4 PDF file
+ * 2. Convert Word (.docx) bytes into a vector A4 PDF file with full Turkish Unicode font support
  */
 export async function docxToPdf(
   docxBytes: Uint8Array,
   options?: DocxToPdfOptions
 ): Promise<Uint8Array> {
   const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
-  
+
   // Extract HTML from docx using mammoth
   let mammothHtml = "";
   if (isNode) {
@@ -370,11 +375,13 @@ export async function docxToPdf(
     mammothHtml = "<p>Boş Belge</p>";
   }
 
-  // Generate vector PDF from HTML structure using PDFDocument
+  // Generate vector PDF from HTML structure using PDFDocument + bundled Turkish TTF fonts
   const pdfDoc = await PDFDocument.create();
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontItalic = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+  const fonts = await embedUnicodeFontSet(pdfDoc, true);
+  const fontRegular = fonts.regular;
+  const fontBold = fonts.bold;
+  const fontItalic = fonts.italic;
+  const encode = (s: string) => safePdfDrawText(s, fonts.isUnicode);
 
   const PAGE_WIDTH = 595.28;
   const PAGE_HEIGHT = 841.89;
@@ -453,7 +460,7 @@ export async function docxToPdf(
             borderWidth: 0.5,
             color: rgb(0.98, 0.99, 1.0)
           });
-          const safeText = toSafePdfText(cellTexts[i].slice(0, 35));
+          const safeText = encode(cellTexts[i].slice(0, 48));
           currentPage.drawText(safeText, {
             x: cellX + 6,
             y: currentY - 15,
@@ -488,9 +495,9 @@ export async function docxToPdf(
       continue;
     }
 
-    // Word wrap text within CONTENT_WIDTH
-    const safeRawText = toSafePdfText(rawText);
-    const prefix = isBullet ? "-  " : "";
+    // Word wrap text within CONTENT_WIDTH preserving native Turkish glyphs
+    const safeRawText = encode(rawText);
+    const prefix = isBullet ? "•  " : "";
     const linesToDraw: string[] = [];
     const words = (prefix + safeRawText).split(/\s+/);
     let currentLine = "";
@@ -515,7 +522,7 @@ export async function docxToPdf(
     if (isHeading) currentY -= 6;
 
     for (const l of linesToDraw) {
-      currentPage.drawText(toSafePdfText(l), {
+      currentPage.drawText(encode(l), {
         x: MARGIN_LEFT,
         y: currentY - fontSize,
         size: fontSize,

@@ -184,18 +184,22 @@ export function PageOrganizerModal({
       return;
     }
     let cancelled = false;
+    let task: any = null;
     (async () => {
       try {
         const pdfjsLib = await import("pdfjs-dist");
         if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
           pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
         }
-        const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+        task = pdfjsLib.getDocument({ data: bytes.slice() });
+        const doc = await task.promise;
         if (!cancelled) setSharedPdfDoc(doc);
+        else void task.destroy();
       } catch {}
     })();
     return () => {
       cancelled = true;
+      if (task) void task.destroy().catch(() => {});
     };
   }, [open, currentPdfBytes, pdfBytes]);
 
@@ -295,7 +299,7 @@ export function PageOrganizerModal({
       toast.info("Lütfen döndürmek için en az bir sayfa seçin.");
       return;
     }
-    setLocalPages((prev) =>
+    mutatePages((prev) =>
       prev.map((p, i) => {
         if (selectedSet.has(i)) {
           return { ...p, rotation: (p.rotation + delta) % 360 };
@@ -322,7 +326,7 @@ export function PageOrganizerModal({
       }
     });
 
-    setLocalPages(newPages);
+    mutatePages(() => newPages);
     setSelectedSet(newSelected);
     toast.success(`${selectedSet.size} sayfa çoğaltıldı.`);
   };
@@ -338,18 +342,27 @@ export function PageOrganizerModal({
     }
 
     const filtered = localPages.filter((_, i) => !selectedSet.has(i));
-    setLocalPages(filtered);
+    mutatePages(() => filtered);
     setSelectedSet(new Set());
     toast.success("Seçili sayfalar silindi.");
   };
 
-  const handleAddBlankPage = () => {
-    const newPage: PageItem = {
-      index: localPages.length > 0 ? localPages[0].index : 0,
-      rotation: 0
-    };
-    setLocalPages((prev) => [...prev, newPage]);
-    toast.success("Yeni sayfa eklendi.");
+  const handleAddBlankPage = async () => {
+    try {
+      const sourceBytes = currentPdfBytes || pdfBytes;
+      const doc = sourceBytes
+        ? await PDFDocument.load(sourceBytes, { ignoreEncryption: true })
+        : await PDFDocument.create();
+      const refSize = doc.getPageCount() > 0 ? doc.getPage(0).getSize() : { width: 595.28, height: 841.89 };
+      const blankIndex = doc.getPageCount();
+      doc.addPage([refSize.width, refSize.height]);
+      const updatedBytes = await doc.save();
+      setCurrentPdfBytes(updatedBytes);
+      mutatePages((prev) => [...prev, { index: blankIndex, rotation: 0 }]);
+      toast.success("Gerçek boş sayfa eklendi.");
+    } catch (err: any) {
+      toast.error("Boş sayfa eklenemedi: " + (err?.message || ""));
+    }
   };
 
   const handleImportPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -392,10 +405,12 @@ export function PageOrganizerModal({
 
   const handleMovePage = (fromIdx: number, toIdx: number) => {
     if (toIdx < 0 || toIdx >= localPages.length) return;
-    const copy = [...localPages];
-    const [moved] = copy.splice(fromIdx, 1);
-    copy.splice(toIdx, 0, moved);
-    setLocalPages(copy);
+    mutatePages((prev) => {
+      const copy = [...prev];
+      const [moved] = copy.splice(fromIdx, 1);
+      copy.splice(toIdx, 0, moved);
+      return copy;
+    });
     setSelectedSet(new Set());
   };
 
@@ -405,7 +420,9 @@ export function PageOrganizerModal({
       toast.error("PDF verisi bulunamadı.");
       return;
     }
-    const targetIndices = selectedSet.size > 0 ? Array.from(selectedSet) : localPages.map((_, i) => i);
+    const targetIndices = selectedSet.size > 0
+      ? Array.from(selectedSet).sort((a, b) => a - b)
+      : localPages.map((_, i) => i);
     if (targetIndices.length === 0) return;
 
     try {
@@ -442,17 +459,37 @@ export function PageOrganizerModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-4xl bg-white rounded-xl shadow-2xl p-6 border border-slate-100 max-h-[90vh] flex flex-col">
-        <DialogTitle className="text-xl font-semibold text-slate-900 flex items-center justify-between">
+      <DialogContent className="sm:max-w-4xl bg-white dark:bg-slate-900 rounded-xl shadow-2xl p-6 border border-slate-100 dark:border-slate-800 max-h-[90vh] flex flex-col text-slate-900 dark:text-slate-100">
+        <DialogTitle className="text-xl font-semibold text-slate-900 dark:text-slate-100 flex items-center justify-between">
           <span>Gelişmiş Sayfa Düzenleyici</span>
-          <span className="text-xs font-normal text-slate-500">Toplam {localPages.length} Sayfa</span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={history.length === 0}
+              onClick={handleUndo}
+              title="Geri Al"
+              className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 disabled:opacity-35 hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={future.length === 0}
+              onClick={handleRedo}
+              title="Yinele"
+              className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 disabled:opacity-35 hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <span className="text-xs font-normal text-slate-500 dark:text-slate-400">Toplam {localPages.length} Sayfa</span>
+          </div>
         </DialogTitle>
-        <DialogDescription className="text-sm text-slate-500">
-          Sayfaları sürükleyip sıralayın, çoklu seçip döndürün, çoğaltın, silin, dışarıdan PDF sayfaları ekleyin veya aralığı dışa aktarın.
+        <DialogDescription className="text-sm text-slate-500 dark:text-slate-400">
+          Sayfaları sürükleyip sıralayın, çoklu seçip döndürün, çoğaltın, silin, gerçek boş sayfa veya dışarıdan PDF sayfaları ekleyin.
         </DialogDescription>
 
         {/* Action Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 border border-slate-200/90 rounded-lg mt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200/90 dark:border-slate-700 rounded-lg mt-3">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -544,9 +581,9 @@ export function PageOrganizerModal({
 
             <button
               type="button"
-              onClick={handleAddBlankPage}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-md transition-colors"
-              title="Yeni boş sayfa ekle"
+              onClick={() => void handleAddBlankPage()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-md transition-colors"
+              title="Yeni gerçek boş sayfa ekle"
             >
               <Plus className="w-3.5 h-3.5" />
               Boş Sayfa

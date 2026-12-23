@@ -1,7 +1,7 @@
 import type { WrappedPdfiumModule, PdfiumRuntimeMethods } from "@embedpdf/pdfium";
 import { PDFDocument, PDFName, PDFDict, PDFRef } from "pdf-lib";
 import pako from "pako";
-import { classifyPdfFontFamily } from "./pdf-fonts.ts";
+import { classifyPdfFontFamily, resolvePreviewCssFontFamily, type PdfFont } from "./pdf-fonts.ts";
 
 export type TextRemoval = { id: string; page: number; quad: number[] };
 
@@ -38,6 +38,8 @@ export type EditableText = TextRemoval & {
   color?: string;
   letterSpacing?: number;
   lineHeight?: number;
+  scaleX?: number;
+  originalWidth?: number;
   transform?: number[];
   charBoxes?: CharBox[];
   isOcr?: boolean;
@@ -109,7 +111,7 @@ function resolveStandardFontName(rep: {
   if (resolvedFam === "courier" || name.includes("courier")) {
     return isBold ? (isItalic ? "Courier-BoldOblique" : "Courier-Bold") : (isItalic ? "Courier-Oblique" : "Courier");
   }
-  if (resolvedFam === "serif" || name.includes("times")) {
+  if (resolvedFam === "times" || resolvedFam === "cambria" || resolvedFam === "serif" || name.includes("times")) {
     return isBold ? (isItalic ? "Times-BoldItalic" : "Times-Bold") : (isItalic ? "Times-Italic" : "Times-Roman");
   }
   return isBold ? (isItalic ? "Helvetica-BoldOblique" : "Helvetica-Bold") : (isItalic ? "Helvetica-Oblique" : "Helvetica");
@@ -381,10 +383,11 @@ export async function applyPdfTextReplacements(
             for (let x = 0; x < pageWidthPx; x++) {
               const srcIdx = rowStart + x * 4;
               const dstIdx = dstRow + x * 4;
-              pageRgbaData[dstIdx] = u8Mem[srcIdx + 2];     // R
+              // 0x10 = FPDF_REVERSE_BYTE_ORDER outputs RGBx directly (no R/B swap needed!)
+              pageRgbaData[dstIdx] = u8Mem[srcIdx];         // R
               pageRgbaData[dstIdx + 1] = u8Mem[srcIdx + 1]; // G
-              pageRgbaData[dstIdx + 2] = u8Mem[srcIdx];     // B
-              pageRgbaData[dstIdx + 3] = u8Mem[srcIdx + 3]; // A
+              pageRgbaData[dstIdx + 2] = u8Mem[srcIdx + 2]; // B
+              pageRgbaData[dstIdx + 3] = 255;               // A
             }
           }
           m.FPDFBitmap_Destroy(renderBmp);
@@ -659,20 +662,34 @@ export async function applyPdfTextReplacements(
             const { canvas, ctx } = await createUniversalCanvas(patchWidth, patchHeight);
             if (ctx) {
               let fontSize = Math.round(targetCapHeight * 1.45);
-              const isSerif = Boolean(rep.font === "serif" || rep.originalFontName?.toLowerCase().includes("times"));
-              const isMono = Boolean(rep.font === "courier" || rep.originalFontName?.toLowerCase().includes("courier"));
+              const resolvedRasterFam = classifyPdfFontFamily(rep.fontOverridden ? rep.font : (rep.originalFontName || rep.fontName || rep.font));
+              const isSerif = resolvedRasterFam === "times" || resolvedRasterFam === "cambria" || resolvedRasterFam === "serif";
+              const isMono = resolvedRasterFam === "courier";
+              const isCalibri = resolvedRasterFam === "calibri";
               const fontFamily = isMono
-                ? '"Courier New", "Courier", monospace'
+                ? '"Forma Mono", "Cousine", "Courier New", Courier, monospace'
                 : isSerif
-                  ? '"Times New Roman", "Times", serif'
-                  : '"Helvetica", "Arial", "Liberation Sans", sans-serif';
+                  ? '"Forma Times", "Tinos", "Times New Roman", Times, serif'
+                  : isCalibri
+                    ? '"Forma Calibri", "Carlito", Calibri, Arial, sans-serif'
+                    : '"Forma Sans", "Helvetica", "Arial", "Liberation Sans", sans-serif';
+              const isRasterBold = Boolean(
+                rep.bold ||
+                /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(rep.originalFontName || "") ||
+                targetStrokeWidth >= targetCapHeight * 0.175
+              );
+              const isRasterItalic = Boolean(
+                rep.italic ||
+                /italic|oblique|slanted/i.test(rep.originalFontName || "")
+              );
+              const fontWeightPrefix = `${isRasterItalic ? "italic " : ""}${isRasterBold ? "bold " : ""}`;
 
-              ctx.font = `bold ${fontSize}px ${fontFamily}`;
+              ctx.font = `${fontWeightPrefix}${fontSize}px ${fontFamily}`;
               let metrics = ctx.measureText(rep.text);
               const naturalAscent = metrics.actualBoundingBoxAscent || (fontSize * 0.70);
               if (naturalAscent > 0) {
                 fontSize = Math.round(fontSize * (targetCapHeight / naturalAscent));
-                ctx.font = `bold ${fontSize}px ${fontFamily}`;
+                ctx.font = `${fontWeightPrefix}${fontSize}px ${fontFamily}`;
                 metrics = ctx.measureText(rep.text);
               }
 
@@ -680,18 +697,19 @@ export async function applyPdfTextReplacements(
               let scaleX = expectedTextWidth / naturalWidth;
               let scaleY = 1.0;
               const targetRenderStroke = targetStrokeWidth;
-              const naturalStroke = (fontSize * scaleY) * 0.14;
+              const naturalStroke = (fontSize * scaleY) * (isRasterBold ? 0.14 : 0.09);
               const strokeDiff = Math.max(0, targetRenderStroke - naturalStroke);
               let lineWidth = strokeDiff;
 
               const isBrowser = typeof window !== "undefined";
-              const colorPreComp = fgR < 60
-                ? Math.max(2.5, fgR * 0.14)
+              const fgLum = 0.299 * fgR + 0.587 * fgG + 0.114 * fgB;
+              const colorPreComp = fgLum < 60
+                ? Math.max(2.5, fgLum * 0.14)
                 : (isBrowser ? 0.6 : 2.5);
-              const targetRenderColor = Math.max(0, fgR - colorPreComp);
-              let calibR = targetRenderColor;
-              let calibG = targetRenderColor;
-              let calibB = targetRenderColor;
+              const targetRenderLum = Math.max(0, fgLum - colorPreComp);
+              let calibR = Math.max(0, fgR - colorPreComp);
+              let calibG = Math.max(0, fgG - colorPreComp);
+              let calibB = Math.max(0, fgB - colorPreComp);
 
               const startXInPatch = minDX - patchLeft;
               const baselineInPatch = measuredBaseline - patchTop;
@@ -708,7 +726,7 @@ export async function applyPdfTextReplacements(
                 ctx.save();
                 ctx.translate(startXInPatch, baselineInPatch + bOff);
                 ctx.scale(sX, sY);
-                ctx.font = `bold ${fontSize}px ${fontFamily}`;
+                ctx.font = `${fontWeightPrefix}${fontSize}px ${fontFamily}`;
                 ctx.fillStyle = col;
                 ctx.strokeStyle = col;
                 ctx.lineWidth = lW;
@@ -724,14 +742,14 @@ export async function applyPdfTextReplacements(
 
               const evalPatch = (pImg: any) => {
                 let minPX = Infinity, maxPX = -Infinity, minPY = Infinity, maxPY = -Infinity;
-                let dCount = 0, dSumR = 0;
+                let dCount = 0, dSumLum = 0;
                 for (let py = 0; py < patchHeight; py++) {
                   for (let px = 0; px < patchWidth; px++) {
                     const idx = (py * patchWidth + px) * 4;
                     const lum = 0.299 * pImg.data[idx] + 0.587 * pImg.data[idx + 1] + 0.114 * pImg.data[idx + 2];
                     if (lum < darkThreshold) {
                       dCount++;
-                      dSumR += pImg.data[idx];
+                      dSumLum += lum;
                       if (px < minPX) minPX = px;
                       if (px > maxPX) maxPX = px;
                       if (py < minPY) minPY = py;
@@ -740,7 +758,7 @@ export async function applyPdfTextReplacements(
                   }
                 }
                 const rWidth = maxPX >= minPX ? maxPX - minPX + 1 : 0;
-                const rColor = dCount ? (dSumR / dCount) : 0;
+                const rColor = dCount ? (dSumLum / dCount) : 0;
 
                 const sRuns: number[] = [];
                 for (let py = minPY + 4; py <= maxPY - 4; py++) {
@@ -805,11 +823,11 @@ export async function applyPdfTextReplacements(
                   if (lineWidth < 0) lineWidth = 0;
                   adjusted = true;
                 }
-                if (ev.rColor > 0 && Math.abs(ev.rColor - targetRenderColor) > 0.4) {
-                  const colorDelta = ev.rColor - targetRenderColor;
-                  calibR -= colorDelta * 1.1;
-                  calibG -= colorDelta * 1.1;
-                  calibB -= colorDelta * 1.1;
+                if (ev.rColor > 0 && Math.abs(ev.rColor - targetRenderLum) > 0.4) {
+                  const colorDelta = ev.rColor - targetRenderLum;
+                  calibR = Math.max(0, Math.min(255, calibR - colorDelta * 1.1));
+                  calibG = Math.max(0, Math.min(255, calibG - colorDelta * 1.1));
+                  calibB = Math.max(0, Math.min(255, calibB - colorDelta * 1.1));
                   adjusted = true;
                 }
                 if (!adjusted) break;
@@ -1010,7 +1028,8 @@ function checkWatermarkMatchWithId(
       const candSpaceless = candNorm.replace(/[\s\-_.]/g, "");
       if (norm === candNorm || spaceless === candSpaceless) return { matched: true, candidateId: item.id };
       if (candNorm.length >= 4) {
-        const wordRegex = new RegExp(`(?:^|[^a-z0-9])${candNorm}(?:[^a-z0-9]|$)`, "i");
+        const escapedCand = candNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const wordRegex = new RegExp(`(?:^|[^a-z0-9])${escapedCand}(?:[^a-z0-9]|$)`, "i");
         if (wordRegex.test(norm)) {
           if (norm.length <= candNorm.length + 8 || norm.split(/\s+/).length <= 4) {
             return { matched: true, candidateId: item.id };
@@ -1035,7 +1054,8 @@ function checkWatermarkMatchWithId(
     const candSpaceless = candNorm.replace(/[\s\-_.]/g, "");
     if (norm === candNorm || spaceless === candSpaceless) return { matched: true };
     if (candNorm.length >= 4) {
-      const wordRegex = new RegExp(`(?:^|[^a-z0-9])${candNorm}(?:[^a-z0-9]|$)`, "i");
+      const escapedCand = candNorm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const wordRegex = new RegExp(`(?:^|[^a-z0-9])${escapedCand}(?:[^a-z0-9]|$)`, "i");
       if (wordRegex.test(norm)) {
         if (norm.length <= candNorm.length + 8 || norm.split(/\s+/).length <= 4) {
           return { matched: true };
@@ -1099,6 +1119,7 @@ export async function removePdfTextObjects(
 
       const objCount = m.FPDFPage_CountObjects(page);
       const toRemove: Array<{ obj: number; candidateId?: string }> = [];
+      let pageModified = false;
 
       for (let i = 0; i < objCount; i++) {
         const obj = m.FPDFPage_GetObject(page, i);
@@ -1120,7 +1141,8 @@ export async function removePdfTextObjects(
         } else if (type === 5) { // FPDF_PAGEOBJ_FORM
           if (m.FPDFFormObj_CountObjects && m.FPDFFormObj_GetObject && m.FPDFFormObj_RemoveObject) {
             const nestedCount = m.FPDFFormObj_CountObjects(obj);
-            for (let j = 0; j < nestedCount; j++) {
+            // Iterate backwards when removing nested objects so indices never shift past adjacent matches
+            for (let j = nestedCount - 1; j >= 0; j--) {
               const nestedObj = m.FPDFFormObj_GetObject(obj, j);
               if (nestedObj && m.FPDFPageObj_GetType(nestedObj) === 1) {
                 heap.HEAPU8.fill(0, bufPtr, bufPtr + bufferSize);
@@ -1133,6 +1155,7 @@ export async function removePdfTextObjects(
                   if (formMatch.matched) {
                     m.FPDFFormObj_RemoveObject(obj, nestedObj);
                     removedCount++;
+                    pageModified = true;
                     if (formMatch.candidateId) removedCandidateIds.add(formMatch.candidateId);
                   }
                 }
@@ -1145,11 +1168,12 @@ export async function removePdfTextObjects(
       for (const item of toRemove) {
         if (m.FPDFPage_RemoveObject(page, item.obj)) {
           removedCount++;
+          pageModified = true;
           if (item.candidateId) removedCandidateIds.add(item.candidateId);
         }
       }
 
-      if (toRemove.length > 0) {
+      if (pageModified) {
         m.FPDFPage_GenerateContent(page);
       }
 
@@ -2150,7 +2174,7 @@ export type PdfPageProxy = {
 };
 
 function parseColorArgs(args: any): string {
-  if (!args) return "#222222";
+  if (!args) return "#000000";
   if (typeof args === "string" && args.startsWith("#")) return args;
   if (Array.isArray(args)) {
     if (typeof args[0] === "string" && args[0].startsWith("#")) return args[0];
@@ -2162,18 +2186,30 @@ function parseColorArgs(args: any): string {
       return `#${r}${g}${b}`;
     }
   }
-  return "#222222";
+  return "#000000";
 }
 
 function parseGrayArg(args: any): string {
-  if (!args) return "#222222";
+  if (!args) return "#000000";
   const val = Array.isArray(args) ? args[0] : args;
   if (typeof val === "number") {
     const scale = val <= 1 ? 255 : 1;
     const h = Math.min(255, Math.max(0, Math.round(val * scale))).toString(16).padStart(2, "0");
     return `#${h}${h}${h}`;
   }
-  return "#222222";
+  return "#000000";
+}
+
+function parseCmykArgs(args: any): string {
+  if (!Array.isArray(args) || args.length < 4) return "#000000";
+  const c = Math.max(0, Math.min(1, Number(args[0]) || 0));
+  const m = Math.max(0, Math.min(1, Number(args[1]) || 0));
+  const y = Math.max(0, Math.min(1, Number(args[2]) || 0));
+  const k = Math.max(0, Math.min(1, Number(args[3]) || 0));
+  const r = Math.round(255 * (1 - c) * (1 - k)).toString(16).padStart(2, "0");
+  const g = Math.round(255 * (1 - m) * (1 - k)).toString(16).padStart(2, "0");
+  const b = Math.round(255 * (1 - y) * (1 - k)).toString(16).padStart(2, "0");
+  return `#${r}${g}${b}`;
 }
 
 function extractOpText(arg: any): string {
@@ -2528,8 +2564,8 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     try {
       const pdfjsLib = await import("pdfjs-dist");
       const OPS = pdfjsLib.OPS;
-      const colorStack: string[] = ["#222222"];
-      let currentColor = "#222222";
+      const colorStack: string[] = ["#000000"];
+      let currentColor = "#000000";
 
       for (let i = 0; i < opList.fnArray.length; i++) {
         const fn = opList.fnArray[i];
@@ -2541,10 +2577,12 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
           if (colorStack.length > 1) {
             currentColor = colorStack.pop()!;
           } else {
-            currentColor = colorStack[0] || "#222222";
+            currentColor = colorStack[0] || "#000000";
           }
         } else if (fn === OPS.setFillRGBColor || fn === OPS.setFillColorN) {
           currentColor = parseColorArgs(args);
+        } else if (fn === OPS.setFillCMYKColor) {
+          currentColor = parseCmykArgs(args);
         } else if (fn === OPS.setFillGray) {
           currentColor = parseGrayArg(args);
         } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
@@ -2565,8 +2603,11 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     const a = v[0]*t[0]+v[2]*t[1], b = v[1]*t[0]+v[3]*t[1];
     const c = v[0]*t[2]+v[2]*t[3], d = v[1]*t[2]+v[3]*t[3];
     const x = v[0]*t[4]+v[2]*t[5]+v[4], baseline = v[1]*t[4]+v[3]*t[5]+v[5];
-    const size = Math.hypot(c,d), angle = Math.atan2(b,a), w = item.width * Math.hypot(v[0],v[1]);
+    const size = Math.hypot(c,d), horizSize = Math.hypot(a,b), angle = Math.atan2(b,a), w = item.width * Math.hypot(v[0],v[1]);
     if (!Number.isFinite(x) || !Number.isFinite(baseline) || !Number.isFinite(size) || !Number.isFinite(w) || size <= 0 || w <= 0) return [];
+    const scaleX = (horizSize > 0 && Number.isFinite(horizSize))
+      ? Math.max(0.5, Math.min(2.0, Math.round((horizSize / size) * 1000) / 1000))
+      : 1;
     const style = content.styles[item.fontName] || {};
     const ascent: number = (typeof style.ascent === "number" && Number.isFinite(style.ascent)) ? style.ascent : 0.85;
     const descent: number = (typeof style.descent === "number" && Number.isFinite(style.descent)) ? style.descent : -0.2;
@@ -2585,7 +2626,8 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     };
 
     const str = item.str.trim();
-    let itemColor = "#222222";
+    const leadSpaces = item.str.length - item.str.trimStart().length;
+    let itemColor = "#000000";
     if (opTextEntries.length > 0) {
       let found = false;
       for (let k = opIdx; k < opTextEntries.length; k++) {
@@ -2610,7 +2652,7 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     const maxMatchDist = Math.max(25, size * 3);
 
     // Match exact PDFium charBoxes inside this item's PDF quad first so font/weight/color
-    // stay 100% accurate even when adjacent items share a line or paragraph.
+    // stay 100% accurate AND keep 1:1 index alignment with item.str (including leading spaces!).
     let itemCharBoxes: CharBox[] | undefined = undefined;
     if (pdfiumChars.length > 0) {
       const strNorm = str;
@@ -2634,7 +2676,26 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
         }
       }
       if (bestCharIdx >= 0) {
-        itemCharBoxes = pdfiumChars.slice(bestCharIdx, bestCharIdx + strNorm.length);
+        const matched = pdfiumChars.slice(bestCharIdx, bestCharIdx + strNorm.length);
+        if (leadSpaces > 0) {
+          const refChar = matched[0];
+          const padBoxes: CharBox[] = Array.from({ length: leadSpaces }, () => ({
+            char: " ",
+            left: 0,
+            right: 0,
+            bottom: refChar?.bottom ?? qMinY,
+            top: refChar?.top ?? qMaxY,
+            size: refChar?.size ?? size,
+            weight: refChar?.weight ?? 400,
+            fontName: refChar?.fontName ?? "",
+            color: refChar?.color ?? itemColor,
+            isBold: refChar?.isBold ?? false,
+            isItalic: refChar?.isItalic ?? false
+          }));
+          itemCharBoxes = [...padBoxes, ...matched];
+        } else {
+          itemCharBoxes = matched;
+        }
       } else {
         // Fallback: collect non-empty charBoxes geometrically inside this item's quad
         const boxChars = pdfiumChars.filter(ch => {
@@ -2643,7 +2704,11 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
           const cy = (ch.bottom + ch.top) / 2;
           return cx >= qMinX - 2 && cx <= qMaxX + 2 && cy >= qMinY - 2 && cy <= qMaxY + 2;
         });
-        if (boxChars.length > 0) itemCharBoxes = boxChars;
+        if (boxChars.length > 0 && boxChars.length === item.str.length) {
+          itemCharBoxes = boxChars;
+        } else if (boxChars.length > 0) {
+          itemCharBoxes = boxChars;
+        }
       }
     }
 
@@ -2699,9 +2764,9 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     const italic = firstValidChar ? (charItalic || Boolean(matchedRun?.isItalic)) : (matchedRun ? matchedRun.isItalic : fontInfo.italic);
     const finalFontName = firstValidChar?.fontName || matchedRun?.fontName || fontInfo.originalFontName;
     const finalFontWeight = bold ? 700 : (matchedRun && matchedRun.fontWeight >= 600 ? matchedRun.fontWeight : fontInfo.fontWeight);
-    // Keep CTM-scaled pdfjs size unless PDFium's raw Tf size closely agrees (prevents CTM-scaled Tf=1 becoming 1pt!)
+    // Keep exact CTM-scaled pdfjs rendered point size; only adopt PDFium's raw Tf size when within 0.35pt rounding
     const candidateRunSize = matchedRun?.fontSize ?? 0;
-    const runSizeValid = candidateRunSize >= 3 && Math.abs(candidateRunSize - size) <= Math.max(1.5, size * 0.25);
+    const runSizeValid = candidateRunSize >= 3 && Math.abs(candidateRunSize - size) <= 0.35;
     const finalSize = runSizeValid ? candidateRunSize : size;
     const finalColor = firstValidChar?.color || matchedRun?.color || itemColor;
 
@@ -2719,6 +2784,8 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
       w,
       h: finalSize * (ascent - descent),
       size: finalSize,
+      scaleX,
+      originalWidth: w,
       angle: angle * 180 / Math.PI,
       fontName: finalFontName || style.fontFamily || item.fontName,
       fontFamily,
@@ -3625,7 +3692,8 @@ export interface SubstringGlyphMetrics {
   height: number;
   baseline: number;
   fontSize: number;
-  fontFamily: "sans" | "serif" | "roboto" | "courier";
+  scaleX: number;
+  fontFamily: PdfFont;
   originalFontName: string;
   isBold: boolean;
   isItalic: boolean;
@@ -3660,8 +3728,8 @@ export function calculateSubstringGlyphMetricsSync(
 
   const fallbackFontFamily = classifyPdfFontFamily(fallbackFontName);
 
-  // 1. If character-level bounding boxes are attached from PDFium:
-  if (item.charBoxes && item.charBoxes.length > 0) {
+  // 1. If character-level bounding boxes are attached from PDFium (and index-aligned with itemText):
+  if (item.charBoxes && item.charBoxes.length >= matchStart + matchLength) {
     const targetChars = item.charBoxes.slice(matchStart, matchStart + matchLength).filter(c => c.left !== 0 || c.right !== 0);
     if (targetChars.length > 0) {
       const minLeft = Math.min(...targetChars.map(c => c.left));
@@ -3679,7 +3747,7 @@ export function calculateSubstringGlyphMetricsSync(
       const char0 = targetChars[0];
       const targetFontName = char0.fontName || fallbackFontName;
       const candidateCharSize = char0.size > 0 ? char0.size : item.size;
-      const targetSize = (candidateCharSize >= 3 && Math.abs(candidateCharSize - item.size) <= Math.max(1.5, item.size * 0.25))
+      const targetSize = (candidateCharSize >= 3 && Math.abs(candidateCharSize - item.size) <= 0.35)
         ? candidateCharSize
         : item.size;
       const targetBold = targetChars.some(c => c.isBold || c.weight >= 600 || /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(c.fontName));
@@ -3700,6 +3768,7 @@ export function calculateSubstringGlyphMetricsSync(
         height: item.h,
         baseline: item.y + item.size,
         fontSize: targetSize,
+        scaleX: item.scaleX ?? 1,
         fontFamily: targetFontFam,
         originalFontName: targetFontName,
         isBold: targetBold,
@@ -3720,12 +3789,8 @@ export function calculateSubstringGlyphMetricsSync(
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
       if (ctx) {
-        const fontFamCss = fallbackFontFamily === "courier"
-          ? "'Courier New', Courier, monospace"
-          : fallbackFontFamily === "serif"
-          ? "Lora, Georgia, serif"
-          : "Forma Sans, Helvetica, Arial, sans-serif";
-        ctx.font = `${fallbackBold ? "bold " : ""}${item.size}px ${fontFamCss}`;
+        const fontFamCss = resolvePreviewCssFontFamily(fallbackFontFamily, fallbackFontName, false);
+        ctx.font = `${fallbackItalic ? "italic " : ""}${fallbackBold ? "bold " : ""}${item.size}px ${fontFamCss}`;
         prefixW = ctx.measureText(itemText.slice(0, matchStart)).width;
         targetW = ctx.measureText(itemText.slice(matchStart, matchStart + matchLength)).width;
         totalW = ctx.measureText(itemText).width || item.w;
@@ -3750,12 +3815,13 @@ export function calculateSubstringGlyphMetricsSync(
 
   return {
     targetQuad,
-    startX: item.x + prefixW,
+    startX: item.x + ratioStart * item.w,
     startY: item.y,
-    width: Math.max(10, targetW),
+    width: Math.max(6, (ratioEnd - ratioStart) * item.w),
     height: item.h,
     baseline: item.y + item.size,
     fontSize: item.size,
+    scaleX: item.scaleX ?? 1,
     fontFamily: fallbackFontFamily,
     originalFontName: fallbackFontName,
     isBold: fallbackBold,

@@ -4,6 +4,8 @@ import React from "react";
 import {
   Bold,
   Italic,
+  Underline,
+  Strikethrough,
   Trash2,
   Check,
   MousePointer2,
@@ -98,6 +100,8 @@ export function TextEditControls({
   const currentLetterSpacing = Number(selectedMark.letterSpacing ?? 0);
   const isBold = Boolean(selectedMark.bold);
   const isItalic = Boolean(selectedMark.italic);
+  const isUnderline = Boolean(selectedMark.underline);
+  const isStrikethrough = Boolean(selectedMark.strikethrough);
   const currentColor = selectedMark.color || "#222222";
   const currentAlign = selectedMark.align || "left";
   const originalFontLabel = cleanDisplayFontName(selectedMark.originalFontName);
@@ -232,6 +236,40 @@ export function TextEditControls({
         }`}
       >
         <Italic size={15} />
+      </button>
+
+      {/* Underline Toggle */}
+      <button
+        type="button"
+        aria-label="Altı çizili"
+        aria-pressed={isUnderline}
+        title="Altı Çizili (Underline)"
+        disabled={disabled}
+        onClick={() => onUpdateFormat({ underline: !isUnderline })}
+        className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
+          isUnderline
+            ? "bg-indigo-100 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 font-bold border border-indigo-200 dark:border-indigo-400/40"
+            : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent"
+        }`}
+      >
+        <Underline size={15} />
+      </button>
+
+      {/* Strikethrough Toggle */}
+      <button
+        type="button"
+        aria-label="Üstü çizili"
+        aria-pressed={isStrikethrough}
+        title="Üstü Çizili (Strikethrough)"
+        disabled={disabled}
+        onClick={() => onUpdateFormat({ strikethrough: !isStrikethrough })}
+        className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
+          isStrikethrough
+            ? "bg-indigo-100 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-200 font-bold border border-indigo-200 dark:border-indigo-400/40"
+            : "text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-transparent"
+        }`}
+      >
+        <Strikethrough size={15} />
       </button>
 
       {/* Alignment */}

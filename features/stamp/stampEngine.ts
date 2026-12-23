@@ -86,9 +86,9 @@ export function renderStampSvg(config: StampConfig): string {
     const rInner = 136;
     const bw = config.borderWidth || 3.5;
 
-    const companyName = escapeXml(config.companyName.toUpperCase());
-    const subtitle = escapeXml(config.subtitle.toUpperCase());
-    const statusText = escapeXml(config.statusText.toUpperCase());
+    const companyName = escapeXml(config.companyName.toLocaleUpperCase('tr-TR'));
+    const subtitle = escapeXml(config.subtitle.toLocaleUpperCase('tr-TR'));
+    const statusText = escapeXml(config.statusText.toLocaleUpperCase('tr-TR'));
     const date = escapeXml(config.date);
 
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">
@@ -133,8 +133,8 @@ export function renderStampSvg(config: StampConfig): string {
   const cy = h / 2;
   const bw = config.borderWidth || 3.5;
 
-  const companyName = escapeXml(config.companyName.toUpperCase());
-  const statusText = escapeXml(config.statusText.toUpperCase());
+  const companyName = escapeXml(config.companyName.toLocaleUpperCase('tr-TR'));
+  const statusText = escapeXml(config.statusText.toLocaleUpperCase('tr-TR'));
   const subtitle = escapeXml(config.subtitle || 'TİCARET SİCİL NO: 938210');
   const signerName = escapeXml(config.signerName || 'Yetkili Onay');
   const date = escapeXml(config.date);

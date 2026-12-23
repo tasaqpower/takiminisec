@@ -30,6 +30,7 @@ interface SecurityDialogProps {
   onOpenChange: (open: boolean) => void;
   pdfBytes?: Uint8Array;
   fileName?: string;
+  defaultTab?: "kvkk" | "metadata" | "encrypt" | "unlock";
   onApplySanitizedBytes?: (newBytes: Uint8Array) => void;
 }
 
@@ -38,9 +39,10 @@ export function SecurityDialog({
   onOpenChange,
   pdfBytes,
   fileName = "belge.pdf",
+  defaultTab = "kvkk",
   onApplySanitizedBytes
 }: SecurityDialogProps) {
-  const [activeTab, setActiveTab] = useState("metadata");
+  const [activeTab, setActiveTab] = useState<string>(defaultTab);
   const [metadata, setMetadata] = useState<PdfMetadata | null>(null);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -66,12 +68,15 @@ export function SecurityDialog({
   const [hasScanned, setHasScanned] = useState(false);
 
   useEffect(() => {
+    if (open) {
+      setActiveTab(defaultTab);
+    }
     if (open && pdfBytes) {
       getPdfMetadata(pdfBytes)
         .then((meta) => setMetadata(meta))
         .catch(() => setMetadata(null));
     }
-  }, [open, pdfBytes]);
+  }, [open, pdfBytes, defaultTab]);
 
   const handleScanKvkk = async () => {
     if (!pdfBytes) {
@@ -224,18 +229,18 @@ export function SecurityDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl bg-white rounded-xl shadow-2xl p-6 border border-slate-100 max-h-[90vh] overflow-y-auto text-slate-900">
-        <DialogTitle className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-          <ShieldCheck className="w-5 h-5 text-indigo-600" />
+      <DialogContent className="sm:max-w-2xl bg-white dark:bg-slate-900 rounded-xl shadow-2xl p-6 border border-slate-100 dark:border-slate-800 max-h-[90vh] overflow-y-auto text-slate-900 dark:text-slate-100">
+        <DialogTitle className="text-xl font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+          <ShieldCheck className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
           Gizlilik ve Güvenlik Araçları
         </DialogTitle>
-        <DialogDescription className="text-xs text-slate-500 mt-1">
+        <DialogDescription className="text-xs text-slate-500 dark:text-slate-400 mt-1">
           Belgenizi koruyun: KVKK hassas verilerini otomatik maskeleyin, üstverileri temizleyin, AES-256 ile şifreleyin.
         </DialogDescription>
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className="mt-4">
-          <TabsList className="grid grid-cols-4 bg-slate-100 p-1 rounded-lg">
-            <TabsTrigger value="kvkk" className="text-xs font-semibold text-indigo-700 data-[state=active]:bg-white data-[state=active]:shadow-sm">
+          <TabsList className="grid grid-cols-4 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg">
+            <TabsTrigger value="kvkk" className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:shadow-sm">
               KVKK &amp; Sansür
             </TabsTrigger>
             <TabsTrigger value="metadata" className="text-xs font-medium">

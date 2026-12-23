@@ -17,6 +17,7 @@ import {
   type SearchOptions
 } from "./searchEngine";
 import { canEncodeWinAnsi } from "@/lib/documents";
+import { classifyPdfFontFamily, resolvePreviewCssFontFamily } from "@/lib/pdf-fonts";
 import { calculateSubstringGlyphMetricsSync } from "@/lib/pdf-text";
 import { toast } from "sonner";
 
@@ -28,24 +29,19 @@ interface FindReplaceBarProps {
   pdfBytes?: Uint8Array | null;
   onUpdateMarks?: (updatedMarks: any[]) => void;
   onReplace?: (payload: { updatedMarks: any[]; newMarks: any[]; newRemovals: any[] }) => void;
+  onMatchesChange?: (matches: SearchMatch[], activeIndex: number) => void;
   currentPage: number;
   onNavigatePage: (pageIndex: number) => void;
 }
 
-function doesReplacementFitInWidth(replacement: string, fontFamily: string, isBold: boolean, fontSize: number, maxWidth: number): boolean {
+function doesReplacementFitInWidth(replacement: string, fontFamily: string, isBold: boolean, fontSize: number, maxWidth: number, scaleX = 1): boolean {
   if (typeof document !== "undefined" && typeof document.createElement === "function") {
     try {
       const ctx = document.createElement("canvas").getContext("2d");
       if (ctx) {
-        const fam = fontFamily === "courier"
-          ? "'Courier New', Courier, monospace"
-          : fontFamily === "serif"
-          ? "Lora, Georgia, serif"
-          : fontFamily === "roboto"
-          ? "Roboto, Arial, sans-serif"
-          : "Liberation Sans, Helvetica, Arial, sans-serif";
+        const fam = resolvePreviewCssFontFamily(classifyPdfFontFamily(fontFamily), fontFamily, false);
         ctx.font = `${isBold ? "bold " : ""}${fontSize}px ${fam}`;
-        return ctx.measureText(replacement).width <= maxWidth + 1.5;
+        return (ctx.measureText(replacement).width * scaleX) <= maxWidth + 1.5;
       }
     } catch {}
   }
@@ -62,11 +58,14 @@ function computeFontMatchQuality(
   const origLower = (originalFontName || "").toLowerCase();
   const isExact = (
     (origLower.includes("liberation") && fontVal === "sans") ||
+    ((origLower.includes("times") || origLower.includes("tinos")) && fontVal === "times") ||
+    ((origLower.includes("calibri") || origLower.includes("carlito")) && fontVal === "calibri") ||
+    ((origLower.includes("cambria") || origLower.includes("caladea")) && fontVal === "cambria") ||
+    ((origLower.includes("courier") || origLower.includes("cousine")) && fontVal === "courier") ||
     (origLower.includes("roboto") && fontVal === "roboto") ||
     (origLower.includes("lora") && fontVal === "serif") ||
-    (origLower.includes("courier") && fontVal === "courier") ||
     (origLower.includes("helvetica") && canEncodeWinAnsi(text)) ||
-    (origLower.includes("times") && canEncodeWinAnsi(text))
+    (origLower.includes("arial") && fontVal === "sans")
   );
   return isExact ? "aynı font korundu" : "yaklaşık eşleşme";
 }
@@ -79,6 +78,7 @@ export function FindReplaceBar({
   pdfBytes,
   onUpdateMarks,
   onReplace,
+  onMatchesChange,
   currentPage,
   onNavigatePage
 }: FindReplaceBarProps) {
@@ -90,7 +90,7 @@ export function FindReplaceBar({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [scope, setScope] = useState<"all" | "current" | "custom">("all");
   const [pageRange, setPageRange] = useState("");
-  const [allowApproximateFont, setAllowApproximateFont] = useState(false);
+  const [allowApproximateFont, setAllowApproximateFont] = useState(true);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -136,7 +136,7 @@ export function FindReplaceBar({
     });
   }, [marks, originalTexts, query, caseSensitive, wholeWord, scope, targetPageScope]);
 
-  // Clamp current match index
+  // Clamp current match index & notify workspace for live canvas highlighting
   useEffect(() => {
     if (matches.length === 0) {
       setCurrentIndex(0);
@@ -144,6 +144,15 @@ export function FindReplaceBar({
       setCurrentIndex(0);
     }
   }, [matches.length, currentIndex]);
+
+  useEffect(() => {
+    if (!onMatchesChange) return;
+    if (!open || !query.trim()) {
+      onMatchesChange([], 0);
+    } else {
+      onMatchesChange(matches, currentIndex);
+    }
+  }, [open, query, matches, currentIndex, onMatchesChange]);
 
   // Jump to match page when index changes
   const jumpToMatch = (idx: number) => {
@@ -204,15 +213,19 @@ export function FindReplaceBar({
         replacement
       );
       let removalQuad = et.quad;
+      let removalId = et.id;
+      let originalTextSlice = et.text;
+      let originalWidthSlice = et.originalWidth ?? et.w;
       let markX = et.x;
       let markY = et.y;
       let markW = Math.max(10, et.w);
       let markText = newText;
       let markSize = Math.round((et.size || 12) * 100) / 100;
-      let fontVal = et.fontFamily === 'serif' ? 'serif' : et.fontFamily === 'courier' ? 'courier' : et.fontFamily === 'roboto' ? 'roboto' : 'sans';
+      let markScaleX = et.scaleX ?? 1;
+      let fontVal = classifyPdfFontFamily(et.originalFontName || et.fontName || et.fontFamily);
       let isItemBold = Boolean(et.bold || et.originalFontName?.toLowerCase().includes("bold") || et.fontName?.toLowerCase().includes("bold"));
       let isItemItalic = Boolean(et.italic || et.originalFontName?.toLowerCase().includes("italic") || et.originalFontName?.toLowerCase().includes("oblique"));
-      let markColor = et.color || "#1e293b";
+      let markColor = et.color || "#000000";
       let markFontName = et.originalFontName || et.fontName;
       let fontMatchQuality = computeFontMatchQuality(markFontName, fontVal, newText, isOcr);
       const additionalMarks: any[] = [];
@@ -226,14 +239,18 @@ export function FindReplaceBar({
           currentMatch.matchLength,
           replacement
         );
-        const fitsBeforeSuffix = !hasSuffix || doesReplacementFitInWidth(replacement, metrics.fontFamily, metrics.isBold, metrics.fontSize, metrics.width);
+        const fitsBeforeSuffix = !hasSuffix || doesReplacementFitInWidth(replacement, metrics.fontFamily, metrics.isBold, metrics.fontSize, metrics.width, metrics.scaleX);
         if (fitsBeforeSuffix) {
           removalQuad = metrics.targetQuad;
+          removalId = `${et.id}-sub-${currentMatch.matchStart}-${currentMatch.matchLength}-${Date.now().toString(36)}`;
+          originalTextSlice = et.text.slice(currentMatch.matchStart, currentMatch.matchStart + currentMatch.matchLength);
+          originalWidthSlice = metrics.width;
           markX = metrics.startX;
           markY = metrics.startY;
           markW = metrics.width;
           markText = replacement;
           markSize = Math.round(metrics.fontSize * 100) / 100;
+          markScaleX = metrics.scaleX ?? (et.scaleX ?? 1);
           fontVal = metrics.fontFamily;
           isItemBold = metrics.isBold;
           isItemItalic = metrics.isItalic;
@@ -280,15 +297,27 @@ export function FindReplaceBar({
         });
       }
 
-      const newRemoval = { id: et.id, page: et.page, quad: removalQuad };
+      if (!allowApproximateFont && fontMatchQuality === "yaklaşık eşleşme") {
+        toast.warning("Bu satırın özel yazı tipi yeni karakterler için yaklaşık font gerektirir. Devam etmek için alttaki onay kutusunu işaretleyin.");
+        return;
+      }
+
+      const newRemoval = { id: removalId, page: et.page, quad: removalQuad };
+      const finalY = isOcr ? (((et as any).ocrOriginalBounds?.y || et.y) + ((et as any).ocrOriginalBounds?.h || et.h) - (et.size || 12)) : markY;
       const newMark = {
         id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         kind: "text",
         page: et.page,
         x: markX,
-        y: isOcr ? (((et as any).ocrOriginalBounds?.y || et.y) + ((et as any).ocrOriginalBounds?.h || et.h) - (et.size || 12)) : markY,
+        y: finalY,
+        w: markW,
+        originalX: markX,
+        originalY: finalY,
+        originalSize: markSize,
+        originalWidth: originalWidthSlice,
+        scaleX: markScaleX,
         text: markText,
-        originalText: et.text,
+        originalText: originalTextSlice,
         size: markSize,
         font: fontVal,
         color: markColor,
@@ -297,7 +326,7 @@ export function FindReplaceBar({
         angle: et.angle || 0,
         originalFontName: markFontName,
         fontMatchQuality,
-        sourceId: et.id
+        sourceId: removalId
       };
       additionalMarks.push(newMark);
 
@@ -318,7 +347,7 @@ export function FindReplaceBar({
       const removals = items.map((et: any) => ({ id: et.id, page: et.page, quad: et.quad }));
       const isItemBold = Boolean(first.bold || first.originalFontName?.toLowerCase().includes("bold") || first.fontName?.toLowerCase().includes("bold"));
       const isItemItalic = Boolean(first.italic || first.originalFontName?.toLowerCase().includes("italic") || first.originalFontName?.toLowerCase().includes("oblique"));
-      const fontVal = first.fontFamily === 'serif' ? 'serif' : first.fontFamily === 'courier' ? 'courier' : first.fontFamily === 'roboto' ? 'roboto' : 'sans';
+      const fontVal = classifyPdfFontFamily(first.originalFontName || first.fontName || first.fontFamily);
       const fontMatchQuality = computeFontMatchQuality(first.originalFontName || first.fontName, fontVal, replacement, isOcr);
 
       const newMark = {
@@ -327,10 +356,17 @@ export function FindReplaceBar({
         page: first.page,
         x: currentMatch.bounds?.x ?? first.x,
         y: currentMatch.bounds?.y ?? first.y,
+        w: currentMatch.bounds?.w ?? first.w,
+        originalX: currentMatch.bounds?.x ?? first.x,
+        originalY: currentMatch.bounds?.y ?? first.y,
+        originalSize: Math.round((first.size || 12) * 100) / 100,
+        originalWidth: currentMatch.bounds?.w ?? first.w,
+        scaleX: first.scaleX ?? 1,
         text: replacement,
+        originalText: currentMatch.sourceText,
         size: Math.round((first.size || 12) * 100) / 100,
         font: fontVal,
-        color: first.color || "#1e293b",
+        color: first.color || "#000000",
         bold: isItemBold,
         italic: isItemItalic,
         angle: first.angle || 0,
@@ -407,9 +443,14 @@ export function FindReplaceBar({
         );
 
         if (canUseSurgical && single && singleMetrics) {
+          const fq = computeFontMatchQuality(singleMetrics.originalFontName, singleMetrics.fontFamily, replacement, false);
+          if (!allowApproximateFont && fq === "yaklaşık eşleşme") continue;
+          const subId = `${et.id}-sub-${single.matchStart}-${single.matchLength}-${count}`;
+          const subOrig = et.text.slice(single.matchStart, single.matchStart + single.matchLength);
+          const mSize = Math.round(singleMetrics.fontSize * 100) / 100;
           count++;
           newRemovals.push({
-            id: et.id,
+            id: subId,
             page: et.page,
             quad: singleMetrics.targetQuad
           });
@@ -419,17 +460,23 @@ export function FindReplaceBar({
             page: et.page,
             x: singleMetrics.startX,
             y: singleMetrics.startY,
+            w: singleMetrics.width,
+            originalX: singleMetrics.startX,
+            originalY: singleMetrics.startY,
+            originalSize: mSize,
+            originalWidth: singleMetrics.width,
+            scaleX: singleMetrics.scaleX ?? (et.scaleX ?? 1),
             text: replacement,
-            originalText: et.text,
-            size: Math.round(singleMetrics.fontSize * 100) / 100,
+            originalText: subOrig,
+            size: mSize,
             font: singleMetrics.fontFamily,
             color: singleMetrics.color,
             bold: singleMetrics.isBold,
             italic: singleMetrics.isItalic,
             angle: et.angle || 0,
             originalFontName: singleMetrics.originalFontName,
-            fontMatchQuality: computeFontMatchQuality(singleMetrics.originalFontName, singleMetrics.fontFamily, replacement, false),
-            sourceId: et.id
+            fontMatchQuality: fq,
+            sourceId: subId
           });
         } else {
           // Full item replacement (also merges multiple hits on the same line cleanly!)
@@ -437,11 +484,14 @@ export function FindReplaceBar({
           const sortedHits = [...hitList].sort((a, b) => b.matchStart - a.matchStart);
           for (const h of sortedHits) {
             text = replaceMatchInText(text, h.matchStart, h.matchLength, replacement);
-            count++;
           }
           const isItemBold = Boolean(et.bold || et.originalFontName?.toLowerCase().includes("bold") || et.fontName?.toLowerCase().includes("bold"));
           const isItemItalic = Boolean(et.italic || et.originalFontName?.toLowerCase().includes("italic") || et.originalFontName?.toLowerCase().includes("oblique"));
-          const fontVal = et.fontFamily === 'serif' ? 'serif' : et.fontFamily === 'courier' ? 'courier' : et.fontFamily === 'roboto' ? 'roboto' : 'sans';
+          const fontVal = classifyPdfFontFamily(et.originalFontName || et.fontName || et.fontFamily);
+          const fq = computeFontMatchQuality(et.originalFontName || et.fontName, fontVal, text, false);
+          if (!allowApproximateFont && fq === "yaklaşık eşleşme") continue;
+          count += sortedHits.length;
+          const mSize = Math.round((et.size || 12) * 100) / 100;
           newRemovals.push({ id: et.id, page: et.page, quad: et.quad });
           newMarks.push({
             id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -449,16 +499,22 @@ export function FindReplaceBar({
             page: et.page,
             x: et.x,
             y: et.y,
+            w: et.w,
+            originalX: et.x,
+            originalY: et.y,
+            originalSize: mSize,
+            originalWidth: et.originalWidth ?? et.w,
+            scaleX: et.scaleX ?? 1,
             text,
             originalText: et.text,
-            size: Math.round((et.size || 12) * 100) / 100,
+            size: mSize,
             font: fontVal,
-            color: et.color || "#1e293b",
+            color: et.color || "#000000",
             bold: isItemBold,
             italic: isItemItalic,
             angle: et.angle || 0,
             originalFontName: et.originalFontName || et.fontName,
-            fontMatchQuality: computeFontMatchQuality(et.originalFontName || et.fontName, fontVal, text, false),
+            fontMatchQuality: fq,
             sourceId: et.id
           });
         }
@@ -547,8 +603,9 @@ export function FindReplaceBar({
       const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
       const isItemBold = Boolean(first.bold || first.originalFontName?.toLowerCase().includes("bold") || first.fontName?.toLowerCase().includes("bold"));
       const isItemItalic = Boolean(first.italic || first.originalFontName?.toLowerCase().includes("italic") || first.originalFontName?.toLowerCase().includes("oblique"));
-      const fontVal = first.fontFamily === 'serif' ? 'serif' : first.fontFamily === 'courier' ? 'courier' : first.fontFamily === 'roboto' ? 'roboto' : 'sans';
+      const fontVal = classifyPdfFontFamily(first.originalFontName || first.fontName || first.fontFamily);
       const fontMatchQuality = computeFontMatchQuality(first.originalFontName || first.fontName, fontVal, replacement, isOcr);
+      const mSize = Math.round((first.size || 12) * 100) / 100;
 
       newMarks.push({
         id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -556,10 +613,17 @@ export function FindReplaceBar({
         page: first.page,
         x: sm.bounds?.x ?? first.x,
         y: sm.bounds?.y ?? first.y,
+        w: sm.bounds?.w ?? first.w,
+        originalX: sm.bounds?.x ?? first.x,
+        originalY: sm.bounds?.y ?? first.y,
+        originalSize: mSize,
+        originalWidth: sm.bounds?.w ?? first.w,
+        scaleX: first.scaleX ?? 1,
         text: replacement,
-        size: Math.round((first.size || 12) * 10) / 10,
+        originalText: sm.sourceText,
+        size: mSize,
         font: fontVal,
-        color: first.color || "#1e293b",
+        color: first.color || "#000000",
         bold: isItemBold,
         italic: isItemItalic,
         angle: first.angle || 0,
@@ -582,7 +646,7 @@ export function FindReplaceBar({
 
   return (
     <div
-      className="absolute top-4 right-6 z-40 bg-white/95 backdrop-blur-md shadow-2xl border border-slate-200/90 rounded-xl p-2.5 w-96 text-xs text-slate-700 animate-in fade-in slide-in-from-top-2 duration-150"
+      className="absolute top-4 right-6 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shadow-2xl border border-slate-200/90 dark:border-slate-700 rounded-xl p-2.5 w-96 text-xs text-slate-700 dark:text-slate-200 animate-in fade-in slide-in-from-top-2 duration-150"
       onKeyDown={(e) => {
         if (e.key === "Escape") {
           onClose();
@@ -594,8 +658,8 @@ export function FindReplaceBar({
         <button
           type="button"
           onClick={() => setShowReplace(!showReplace)}
-          className={`p-1 rounded hover:bg-slate-100 transition-transform duration-150 ${
-            showReplace ? "rotate-90 text-indigo-600" : "text-slate-400"
+          className={`p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 transition-transform duration-150 ${
+            showReplace ? "rotate-90 text-indigo-600 dark:text-indigo-400" : "text-slate-400"
           }`}
           title={showReplace ? "Değiştir bölmesini gizle" : "Değiştir bölmesini aç"}
         >
@@ -611,11 +675,13 @@ export function FindReplaceBar({
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                e.preventDefault();
                 if (e.shiftKey) handlePrev();
                 else handleNext();
               }
             }}
-            className="w-full pl-7 pr-16 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            className="w-full pl-7 pr-16 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-xs text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-indigo-500"
           />
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-2" />
 
@@ -682,13 +748,13 @@ export function FindReplaceBar({
       </div>
 
       {/* Scope Selector */}
-      <div className="flex items-center gap-1 mt-2 pt-1.5 border-t border-slate-100 text-[11px]">
+      <div className="flex items-center gap-1 mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px]">
         <span className="text-slate-400 mr-1">Kapsam:</span>
         <button
           type="button"
           onClick={() => setScope("all")}
           className={`px-2 py-0.5 rounded font-medium transition-colors ${
-            scope === "all" ? "bg-indigo-100 text-indigo-700" : "text-slate-500 hover:bg-slate-100"
+            scope === "all" ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-200" : "text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
           }`}
         >
           Tüm Belge
@@ -697,7 +763,7 @@ export function FindReplaceBar({
           type="button"
           onClick={() => setScope("current")}
           className={`px-2 py-0.5 rounded font-medium transition-colors ${
-            scope === "current" ? "bg-indigo-100 text-indigo-700" : "text-slate-500 hover:bg-slate-100"
+            scope === "current" ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-200" : "text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
           }`}
         >
           Geçerli Sayfa ({currentPage + 1})
@@ -706,7 +772,7 @@ export function FindReplaceBar({
           type="button"
           onClick={() => setScope("custom")}
           className={`px-2 py-0.5 rounded font-medium transition-colors ${
-            scope === "custom" ? "bg-indigo-100 text-indigo-700" : "text-slate-500 hover:bg-slate-100"
+            scope === "custom" ? "bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-200" : "text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
           }`}
         >
           Seçili Sayfalar
@@ -717,27 +783,27 @@ export function FindReplaceBar({
             placeholder="Örn: 1-3, 5"
             value={pageRange}
             onChange={(e) => setPageRange(e.target.value)}
-            className="w-20 px-1.5 py-0.5 bg-slate-50 border border-slate-200 rounded text-[10px] focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            className="w-20 px-1.5 py-0.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded text-[10px] text-slate-800 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-indigo-500"
           />
         )}
       </div>
 
       {/* Replace row */}
       {showReplace && (
-        <div className="mt-2 pt-2 border-t border-slate-100 flex items-center gap-1.5 pl-6">
+        <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 pl-6">
           <input
             type="text"
             placeholder="Yeni metin ile değiştir…"
             value={replacement}
             onChange={(e) => setReplacement(e.target.value)}
-            className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-md text-xs focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            className="flex-1 px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-xs text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-indigo-500"
           />
 
           <button
             type="button"
             disabled={matches.length === 0}
             onClick={handleReplaceCurrent}
-            className="px-2.5 py-1.5 font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md disabled:opacity-40 transition-colors"
+            className="px-2.5 py-1.5 font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md disabled:opacity-40 transition-colors"
           >
             Değiştir
           </button>
@@ -745,7 +811,7 @@ export function FindReplaceBar({
             type="button"
             disabled={matches.length === 0}
             onClick={handleReplaceAll}
-            className="px-2.5 py-1.5 font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-md disabled:opacity-40 transition-colors"
+            className="px-2.5 py-1.5 font-medium bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-200 rounded-md disabled:opacity-40 transition-colors"
           >
             Tümünü
           </button>
@@ -753,15 +819,15 @@ export function FindReplaceBar({
       )}
 
       {showReplace && (
-        <div className="flex items-center gap-1.5 mt-2 pl-6 text-[10.5px] text-slate-500">
-          <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-700 select-none">
+        <div className="flex items-center gap-1.5 mt-2 pl-6 text-[10.5px] text-slate-500 dark:text-slate-400">
+          <label className="flex items-center gap-1.5 cursor-pointer hover:text-slate-700 dark:hover:text-slate-200 select-none">
             <input
               type="checkbox"
               checked={allowApproximateFont}
               onChange={(e) => setAllowApproximateFont(e.target.checked)}
-              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-3 h-3"
+              className="rounded border-slate-300 dark:border-slate-600 text-indigo-600 focus:ring-indigo-500 w-3 h-3"
             />
-            <span>Kaynak font desteklemiyorsa yaklaşık fonta izin ver</span>
+            <span>Kaynak font desteklemiyorsa metrik-uyumlu fonta izin ver</span>
           </label>
         </div>
       )}

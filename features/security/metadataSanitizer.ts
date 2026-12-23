@@ -1,4 +1,5 @@
-import { PDFDocument, PDFName, PDFDict } from "pdf-lib";
+import { PDFDocument, PDFName, PDFDict, PDFTextField } from "pdf-lib";
+import { isEncryptedPdf } from "./pdfEncryption.ts";
 
 export interface PdfMetadata {
   title?: string;
@@ -12,10 +13,16 @@ export interface PdfMetadata {
   hasXmp?: boolean;
   hasJavaScript?: boolean;
   hasEmbeddedFiles?: boolean;
+  pageCount?: number;
+  fileSizeBytes?: number;
+  firstPageSizePt?: { width: number; height: number };
+  firstPageSizeMm?: { width: number; height: number };
+  isEncrypted?: boolean;
+  pdfVersion?: string;
 }
 
 /**
- * Reads existing metadata and embedded features from a PDFDocument
+ * Reads comprehensive metadata, geometry, and embedded features from a PDFDocument.
  */
 export async function getPdfMetadata(pdfBytes: Uint8Array): Promise<PdfMetadata> {
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
@@ -23,25 +30,79 @@ export async function getPdfMetadata(pdfBytes: Uint8Array): Promise<PdfMetadata>
 
   const hasXmp = catalog.has(PDFName.of("Metadata"));
   const namesDict = catalog.lookupMaybe(PDFName.of("Names"), PDFDict);
-  const hasJavaScript = catalog.has(PDFName.of("OpenAction")) ||
+  const hasJavaScript =
+    catalog.has(PDFName.of("OpenAction")) ||
     catalog.has(PDFName.of("AA")) ||
     (namesDict ? namesDict.has(PDFName.of("JavaScript")) : false);
-  const hasEmbeddedFiles = (namesDict ? namesDict.has(PDFName.of("EmbeddedFiles")) : false) ||
+  const hasEmbeddedFiles =
+    (namesDict ? namesDict.has(PDFName.of("EmbeddedFiles")) : false) ||
     catalog.has(PDFName.of("EmbeddedFiles"));
+
+  const pageCount = pdfDoc.getPageCount();
+  let firstPageSizePt: { width: number; height: number } | undefined;
+  let firstPageSizeMm: { width: number; height: number } | undefined;
+  if (pageCount > 0) {
+    const { width, height } = pdfDoc.getPage(0).getSize();
+    firstPageSizePt = { width: Math.round(width * 10) / 10, height: Math.round(height * 10) / 10 };
+    firstPageSizeMm = {
+      width: Math.round((width / 72) * 25.4),
+      height: Math.round((height / 72) * 25.4),
+    };
+  }
+
+  const head = new TextDecoder("latin1").decode(pdfBytes.slice(0, 32));
+  const verMatch = head.match(/%PDF-(\d+\.\d+)/);
 
   return {
     title: pdfDoc.getTitle() || undefined,
     author: pdfDoc.getAuthor() || undefined,
     subject: pdfDoc.getSubject() || undefined,
-    keywords: pdfDoc.getKeywords() ? pdfDoc.getKeywords()?.split(",").map(k => k.trim()) : [],
+    keywords: pdfDoc.getKeywords()
+      ? pdfDoc
+          .getKeywords()!
+          .split(",")
+          .map((k) => k.trim())
+          .filter(Boolean)
+      : [],
     producer: pdfDoc.getProducer() || undefined,
     creator: pdfDoc.getCreator() || undefined,
     creationDate: pdfDoc.getCreationDate(),
     modificationDate: pdfDoc.getModificationDate(),
     hasXmp,
     hasJavaScript,
-    hasEmbeddedFiles
+    hasEmbeddedFiles,
+    pageCount,
+    fileSizeBytes: pdfBytes.byteLength,
+    firstPageSizePt,
+    firstPageSizeMm,
+    isEncrypted: isEncryptedPdf(pdfBytes),
+    pdfVersion: verMatch ? verMatch[1] : "1.7",
   };
+}
+
+export interface UpdateMetadataFields {
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string[];
+  creator?: string;
+}
+
+/**
+ * Updates PDF Document Properties (Title, Author, Subject, Keywords, Creator).
+ */
+export async function updatePdfMetadata(
+  pdfBytes: Uint8Array,
+  fields: UpdateMetadataFields
+): Promise<Uint8Array> {
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  if (fields.title !== undefined) pdfDoc.setTitle(fields.title);
+  if (fields.author !== undefined) pdfDoc.setAuthor(fields.author);
+  if (fields.subject !== undefined) pdfDoc.setSubject(fields.subject);
+  if (fields.keywords !== undefined) pdfDoc.setKeywords(fields.keywords);
+  if (fields.creator !== undefined) pdfDoc.setCreator(fields.creator);
+  pdfDoc.setModificationDate(new Date());
+  return await pdfDoc.save();
 }
 
 export interface SanitizeOptions {
@@ -60,7 +121,7 @@ export interface SanitizeOptions {
 }
 
 /**
- * Strips all metadata or selected fields from the PDF
+ * Strips all metadata or selected fields cleanly from the PDF trailer Info dict, XMP, JS, and attachments.
  */
 export async function sanitizePdfMetadata(
   pdfBytes: Uint8Array,
@@ -76,9 +137,10 @@ export async function sanitizePdfMetadata(
   if (clearAll || options.producer) pdfDoc.setProducer("");
   if (clearAll || options.creator) pdfDoc.setCreator("");
 
-  // Clean Info dictionary entries explicitly
+  // Explicitly delete Info dictionary entries via trailerInfo.Info (NOT PDFName lookup!)
   try {
-    const info = pdfDoc.context.lookup(PDFName.of("Info"), PDFDict);
+    const infoRef = pdfDoc.context.trailerInfo.Info;
+    const info = infoRef ? pdfDoc.context.lookupMaybe(infoRef, PDFDict) : undefined;
     if (info) {
       if (clearAll || options.producer) info.delete(PDFName.of("Producer"));
       if (clearAll || options.creator) info.delete(PDFName.of("Creator"));
@@ -123,14 +185,14 @@ export async function sanitizePdfMetadata(
     } catch {}
   }
 
-  // Clear Form Field Values
+  // Clear Form Field Values (minification-safe instanceof check)
   if (clearAll || options.formValues) {
     try {
       const form = pdfDoc.getForm();
       const fields = form.getFields();
       for (const field of fields) {
-        if (field.constructor.name === "PDFTextField") {
-          (field as any).setText("");
+        if (field instanceof PDFTextField) {
+          field.setText("");
         }
       }
     } catch {}
@@ -142,4 +204,3 @@ export async function sanitizePdfMetadata(
 }
 
 export const inspectPdfMetadata = getPdfMetadata;
-

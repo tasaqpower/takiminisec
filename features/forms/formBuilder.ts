@@ -1,9 +1,18 @@
-import { PDFDocument, rgb } from "pdf-lib";
+import {
+  PDFDocument,
+  PDFTextField,
+  PDFCheckBox,
+  PDFDropdown,
+  PDFRadioGroup,
+  PDFButton,
+  rgb,
+} from "pdf-lib";
+import { embedUnicodeFont, safePdfDrawText } from "../../lib/pdf-unicode-font.ts";
 import type { FormFieldItem, FormFieldType } from "./formTypes";
 
 /**
- * Injects AcroForm fields into a PDFDocument and saves it
- * Supports interactive form fields or flattened fields
+ * Injects or updates AcroForm fields in a PDFDocument with full fontkit Unicode (Turkish) support.
+ * Existing extracted fields (`id.startsWith("acro_")`) are updated in-place instead of duplicated!
  */
 export async function embedFormFieldsInPdf(
   pdfBytes: Uint8Array,
@@ -14,49 +23,62 @@ export async function embedFormFieldsInPdf(
     return pdfBytes;
   }
 
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const { font: customFont, isUnicode } = await embedUnicodeFont(pdfDoc, "regular", false);
   const form = pdfDoc.getForm();
   const pages = pdfDoc.getPages();
 
-  let customFont: any = null;
+  const existingByName = new Map<string, any>();
   try {
-    const isNode = typeof process !== "undefined" && Boolean(process?.versions?.node);
-    if (isNode) {
-      const fs = await import("node:fs");
-      const path = await import("node:path");
-      const fontPath = path.resolve("public/fonts/LiberationSans-Regular.ttf");
-      if (fs.existsSync(fontPath)) {
-        customFont = await pdfDoc.embedFont(fs.readFileSync(fontPath));
-      }
-    } else {
-      const res = await fetch("/fonts/LiberationSans-Regular.ttf");
-      if (res.ok) {
-        customFont = await pdfDoc.embedFont(await res.arrayBuffer());
-      }
+    for (const f of form.getFields()) {
+      existingByName.set(f.getName(), f);
     }
   } catch {}
 
-  const toSafeStr = (s: string) => {
-    if (!s || customFont) return s;
-    return s
-      .replace(/İ/g, "I").replace(/ı/g, "i")
-      .replace(/Ş/g, "S").replace(/ş/g, "s")
-      .replace(/Ğ/g, "G").replace(/ğ/g, "g")
-      .replace(/Ç/g, "C").replace(/ç/g, "c")
-      .replace(/Ö/g, "O").replace(/ö/g, "o")
-      .replace(/Ü/g, "U").replace(/ü/g, "u");
-  };
+  const toSafeStr = (s: string) => safePdfDrawText(s || "", isUnicode);
 
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i];
     const page = pages[field.page];
     if (!page) continue;
 
+    // 1. Update existing AcroForm field in-place if it came from the loaded PDF
+    if (field.id.startsWith("acro_") && existingByName.has(field.name)) {
+      const existing = existingByName.get(field.name);
+      try {
+        if (existing instanceof PDFTextField) {
+          existing.setText(toSafeStr(String(field.value ?? "")));
+          existing.updateAppearances(customFont);
+        } else if (existing instanceof PDFCheckBox) {
+          if (field.value === true) existing.check();
+          else existing.uncheck();
+        } else if (existing instanceof PDFDropdown) {
+          const val = toSafeStr(String(field.value ?? ""));
+          if (val && existing.getOptions().includes(val)) {
+            existing.select(val);
+          }
+          existing.updateAppearances(customFont);
+        } else if (existing instanceof PDFRadioGroup) {
+          const val = toSafeStr(String(field.value ?? ""));
+          if (val && existing.getOptions().includes(val)) {
+            existing.select(val);
+          }
+        }
+        continue;
+      } catch (err) {
+        console.warn("Could not update existing form field:", field.name, err);
+      }
+    }
+
+    // 2. Create newly designed form field
     const { height: pageHeight } = page.getSize();
-    // Convert coordinate from top-left to PDF bottom-left
     const pdfX = field.x;
     const pdfY = pageHeight - field.y - field.h;
-    const uniqueName = `${toSafeStr(field.name || "field")}_${i}_${field.id.slice(0, 5)}`;
+    const baseName = toSafeStr(field.name || "field").replace(/[^\w.-]/g, "_") || "field";
+    let uniqueName = baseName;
+    if (existingByName.has(uniqueName)) {
+      uniqueName = `${baseName}_${i}_${field.id.slice(0, 5)}`;
+    }
 
     try {
       if (field.type === "text" || field.type === "multiline" || field.type === "date") {
@@ -66,9 +88,7 @@ export async function embedFormFieldsInPdf(
         } else if (typeof field.defaultValue === "string" && field.defaultValue) {
           tf.setText(toSafeStr(field.defaultValue));
         }
-        if (field.type === "multiline") {
-          tf.enableMultiline();
-        }
+        if (field.type === "multiline") tf.enableMultiline();
         if (field.required) tf.enableRequired();
         if (field.readOnly) tf.enableReadOnly();
         tf.addToPage(page, {
@@ -77,24 +97,25 @@ export async function embedFormFieldsInPdf(
           width: field.w,
           height: field.h,
           borderWidth: 1,
-          borderColor: rgb(0.7, 0.7, 0.7)
+          borderColor: rgb(0.55, 0.58, 0.72),
         });
-        if (customFont) tf.updateAppearances(customFont);
+        tf.updateAppearances(customFont);
+        existingByName.set(uniqueName, tf);
       } else if (field.type === "checkbox") {
         const cb = form.createCheckBox(uniqueName);
-        if (field.value === true) {
-          cb.check();
-        }
+        if (field.value === true) cb.check();
         if (field.required) cb.enableRequired();
         if (field.readOnly) cb.enableReadOnly();
+        const side = Math.max(12, Math.min(field.w, field.h));
         cb.addToPage(page, {
           x: pdfX,
           y: pdfY,
-          width: Math.min(field.w, field.h),
-          height: Math.min(field.w, field.h),
+          width: side,
+          height: side,
           borderWidth: 1,
-          borderColor: rgb(0.6, 0.6, 0.6)
+          borderColor: rgb(0.55, 0.58, 0.72),
         });
+        existingByName.set(uniqueName, cb);
       } else if (field.type === "dropdown") {
         const dd = form.createDropdown(uniqueName);
         const rawOpts = field.options && field.options.length > 0 ? field.options : ["Seçenek 1", "Seçenek 2"];
@@ -112,9 +133,10 @@ export async function embedFormFieldsInPdf(
           width: field.w,
           height: field.h,
           borderWidth: 1,
-          borderColor: rgb(0.7, 0.7, 0.7)
+          borderColor: rgb(0.55, 0.58, 0.72),
         });
-        if (customFont) dd.updateAppearances(customFont);
+        dd.updateAppearances(customFont);
+        existingByName.set(uniqueName, dd);
       } else if (field.type === "radio") {
         const rg = form.createRadioGroup(uniqueName);
         const rawOpts = field.options && field.options.length > 0 ? field.options : ["Seçenek A", "Seçenek B"];
@@ -126,7 +148,7 @@ export async function embedFormFieldsInPdf(
             width: 14,
             height: 14,
             borderWidth: 1,
-            borderColor: rgb(0.6, 0.6, 0.6)
+            borderColor: rgb(0.55, 0.58, 0.72),
           });
         }
         if (typeof field.value === "string") {
@@ -135,30 +157,29 @@ export async function embedFormFieldsInPdf(
         }
         if (field.required) rg.enableRequired();
         if (field.readOnly) rg.enableReadOnly();
+        existingByName.set(uniqueName, rg);
       } else if (field.type === "signature") {
         const btn = form.createButton(uniqueName);
         if (field.readOnly) btn.enableReadOnly();
-        const btnLabel = customFont ? "İmza Alanı" : "Imza Alani";
-        btn.addToPage(btnLabel, page, {
+        btn.addToPage(toSafeStr("İmza Alanı"), page, {
           x: pdfX,
           y: pdfY,
           width: field.w,
           height: field.h,
           borderWidth: 1,
-          borderColor: rgb(0.4, 0.4, 0.9)
+          borderColor: rgb(0.38, 0.4, 0.88),
         });
-        if (customFont) btn.updateAppearances(customFont);
+        btn.updateAppearances(customFont);
+        existingByName.set(uniqueName, btn);
       }
     } catch (err) {
       console.warn("Could not embed form field:", field.name, err);
     }
   }
 
-  if (customFont) {
-    try {
-      form.updateFieldAppearances(customFont);
-    } catch {}
-  }
+  try {
+    form.updateFieldAppearances(customFont);
+  } catch {}
 
   if (flatten) {
     try {
@@ -172,11 +193,11 @@ export async function embedFormFieldsInPdf(
 }
 
 /**
- * Detects and extracts existing AcroForm fields from a PDF
+ * Detects and extracts existing AcroForm fields from a PDF using minification-safe `instanceof` checks.
  */
 export async function extractFormFieldsFromPdf(pdfBytes: Uint8Array): Promise<FormFieldItem[]> {
   try {
-    const pdfDoc = await PDFDocument.load(pdfBytes);
+    const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
     const form = pdfDoc.getForm();
     const fields = form.getFields();
     if (!fields.length) return [];
@@ -202,30 +223,25 @@ export async function extractFormFieldsFromPdf(pdfBytes: Uint8Array): Promise<Fo
         const w = Math.round(rect.width);
         const h = Math.round(rect.height);
 
-        const typeName = f.constructor.name;
         let type: FormFieldType = "text";
         let value: string | boolean = "";
         let options: string[] | undefined = undefined;
 
-        if (typeName === "PDFTextField") {
-          const tf = f as any;
-          type = tf.isMultiline?.() ? "multiline" : "text";
-          value = tf.getText() || "";
-        } else if (typeName === "PDFCheckBox") {
-          const cb = f as any;
+        if (f instanceof PDFTextField) {
+          type = f.isMultiline() ? "multiline" : "text";
+          value = f.getText() || "";
+        } else if (f instanceof PDFCheckBox) {
           type = "checkbox";
-          value = cb.isChecked() || false;
-        } else if (typeName === "PDFDropdown") {
-          const dd = f as any;
+          value = f.isChecked() || false;
+        } else if (f instanceof PDFDropdown) {
           type = "dropdown";
-          options = dd.getOptions?.() || [];
-          value = dd.getSelected?.()?.[0] || "";
-        } else if (typeName === "PDFRadioGroup") {
-          const rg = f as any;
+          options = f.getOptions() || [];
+          value = f.getSelected()?.[0] || "";
+        } else if (f instanceof PDFRadioGroup) {
           type = "radio";
-          options = rg.getOptions?.() || [];
-          value = rg.getSelected?.() || "";
-        } else if (typeName === "PDFButton") {
+          options = f.getOptions() || [];
+          value = f.getSelected() || "";
+        } else if (f instanceof PDFButton) {
           type = "signature";
         }
 
@@ -241,7 +257,7 @@ export async function extractFormFieldsFromPdf(pdfBytes: Uint8Array): Promise<Fo
           x,
           y,
           w,
-          h
+          h,
         });
       }
     }

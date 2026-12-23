@@ -18,13 +18,15 @@ interface CompressDialogProps {
   onOpenChange: (open: boolean) => void;
   pdfBytes?: Uint8Array;
   fileName?: string;
+  onApplyCompressedBytes?: (newBytes: Uint8Array) => void;
 }
 
 export function CompressDialog({
   open,
   onOpenChange,
   pdfBytes,
-  fileName = "belge.pdf"
+  fileName = "belge.pdf",
+  onApplyCompressedBytes
 }: CompressDialogProps) {
   const [preset, setPreset] = useState<CompressionPreset>("balanced");
   const [customDpi, setCustomDpi] = useState(120);
@@ -89,12 +91,12 @@ export function CompressDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg bg-white rounded-xl shadow-2xl p-6 border border-slate-100">
-        <DialogTitle className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-          <Archive className="w-5 h-5 text-indigo-600" />
+      <DialogContent className="sm:max-w-lg bg-white dark:bg-slate-900 rounded-xl shadow-2xl p-6 border border-slate-100 dark:border-slate-800 text-slate-900 dark:text-slate-100">
+        <DialogTitle className="text-xl font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+          <Archive className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
           PDF Dosyasını Sıkıştır
         </DialogTitle>
-        <DialogDescription className="text-sm text-slate-500 mt-1">
+        <DialogDescription className="text-sm text-slate-500 dark:text-slate-400 mt-1">
           Görüntü kalitesini optimize ederek dosya boyutunu küçültün. Tamamen tarayıcınızda işlenir.
         </DialogDescription>
 
@@ -283,22 +285,38 @@ export function CompressDialog({
               </div>
             )}
 
-            <div className="flex items-center justify-between gap-3 pt-2">
+            <div className="flex items-center justify-between gap-2 pt-2 flex-wrap">
               <button
                 type="button"
                 onClick={() => setResult(null)}
-                className="px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
               >
                 Tekrar Dene
               </button>
-              <button
-                type="button"
-                onClick={handleDownload}
-                className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm"
-              >
-                <Download className="w-4 h-4" />
-                Sıkıştırılmış Belgeyi İndir
-              </button>
+              <div className="flex items-center gap-2">
+                {onApplyCompressedBytes && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!result) return;
+                      onApplyCompressedBytes(result.compressedBytes);
+                      onOpenChange(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-indigo-700 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-700 rounded-lg"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Çalışma Alanına Uygula
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm"
+                >
+                  <Download className="w-4 h-4" />
+                  İndir
+                </button>
+              </div>
             </div>
           </div>
         )}

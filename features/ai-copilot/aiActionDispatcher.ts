@@ -1,4 +1,5 @@
 import { PDFDocument, rgb, degrees, StandardFonts, PDFName, PDFDict, PDFStream, PDFRawStream } from 'pdf-lib';
+import { embedUnicodeFontSet, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import pako from 'pako';
 import { type AiActionType, type AiIntentResult } from './aiIntentEngine.ts';
 import { detectWatermarks } from '../watermark-removal/watermarkDetector.ts';
@@ -76,14 +77,15 @@ async function stampPdfDirectly(
   pdfBytes: Uint8Array,
   stampType: 'asli_gibidir' | 'onaylandi' | 'gizli' | 'odendi' | 'kontrol_edildi' = 'asli_gibidir'
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(pdfBytes);
-  const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const fontRegular = await doc.embedFont(StandardFonts.Helvetica);
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const fonts = await embedUnicodeFontSet(doc, true);
+  const fontBold = fonts.bold;
+  const fontRegular = fonts.regular;
+  const enc = (s: string) => safePdfDrawText(s, fonts.isUnicode);
 
   const pages = doc.getPages();
   const today = new Date().toLocaleDateString('tr-TR', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
-  // Stamp attributes based on type
   const isRed = stampType === 'asli_gibidir' || stampType === 'gizli';
   const isGreen = stampType === 'odendi';
   const color = isRed
@@ -92,17 +94,15 @@ async function stampPdfDirectly(
     ? rgb(0.08, 0.55, 0.24)
     : rgb(0.11, 0.31, 0.85);
 
-  let title = 'ASLI GIBIDIR';
+  let title = 'ASLI GİBİDİR';
   if (stampType === 'onaylandi') title = 'ONAYLANDI';
-  if (stampType === 'gizli') title = 'GIZLIDIR';
-  if (stampType === 'odendi') title = 'ODENDI';
-  if (stampType === 'kontrol_edildi') title = 'KONTROL EDILDI';
+  if (stampType === 'gizli') title = 'GİZLİDİR';
+  if (stampType === 'odendi') title = 'ÖDENDİ';
+  if (stampType === 'kontrol_edildi') title = 'KONTROL EDİLDİ';
 
-  // Apply to last page
   const targetPage = pages[pages.length - 1];
   const { width } = targetPage.getSize();
 
-  // Stamp dimensions and coordinates (bottom right corner)
   const stampW = 180;
   const stampH = 76;
   const stampX = Math.max(20, width - stampW - 35);
@@ -130,8 +130,7 @@ async function stampPdfDirectly(
     opacity: 0.85,
   });
 
-  // Stamp header
-  targetPage.drawText('FORMA RESMI BELGE ATOLYESI', {
+  targetPage.drawText(enc('FORMA RESMİ BELGE ATÖLYESİ'), {
     x: stampX + 18,
     y: stampY + stampH - 18,
     size: 7.5,
@@ -140,8 +139,7 @@ async function stampPdfDirectly(
     rotate: degrees(-3),
   });
 
-  // Stamp status text
-  targetPage.drawText(title, {
+  targetPage.drawText(enc(title), {
     x: stampX + 22,
     y: stampY + stampH - 42,
     size: title.length > 10 ? 13 : 16,
@@ -150,8 +148,7 @@ async function stampPdfDirectly(
     rotate: degrees(-3),
   });
 
-  // Stamp footer
-  targetPage.drawText(`Tarih: ${today}  |  Yetkili Imza`, {
+  targetPage.drawText(enc(`Tarih: ${today}  |  Yetkili İmza`), {
     x: stampX + 16,
     y: stampY + 14,
     size: 7,
@@ -164,21 +161,21 @@ async function stampPdfDirectly(
 }
 
 /**
- * Adds a diagonal semi-transparent watermark across all pages
+ * Adds a diagonal semi-transparent watermark across all pages (full Turkish Unicode!)
  */
 async function addWatermarkToPdf(pdfBytes: Uint8Array, text = 'GİZLİ'): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(pdfBytes);
-  const font = await doc.embedFont(StandardFonts.HelveticaBold);
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const fonts = await embedUnicodeFontSet(doc, true);
   const pages = doc.getPages();
 
   for (const page of pages) {
     const { width, height } = page.getSize();
-    const cleanText = text.toUpperCase().replace(/[^\x20-\x7E]/g, ' ');
+    const cleanText = safePdfDrawText(text.toLocaleUpperCase('tr-TR'), fonts.isUnicode);
     page.drawText(cleanText, {
       x: width * 0.25,
       y: height * 0.45,
       size: 48,
-      font,
+      font: fonts.bold,
       color: rgb(0.82, 0.82, 0.82),
       opacity: 0.35,
       rotate: degrees(45),

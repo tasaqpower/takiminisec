@@ -14,6 +14,10 @@ import {
   Sparkles,
   Eraser,
   EyeOff,
+  ScanText,
+  FormInput,
+  FileText,
+  Archive,
 } from 'lucide-react';
 
 export type ProfessionalToolId =
@@ -30,7 +34,11 @@ export type ProfessionalToolId =
   | 'compliance'
   | 'stamp'
   | 'kvkk'
-  | 'enhancer';
+  | 'enhancer'
+  | 'ocr'
+  | 'forms'
+  | 'properties'
+  | 'compress';
 
 interface ToolHubModalProps {
   isOpen: boolean;
@@ -154,11 +162,43 @@ const TOOLS: ToolDefinition[] = [
   },
   {
     id: 'kvkk',
-    title: '1-Tıkla KVKK & PII Sansürleme',
+    title: 'KVKK Sansür, Şifreleme & Güvenlik',
     category: 'Güvenlik & Standartlar',
-    description: 'TC Kimlik No, TR IBAN, kredi kartı, telefon ve e-postaları otomatik tespit edip kalıcı olarak içerikten siler ve maskeler.',
-    badge: 'Yeni',
+    description: 'TC Kimlik, IBAN ve kart bilgilerini kalıcı maskeleyin, üstverileri temizleyin, ISO 32000 AES-256 parola koyun veya kilidi açın.',
+    badge: 'AES-256',
     icon: EyeOff,
+  },
+  {
+    id: 'ocr',
+    title: 'Çevrimdışı Türkçe OCR (Metin Tanıma)',
+    category: 'Önemli Araçlar',
+    description: 'Taranmış PDF ve görselleri doğrudan düzenlenebilir metinlere ve aranabilir Türkçe PDF belgesine dönüştürün.',
+    badge: 'Tesseract',
+    icon: ScanText,
+  },
+  {
+    id: 'forms',
+    title: 'İnteraktif Form Tasarla & Doldur (AcroForm)',
+    category: 'İnceleme & Düzenleme',
+    description: 'PDF üzerinde metin kutusu, onay kutusu, açılır liste ve tarih alanları tasarlayın veya mevcut formları doldurun.',
+    badge: 'AcroForm',
+    icon: FormInput,
+  },
+  {
+    id: 'compress',
+    title: 'PDF Boyutunu Sıkıştır & Optimize Et',
+    category: 'Önemli Araçlar',
+    description: 'Kayıpsız nesne akışı veya akıllı görsel sıkıştırma ile metinleri bozmadan dosya boyutunu küçültün.',
+    badge: 'Optimize',
+    icon: Archive,
+  },
+  {
+    id: 'properties',
+    title: 'Belge Özellikleri & Üstveri Düzenleyici',
+    category: 'Güvenlik & Standartlar',
+    description: 'Sayfa ölçüleri (mm/pt), PDF sürümü, başlık, yazar, konu ve anahtar kelimeleri görüntüleyip düzenleyin (Ctrl+I).',
+    badge: 'Ctrl+I',
+    icon: FileText,
   },
 ];
 

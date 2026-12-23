@@ -1,32 +1,47 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { FileText, RotateCw, Copy, Trash2 } from "lucide-react";
 
 interface PdfPageThumbProps {
   pdf: any;
   pageIndex: number;
   displayNumber: number;
+  slotIndex: number;
   rotation: number;
   active: boolean;
+  canDelete?: boolean;
   onSelect: () => void;
+  onRotatePage?: () => void;
+  onDuplicatePage?: () => void;
+  onDeletePage?: () => void;
+  onReorderDrop?: (fromSlotIndex: number, toSlotIndex: number) => void;
 }
 
 /**
- * Lazy-rendered miniature PDF page preview using IntersectionObserver so even
- * 50+ page PDFs open instantly while showing real live page thumbnails in the sidebar.
+ * Lazy-rendered Adobe Acrobat-style live PDF page thumbnail with:
+ * - Drag-and-drop page reordering directly in the sidebar
+ * - Inline quick actions on hover (Rotate 90°, Duplicate, Delete)
+ * - IntersectionObserver lazy rendering for instant load on 100+ page PDFs
  */
 export function PdfPageThumb({
   pdf,
   pageIndex,
   displayNumber,
+  slotIndex,
   rotation,
   active,
-  onSelect
+  canDelete = true,
+  onSelect,
+  onRotatePage,
+  onDuplicatePage,
+  onDeletePage,
+  onReorderDrop,
 }: PdfPageThumbProps) {
-  const containerRef = useRef<HTMLButtonElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(displayNumber <= 8);
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     if (visible) return;
@@ -79,7 +94,7 @@ export function PdfPageThumb({
       } catch {
         // Fallback to clean icon if page render cancels or fails
       }
-    }, Math.min(240, (displayNumber - 1) * 30));
+    }, Math.min(240, (displayNumber - 1) * 28));
 
     return () => {
       cancelled = true;
@@ -91,27 +106,93 @@ export function PdfPageThumb({
   }, [visible, pdf, pageIndex, rotation, displayNumber]);
 
   return (
-    <button
+    <div
       ref={containerRef}
-      type="button"
-      className={`page-thumb ${active ? "active" : ""}`}
-      aria-label={`Sayfa ${displayNumber}`}
-      aria-current={active ? "page" : undefined}
-      onClick={onSelect}
+      draggable={Boolean(onReorderDrop)}
+      onDragStart={(e) => {
+        e.dataTransfer.setData("text/x-forma-page-slot", String(slotIndex));
+        e.dataTransfer.effectAllowed = "move";
+      }}
+      onDragOver={(e) => {
+        if (!onReorderDrop) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        setDragOver(false);
+        if (!onReorderDrop) return;
+        e.preventDefault();
+        const raw = e.dataTransfer.getData("text/x-forma-page-slot");
+        const fromIdx = Number(raw);
+        if (Number.isInteger(fromIdx) && fromIdx !== slotIndex) {
+          onReorderDrop(fromIdx, slotIndex);
+        }
+      }}
+      className={`page-thumb-wrap group ${dragOver ? "is-drag-over" : ""}`}
     >
-      <div className="page-thumb-preview">
-        {thumbUrl ? (
-          <img
-            src={thumbUrl}
-            alt={`Sayfa ${displayNumber} önizleme`}
-            draggable={false}
-          />
-        ) : (
-          <FileText size={26} className="opacity-45" />
-        )}
-      </div>
-      <span className="page-thumb-num">{displayNumber}</span>
-      {rotation !== 0 && <small className="page-thumb-rot">{rotation}°</small>}
-    </button>
+      <button
+        type="button"
+        className={`page-thumb ${active ? "active" : ""}`}
+        aria-label={`Sayfa ${displayNumber}`}
+        aria-current={active ? "page" : undefined}
+        onClick={onSelect}
+      >
+        <div className="page-thumb-preview">
+          {thumbUrl ? (
+            <img
+              src={thumbUrl}
+              alt={`Sayfa ${displayNumber} önizleme`}
+              draggable={false}
+            />
+          ) : (
+            <FileText size={26} className="opacity-45" />
+          )}
+        </div>
+        <span className="page-thumb-num">{displayNumber}</span>
+        {rotation !== 0 && <small className="page-thumb-rot">{rotation}°</small>}
+      </button>
+
+      {/* Inline Hover Quick Page Actions (Rotate / Duplicate / Delete) */}
+      {(onRotatePage || onDuplicatePage || (onDeletePage && canDelete)) && (
+        <div
+          className="page-thumb-actions"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {onRotatePage && (
+            <button
+              type="button"
+              title="Sayfayı 90° döndür"
+              aria-label={`Sayfa ${displayNumber} döndür`}
+              onClick={onRotatePage}
+            >
+              <RotateCw size={11} />
+            </button>
+          )}
+          {onDuplicatePage && (
+            <button
+              type="button"
+              title="Sayfayı çoğalt"
+              aria-label={`Sayfa ${displayNumber} çoğalt`}
+              onClick={onDuplicatePage}
+            >
+              <Copy size={11} />
+            </button>
+          )}
+          {onDeletePage && canDelete && (
+            <button
+              type="button"
+              className="danger"
+              title="Sayfayı sil"
+              aria-label={`Sayfa ${displayNumber} sil`}
+              onClick={onDeletePage}
+            >
+              <Trash2 size={11} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

@@ -173,7 +173,7 @@ export function useAutosave({
       clearTimeout(saveTimer.current);
     }
 
-    // 2-second debounce timer on user edits
+    // 2-second debounce timer ONLY on real document content edits (never rewrite 50MB on zoom/scroll!)
     saveTimer.current = setTimeout(() => {
       saveTimer.current = null;
       void performSave();
@@ -184,7 +184,7 @@ export function useAutosave({
         clearTimeout(saveTimer.current);
       }
     };
-  }, [marks, removals, wordContent, pageRotations, currentPage, formFields, pageImages, pageOrder, annotations, zoom, isDirty, enabled, isDragging, file, bytes, performSave]);
+  }, [marks, removals, wordContent, pageRotations, formFields, pageImages, pageOrder, annotations, isDirty, enabled, isDragging, file, bytes]);
 
   const clearCurrentDraft = useCallback(async () => {
     if (currentDraftIdRef.current) {

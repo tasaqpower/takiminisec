@@ -2,7 +2,7 @@ import { loadPdf } from "../../lib/documents.ts";
 import { editablePageText, extractPdfImageBitmap, computeImageContentHash, type EditableText, type ImageRemoval } from "../../lib/pdf-text.ts";
 import { detectImagesOnPage } from "../image-editor/imageDetector.ts";
 import type { WatermarkCandidate, WatermarkEvidenceType } from "./watermarkTypes.ts";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFName } from "pdf-lib";
 export { buildSafeAutoCleanCandidateIds } from "./watermarkRemover.ts";
 
 export function normalizeTurkish(text: string): string {
@@ -763,9 +763,9 @@ export async function detectWatermarks(
           const annotRef = annots.get(j);
           const annotObj = pdfLibDoc.context.lookup(annotRef) as any;
           if (!annotObj) continue;
-          const subtype = annotObj.get?.("Subtype")?.toString();
-          const contents = annotObj.get?.("Contents")?.toString() || "";
-          const name = annotObj.get?.("NM")?.toString() || "";
+          const subtype = annotObj.get?.(PDFName.of("Subtype"))?.toString();
+          const contents = annotObj.get?.(PDFName.of("Contents"))?.toString() || "";
+          const name = annotObj.get?.(PDFName.of("NM"))?.toString() || "";
           const normContents = normalizeTurkish(contents).trim().toLowerCase();
           const normName = normalizeTurkish(name).trim().toLowerCase();
 

@@ -1,16 +1,21 @@
 export const PDF_FONTS = [
-  { value: "sans", label: "Liberation Sans (Helvetica/Arial)", family: "Forma Sans", file: "LiberationSans-Regular.ttf" },
-  { value: "roboto", label: "Roboto", family: "Forma Roboto", file: "Roboto-Regular.ttf" },
-  { value: "serif", label: "Lora", family: "Forma Lora", file: "Lora-Regular.ttf" },
-  { value: "courier", label: "Courier (Daktilo / Monospace)", family: "'Courier New', Courier, monospace", file: "Courier" },
+  { value: "sans", label: "Arial / Helvetica (Liberation Sans)", family: '"Forma Sans", Arial, Helvetica, sans-serif', file: "LiberationSans-Regular.ttf" },
+  { value: "calibri", label: "Calibri (Carlito)", family: '"Forma Calibri", Calibri, "Forma Sans", sans-serif', file: "Carlito-Regular.ttf" },
+  { value: "times", label: "Times New Roman (Tinos)", family: '"Forma Times", "Times New Roman", Times, serif', file: "Tinos-Regular.ttf" },
+  { value: "cambria", label: "Cambria / Georgia (Caladea)", family: '"Forma Cambria", Cambria, Georgia, serif', file: "Caladea-Regular.ttf" },
+  { value: "roboto", label: "Roboto", family: '"Forma Roboto", Roboto, sans-serif', file: "Roboto-Regular.ttf" },
+  { value: "serif", label: "Lora (Serif)", family: '"Forma Lora", Georgia, serif', file: "Lora-Regular.ttf" },
+  { value: "courier", label: "Courier (Cousine / Monospace)", family: '"Forma Mono", "Courier New", Courier, monospace', file: "Cousine-Regular.ttf" },
 ] as const;
+
 export type PdfFont = typeof PDF_FONTS[number]["value"];
-export function pdfFont(id?: string) { return PDF_FONTS.find(font => font.value === id) || PDF_FONTS[0]; }
+
+export function pdfFont(id?: string) {
+  return PDF_FONTS.find(font => font.value === id) || PDF_FONTS[0];
+}
+
 export function fontFile(id?: string, bold = false, italic = false) {
   const font = pdfFont(id);
-  if (font.value === "courier") {
-    return bold ? "CourierNew-Bold.ttf" : "CourierNew-Regular.ttf";
-  }
   if (font.value === "serif") return font.file;
   const suffix = font.value === "roboto"
     ? (bold ? "Medium" : "") + (italic ? "Italic" : "")
@@ -32,19 +37,38 @@ export function normalizePdfFontKey(name?: string): string {
     .replace(/[^a-z0-9]+/g, "");
 }
 
-/** Classifies a PDF font descriptor / family name into one of the editor's four font categories. */
+/**
+ * Classifies a PDF font descriptor / family name into the closest metric-compatible font family:
+ * - Arial / Helvetica / LiberationSans / Arimo -> "sans" (LiberationSans)
+ * - Calibri / Carlito / Aptos / Segoe / Corbel / Candara -> "calibri" (Carlito, 1:1 Calibri metrics)
+ * - Times / Tinos / LiberationSerif / Garamond / Minion / Palatino / Serif -> "times" (Tinos, 1:1 Times New Roman metrics)
+ * - Cambria / Caladea / Georgia / Constantia -> "cambria" (Caladea, 1:1 Cambria metrics)
+ * - Courier / Cousine / Consolas / Menlo / Monaco / Mono -> "courier" (Cousine, 1:1 Courier New metrics)
+ * - Roboto -> "roboto"
+ * - Lora -> "serif"
+ */
 export function classifyPdfFontFamily(name?: string): PdfFont {
   const raw = (name || "").replace(/^\//, "").replace(/^[A-Z]{6}\+/, "");
   if (!raw) return "sans";
-  if (/(?:courier|couriernew|consolas|monaco|menlo|firacode|liberationmono|dejavusansmono|sourcecodepro|robotomono|monospace|\bmono\b)/i.test(raw)) {
+
+  if (/(?:courier|couriernew|cousine|consolas|monaco|menlo|firacode|liberationmono|dejavusansmono|sourcecodepro|robotomono|monospace|\bmono\b)/i.test(raw)) {
     return "courier";
   }
   if (/roboto/i.test(raw)) {
     return "roboto";
   }
-  const strippedSans = raw.replace(/sans[-_]?serif/gi, "");
-  if (/(?:times|georgia|garamond|minion|cambria|palatino|bookantiqua|century|baskerville|didot|bodoni|calisto|liberationserif|dejavuserif|freeserif|ptserif|notoserif|sourceserif|merriweather|tinos|lora|\bserif\b)/i.test(strippedSans)) {
+  if (/(?:calibri|carlito|aptos|segoe|candara|corbel|tahoma|trebuchet|myriad|opensans|lato|inter|sourcesans|notosans|ptsans)/i.test(raw)) {
+    return "calibri";
+  }
+  if (/\blora\b/i.test(raw)) {
     return "serif";
+  }
+  if (/(?:cambria|caladea|georgia|constantia|charter|merriweather|bitter)/i.test(raw)) {
+    return "cambria";
+  }
+  const strippedSans = raw.replace(/sans[-_]?serif/gi, "");
+  if (/(?:times|tinos|nimbusroman|garamond|minion|palatino|bookantiqua|century|baskerville|didot|bodoni|calisto|liberationserif|dejavuserif|freeserif|ptserif|notoserif|sourceserif|\bserif\b)/i.test(strippedSans)) {
+    return "times";
   }
   return "sans";
 }
@@ -74,10 +98,13 @@ export function resolvePreviewCssFontFamily(
       .trim();
     if (clean && !/^(?:sans\s*serif|serif|monospace|g_d\d+_f\d+|f\d+)$/i.test(clean)) {
       parts.push(`"${clean.replace(/"/g, "")}"`);
-      if (/times/i.test(clean)) parts.push('"Times New Roman"', "Times");
-      if (/arial/i.test(clean)) parts.push("Arial");
-      if (/helvetica/i.test(clean)) parts.push("Helvetica", "Arial");
-      if (/courier/i.test(clean)) parts.push('"Courier New"', "Courier");
+      if (/times/i.test(clean)) parts.push('"Times New Roman"', '"Forma Times"', "Times");
+      if (/calibri/i.test(clean)) parts.push("Calibri", '"Forma Calibri"');
+      if (/cambria/i.test(clean)) parts.push("Cambria", '"Forma Cambria"');
+      if (/georgia/i.test(clean)) parts.push("Georgia", '"Forma Cambria"');
+      if (/arial/i.test(clean)) parts.push("Arial", '"Forma Sans"');
+      if (/helvetica/i.test(clean)) parts.push("Helvetica", "Arial", '"Forma Sans"');
+      if (/courier/i.test(clean)) parts.push('"Courier New"', '"Forma Mono"', "Courier");
     }
   }
   parts.push(baseStack);

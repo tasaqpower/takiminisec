@@ -1,5 +1,3 @@
-import { PDFDocument } from "pdf-lib";
-
 export interface EncryptionOptions {
   userPassword: string;
   ownerPassword?: string;
@@ -10,9 +8,22 @@ export interface EncryptionOptions {
   allowFillingForms?: boolean;
 }
 
+async function getCantooPdfDocument(): Promise<any> {
+  const isNode =
+    typeof process !== "undefined" &&
+    Boolean(process?.versions?.node);
+  if (isNode) {
+    const { createRequire } = await import(/* @vite-ignore */ "node:module");
+    const req = createRequire(import.meta.url);
+    return req("@cantoo/pdf-lib").PDFDocument;
+  }
+  const mod = await import("@cantoo/pdf-lib");
+  return mod.PDFDocument;
+}
+
 /**
- * Standard PDF ISO 32000 AES-256 Encryption
- * Compatible with Adobe Acrobat, Google Chrome, PDF.js and qpdf.
+ * Standard PDF ISO 32000 AES-256 Encryption using @cantoo/pdf-lib.
+ * Compatible with Adobe Acrobat, Google Chrome, PDF.js, Preview, and qpdf.
  */
 export async function encryptPdfWithPassword(
   pdfBytes: Uint8Array,
@@ -23,35 +34,36 @@ export async function encryptPdfWithPassword(
     throw new Error("Parola boş olamaz.");
   }
 
-  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const CantooPDFDocument = await getCantooPdfDocument();
+  const doc = await CantooPDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const ownerPassword = options?.ownerPassword || password;
 
-  (doc as any).encrypt?.({
+  await doc.encrypt({
     userPassword: password,
-    ownerPassword: ownerPassword,
+    ownerPassword,
     permissions: {
       printing: options?.allowPrinting !== false ? "highResolution" : false,
       modifying: options?.allowModifying ?? false,
       copying: options?.allowCopying ?? false,
       annotating: options?.allowAnnotating ?? false,
       fillingForms: options?.allowFillingForms !== false,
-      contentAccessibility: false,
-      documentAssembly: false
-    }
+      contentAccessibility: options?.allowCopying !== false,
+      documentAssembly: options?.allowModifying ?? false,
+    },
   });
 
-  return await doc.save();
+  const saved = await doc.save();
+  return saved instanceof Uint8Array ? saved : new Uint8Array(saved);
 }
 
 /**
- * Checks if a PDF byte array is an encrypted PDF document
+ * Checks if a PDF byte array is an encrypted PDF document.
  */
 export function isEncryptedPdf(bytes: Uint8Array): boolean {
-  if (bytes.byteLength < 32) return false;
-  const head = new TextDecoder().decode(bytes.slice(0, 1024));
-  if (!head.startsWith("%PDF")) return false;
+  if (!bytes || bytes.byteLength < 32) return false;
+  const head = new TextDecoder("latin1").decode(bytes.slice(0, 1024));
+  if (!head.includes("%PDF")) return false;
 
-  // Search for /Encrypt in cross-reference or trailer
   const text = new TextDecoder("latin1").decode(bytes);
   return /\/Encrypt\s+\d+\s+\d+\s+R|\/Encrypt\s*<</.test(text);
 }
@@ -68,20 +80,32 @@ export async function decryptPdfWithPassword(
     throw new Error("Lütfen belgenin parolasını girin.");
   }
 
+  const CantooPDFDocument = await getCantooPdfDocument();
   try {
-    const loadedDoc = await (PDFDocument as any).load(bytes, { password } as any);
-    // Copy all pages into a fresh unencrypted PDFDocument
-    const cleanDoc = await PDFDocument.create();
+    const loadedDoc = await CantooPDFDocument.load(bytes, { password });
+    const cleanDoc = await CantooPDFDocument.create();
     const indices = loadedDoc.getPageIndices();
     const copiedPages = await cleanDoc.copyPages(loadedDoc, indices);
-    copiedPages.forEach(p => cleanDoc.addPage(p));
+    copiedPages.forEach((p: any) => cleanDoc.addPage(p));
 
-    return await cleanDoc.save();
+    // Preserve basic document metadata
+    try {
+      const title = loadedDoc.getTitle?.();
+      const author = loadedDoc.getAuthor?.();
+      const subject = loadedDoc.getSubject?.();
+      if (title) cleanDoc.setTitle(title);
+      if (author) cleanDoc.setAuthor(author);
+      if (subject) cleanDoc.setSubject(subject);
+    } catch {}
+
+    const saved = await cleanDoc.save();
+    return saved instanceof Uint8Array ? saved : new Uint8Array(saved);
   } catch (err: any) {
-    if (/password|incorrect|decrypt/i.test(String(err?.message || err))) {
+    const msg = String(err?.message || err);
+    if (/password|incorrect|decrypt|encrypt|wrong/i.test(msg)) {
       throw new Error("Hatalı parola! Lütfen doğru parolayı girin.");
     }
-    throw new Error("Belge kilidi açılamadı: " + (err.message || "Bilinmeyen hata"));
+    throw new Error("Belge kilidi açılamadı: " + (msg || "Bilinmeyen hata"));
   }
 }
 
@@ -97,9 +121,8 @@ export const encryptPdf = async (
   const encryptedBytes = await encryptPdfWithPassword(bytes, opts.userPassword, opts);
   return {
     encryptedBytes,
-    algorithm: "AES-256 (ISO 32000-1 / Rev 6)"
+    algorithm: "AES-256 (ISO 32000-2 / Rev 6)",
   };
 };
 
 export const decryptPdf = decryptPdfWithPassword;
-

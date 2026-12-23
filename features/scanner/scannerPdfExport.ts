@@ -1,4 +1,5 @@
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
+import { embedUnicodeFont, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import type { ScannedPage, ScannerExportOptions } from './scannerTypes';
 
 export async function exportScannedPdf(
@@ -62,15 +63,18 @@ export async function exportScannedPdf(
     });
   }
 
-  // If OCR requested, perform OCR on each page and add invisible text
+  // If OCR requested, perform OCR on each page and add invisible Unicode searchable text
   if (options.applyOcr) {
     try {
       const { createWorker } = await import('tesseract.js');
       const worker = await createWorker([options.ocrLanguage || 'tur', 'eng'], 1, {
+        workerPath: '/tesseract/worker.min.js',
+        corePath: '/tesseract/tesseract-core.wasm.js',
         langPath: '/tesseract/lang-data',
         cacheMethod: 'readOnly',
-        gzip: true,
+        gzip: false,
       });
+      const { font, isUnicode } = await embedUnicodeFont(pdfDoc, 'regular', false);
 
       for (let i = 0; i < pages.length; i++) {
         if (onProgress) {
@@ -80,15 +84,16 @@ export async function exportScannedPdf(
         const res = await worker.recognize(dataUrl);
         const text = res.data.text?.trim();
 
-        // Attach text metadata to page if available
         if (text) {
           const targetPdfPage = pdfDoc.getPage(i);
-          // Draw minimal invisible text for indexing
-          targetPdfPage.drawText(text, {
+          const safeText = safePdfDrawText(text.replace(/\s+/g, ' '), isUnicode);
+          targetPdfPage.drawText(safeText, {
             x: 10,
             y: 10,
             size: 1,
-            opacity: 0.001,
+            font,
+            color: rgb(0, 0, 0),
+            opacity: 0,
           });
         }
       }

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Bookmark,
   ListOrdered,
@@ -17,6 +17,8 @@ import {
 import type { PdfBookmarkItem, PdfLinkItem, TocHeadingCandidate } from "./navigationTypes";
 import {
   validateLink,
+  readBookmarksFromPdf,
+  extractHeadingCandidates,
   writeBookmarksToPdf,
   generateTocPage,
   addLinksToPdf,
@@ -42,30 +44,40 @@ export function NavigationModal({
   const [activeTab, setActiveTab] = useState<"bookmarks" | "toc" | "links">("bookmarks");
   const [isProcessing, setIsProcessing] = useState(false);
 
-  // Bookmarks state
-  const [bookmarks, setBookmarks] = useState<PdfBookmarkItem[]>([
-    { id: "bm_1", title: "1. Giriş ve Kapsam", pageIndex: 0 },
-    { id: "bm_2", title: "2. Hükümler ve Şartlar", pageIndex: 1 },
-  ]);
+  // Bookmarks state (auto-loaded from the real open PDF!)
+  const [bookmarks, setBookmarks] = useState<PdfBookmarkItem[]>([]);
 
-  // TOC state
-  const [headings, setHeadings] = useState<TocHeadingCandidate[]>([
-    { id: "h_1", title: "GİRİŞ", pageIndex: 0, level: 1, fontSize: 16, selected: true },
-    { id: "h_2", title: "Genel Şartlar", pageIndex: 0, level: 2, fontSize: 14, selected: true },
-    { id: "h_3", title: "YÜKÜMLÜLÜKLER", pageIndex: 1, level: 1, fontSize: 16, selected: true },
-  ]);
+  // TOC state (auto-detected real document headings!)
+  const [headings, setHeadings] = useState<TocHeadingCandidate[]>([]);
 
   // Links state
-  const [links, setLinks] = useState<PdfLinkItem[]>([
-    {
-      id: "l_1",
-      pageIndex: 0,
-      rect: [50, 680, 200, 700],
-      type: "external",
-      target: "https://example.com/sozlesme",
-      displayText: "Sözleşme Detayları",
-    },
-  ]);
+  const [links, setLinks] = useState<PdfLinkItem[]>([]);
+
+  useEffect(() => {
+    if (!isOpen || !pdfBytes) return;
+    let cancelled = false;
+    void readBookmarksFromPdf(pdfBytes).then((found) => {
+      if (!cancelled) {
+        setBookmarks(
+          found.length > 0
+            ? found
+            : [{ id: "bm_1", title: "Sayfa 1", pageIndex: 0 }]
+        );
+      }
+    });
+    void extractHeadingCandidates(pdfBytes).then((cands) => {
+      if (!cancelled) {
+        setHeadings(
+          cands.length > 0
+            ? cands
+            : [{ id: "h_1", title: "Bölüm 1", pageIndex: 0, level: 1, fontSize: 16, selected: true }]
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, pdfBytes]);
 
   const [newLinkTarget, setNewLinkTarget] = useState("");
   const [newLinkType, setNewLinkType] = useState<"external" | "internal" | "email">("external");

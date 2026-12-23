@@ -25,18 +25,18 @@ export const PRESET_CONFIGS: Record<
   light: {
     label: "Hafif Sıkıştırma (Kayıpsız / Vektör ve Metin Koruma)",
     desc: "Metinleri, vektörleri, bağlantıları ve form alanlarını %100 korur. Gereksiz üstveri ve nesne akışlarını sıkıştırır.",
-    preservesVectors: true
+    preservesVectors: true,
   },
   balanced: {
     label: "Dengeli Sıkıştırma (Akıllı Görsel Optimizasyonu)",
-    desc: "Gömülü görselleri optimize eder; metin seçilebilirliği, vektörler ve form alanları korunur.",
-    preservesVectors: true
+    desc: "Gömülü görselleri bozmadan optimize eder; metin seçilebilirliği, vektörler ve form alanları %100 korunur.",
+    preservesVectors: true,
   },
   strong: {
     label: "Güçlü Sıkıştırma (Maksimum Boyut Tasarrufu)",
     desc: "Sayfaları yüksek sıkıştırmalı görsellere dönüştürür. Metin seçilebilirliği ve form alanları düzleştirilebilir.",
-    preservesVectors: false
-  }
+    preservesVectors: false,
+  },
 };
 
 export function estimateCompressedSize(
@@ -52,16 +52,16 @@ export function estimateCompressedSize(
 }
 
 /**
- * Portable helper to recompress JPEG/image bytes.
- * In Node.js: uses sharp with mozjpeg compression and optional downscaling.
- * In Browser: uses OffscreenCanvas / HTMLCanvasElement with canvas.toBlob.
+ * Recompresses JPEG image bytes AND returns the exact new pixel dimensions so the PDF
+ * Image XObject dictionary (`/Width`, `/Height`, `/ColorSpace`, `/BitsPerComponent`, `/DecodeParms`)
+ * stays 100% consistent and never corrupts downscaled or color-converted images.
  */
 async function recompressImageBytes(
   imageBytes: Uint8Array,
   quality: number,
   maxWidth?: number
-): Promise<Uint8Array | null> {
-  const isNode = typeof process !== "undefined" && Boolean(process?.versions?.node);
+): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+  const isNode = typeof window === "undefined" && typeof process !== "undefined" && Boolean(process?.versions?.node);
 
   if (isNode) {
     try {
@@ -71,8 +71,15 @@ async function recompressImageBytes(
       if (maxWidth) {
         pipeline = pipeline.resize({ width: maxWidth, withoutEnlargement: true });
       }
-      const buffer = await pipeline.jpeg({ quality: Math.round(quality * 100), mozjpeg: true }).toBuffer();
-      return new Uint8Array(buffer);
+      const { data, info } = await pipeline
+        .toColorspace("srgb")
+        .jpeg({ quality: Math.round(quality * 100), mozjpeg: true })
+        .toBuffer({ resolveWithObject: true });
+      return {
+        bytes: new Uint8Array(data),
+        width: info.width,
+        height: info.height,
+      };
     } catch {
       return null;
     }
@@ -80,25 +87,33 @@ async function recompressImageBytes(
 
   if (typeof window !== "undefined" && typeof document !== "undefined") {
     try {
-      const blob = new Blob([imageBytes as any], { type: "image/jpeg" });
+      const blob = new Blob([imageBytes as unknown as BlobPart], { type: "image/jpeg" });
       const bitmap = await createImageBitmap(blob);
       let targetW = bitmap.width;
       let targetH = bitmap.height;
       if (maxWidth && targetW > maxWidth) {
-        targetH = Math.round((targetH * maxWidth) / targetW);
+        targetH = Math.max(1, Math.round((targetH * maxWidth) / targetW));
         targetW = maxWidth;
       }
       const canvas = document.createElement("canvas");
       canvas.width = targetW;
       canvas.height = targetH;
       const ctx = canvas.getContext("2d");
-      if (!ctx) return null;
+      if (!ctx) {
+        bitmap.close?.();
+        return null;
+      }
       ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      bitmap.close?.();
       const outBlob: Blob | null = await new Promise((res) => {
         canvas.toBlob((b) => res(b), "image/jpeg", quality);
       });
       if (outBlob) {
-        return new Uint8Array(await outBlob.arrayBuffer());
+        return {
+          bytes: new Uint8Array(await outBlob.arrayBuffer()),
+          width: targetW,
+          height: targetH,
+        };
       }
     } catch {
       return null;
@@ -109,8 +124,8 @@ async function recompressImageBytes(
 }
 
 /**
- * Traverses PDF object streams to locate embedded image XObjects and re-compresses them.
- * Preserves 100% of PDF structure, text, fonts, vector paths, annotations, and form fields.
+ * Safely recompresses standard DCTDecode (JPEG) image XObjects without corrupting
+ * alpha masks (`/SMask`, `/Mask`), indexed palettes, CMYK separations, or dimensions.
  */
 async function optimizeEmbeddedImages(
   pdfDoc: PDFDocument,
@@ -122,17 +137,33 @@ async function optimizeEmbeddedImages(
     if (obj instanceof PDFRawStream) {
       const dict = obj.dict;
       const subtype = dict.get(PDFName.of("Subtype"));
-      if (subtype?.toString() === "/Image") {
-        const currentBytes = obj.asUint8Array ? obj.asUint8Array() : obj.contents;
-        if (currentBytes && currentBytes.length > 5000) {
-          const comp = await recompressImageBytes(currentBytes, quality, maxWidth);
-          if (comp && comp.length < currentBytes.length) {
-            const newStream = PDFRawStream.of(dict, comp);
-            newStream.dict.set(PDFName.of("Filter"), PDFName.of("DCTDecode"));
-            newStream.dict.set(PDFName.of("Length"), PDFNumber.of(comp.length));
-            pdfDoc.context.assign(ref, newStream);
-            count++;
-          }
+      if (subtype?.toString() !== "/Image") continue;
+
+      // Skip masks, soft-masked images, and non-JPEG raw pixel streams to guarantee zero corruption
+      const filterStr = dict.get(PDFName.of("Filter"))?.toString() || "";
+      if (filterStr !== "/DCTDecode") continue;
+      if (dict.has(PDFName.of("SMask")) || dict.has(PDFName.of("Mask")) || dict.has(PDFName.of("ImageMask"))) {
+        continue;
+      }
+      const csStr = dict.get(PDFName.of("ColorSpace"))?.toString() || "";
+      if (csStr && csStr !== "/DeviceRGB" && csStr !== "/DeviceGray") {
+        continue;
+      }
+
+      const currentBytes = obj.asUint8Array ? obj.asUint8Array() : obj.contents;
+      if (currentBytes && currentBytes.length > 6000) {
+        const comp = await recompressImageBytes(currentBytes, quality, maxWidth);
+        if (comp && comp.bytes.length < currentBytes.length * 0.96) {
+          const newStream = PDFRawStream.of(dict, comp.bytes);
+          newStream.dict.set(PDFName.of("Filter"), PDFName.of("DCTDecode"));
+          newStream.dict.set(PDFName.of("ColorSpace"), PDFName.of("DeviceRGB"));
+          newStream.dict.set(PDFName.of("BitsPerComponent"), PDFNumber.of(8));
+          newStream.dict.set(PDFName.of("Width"), PDFNumber.of(comp.width));
+          newStream.dict.set(PDFName.of("Height"), PDFNumber.of(comp.height));
+          newStream.dict.set(PDFName.of("Length"), PDFNumber.of(comp.bytes.length));
+          newStream.dict.delete(PDFName.of("DecodeParms"));
+          pdfDoc.context.assign(ref, newStream);
+          count++;
         }
       }
     }
@@ -152,19 +183,16 @@ export async function compressPdfDocument(
   const preset = options.preset || "balanced";
 
   if (preset === "light") {
-    // 1. LIGHT MODE: Non-destructive structure & stream compression
     onProgress?.(1, 3);
     const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
 
     onProgress?.(2, 3);
-    // Remove metadata overhead and compress with object streams
     const compressedBytes = await pdfDoc.save({
       useObjectStreams: true,
-      addDefaultPage: false
+      addDefaultPage: false,
     });
 
     onProgress?.(3, 3);
-    // Don't return larger file if already optimized
     const finalBytes = compressedBytes.byteLength < originalSize ? compressedBytes : pdfBytes;
     const compressedSize = finalBytes.byteLength;
     const reductionPercentage = Math.max(0, Math.round(((originalSize - compressedSize) / originalSize) * 100));
@@ -176,23 +204,20 @@ export async function compressPdfDocument(
       reductionPercentage,
       preservedText: true,
       preservedForms: true,
-      modeDescription: "Hafif mod: Metinler, vektörler, bağlantılar ve form alanları %100 korundu."
+      modeDescription: "Hafif mod: Metinler, vektörler, bağlantılar ve form alanları %100 korundu.",
     };
   }
 
   if (preset === "balanced") {
-    // 2. BALANCED MODE: Non-destructive to text & vectors, recompress embedded image objects
     onProgress?.(1, 4);
     const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
 
     onProgress?.(2, 4);
-    // Intelligently recompress embedded images while keeping all text, vectors, forms intact
     await optimizeEmbeddedImages(pdfDoc, 0.65, 1600);
 
     onProgress?.(3, 4);
-    // Compress object streams and optimize PDF structure
     const compressedBytes = await pdfDoc.save({
-      useObjectStreams: true
+      useObjectStreams: true,
     });
 
     onProgress?.(4, 4);
@@ -207,27 +232,29 @@ export async function compressPdfDocument(
       reductionPercentage,
       preservedText: true,
       preservedForms: true,
-      modeDescription: "Dengeli mod: Görseller optimize edildi; metin, vektör ve formlar %100 korundu."
+      modeDescription: "Dengeli mod: Görseller optimize edildi; metin, vektör ve formlar %100 korundu.",
     };
   }
 
-  // 3. STRONG / CUSTOM MODE: High-compression canvas rasterization
-  const dpi = options.preset === "custom" ? (options.dpi || 110) : 96;
-  const quality = options.preset === "custom" ? (options.quality || 0.55) : 0.48;
+  // 3. STRONG / CUSTOM MODE: High-compression canvas rasterization with proper cleanup
+  const dpi = options.preset === "custom" ? options.dpi || 110 : 96;
+  const quality = options.preset === "custom" ? options.quality || 0.55 : 0.48;
 
-  const isNode = typeof process !== "undefined" && Boolean(process?.versions?.node);
+  const isNode = typeof window === "undefined" && typeof process !== "undefined" && Boolean(process?.versions?.node);
   let pdfjsLib: any;
-  let loadingTask: any;
+  let loadingTask: any = null;
 
   try {
     if (isNode) {
       pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
-      const { pathToFileURL } = await import("node:url");
-      const path = await import("node:path");
-      pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(path.resolve("node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs")).href;
+      const { pathToFileURL } = await import(/* @vite-ignore */ "node:url");
+      const path = await import(/* @vite-ignore */ "node:path");
+      pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(
+        path.resolve("node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs")
+      ).href;
       loadingTask = pdfjsLib.getDocument({
         data: pdfBytes.slice(0),
-        standardFontDataUrl: pathToFileURL(path.resolve("public/standard_fonts")).href + "/"
+        standardFontDataUrl: pathToFileURL(path.resolve("public/standard_fonts")).href + "/",
       });
     } else {
       pdfjsLib = await import("pdfjs-dist");
@@ -250,8 +277,8 @@ export async function compressPdfDocument(
 
       const canvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
       if (!canvas) break;
-      canvas.width = Math.floor(scaledViewport.width);
-      canvas.height = Math.floor(scaledViewport.height);
+      canvas.width = Math.max(1, Math.floor(scaledViewport.width));
+      canvas.height = Math.max(1, Math.floor(scaledViewport.height));
       const ctx = canvas.getContext("2d", { alpha: false });
       if (!ctx) break;
 
@@ -261,7 +288,7 @@ export async function compressPdfDocument(
       await page.render({
         canvasContext: ctx as any,
         viewport: scaledViewport,
-        canvas: canvas as any
+        canvas: canvas as any,
       }).promise;
 
       let imgBytes: Uint8Array | null = null;
@@ -281,7 +308,7 @@ export async function compressPdfDocument(
           x: 0,
           y: 0,
           width: viewport.width,
-          height: viewport.height
+          height: viewport.height,
         });
       }
     }
@@ -299,17 +326,22 @@ export async function compressPdfDocument(
         reductionPercentage,
         preservedText: false,
         preservedForms: false,
-        modeDescription: options.preset === "strong"
-          ? "Güçlü mod: Sayfalar JPEG formatında optimize edildi (rasterize)."
-          : `Özel mod: ${dpi} DPI, %${Math.round(quality * 100)} kalite ile optimize edildi.`
+        modeDescription:
+          options.preset === "strong"
+            ? "Güçlü mod: Sayfalar JPEG formatında optimize edildi (rasterize)."
+            : `Özel mod: ${dpi} DPI, %${Math.round(quality * 100)} kalite ile optimize edildi.`,
       };
     }
-  } catch (err) {
+  } catch {
     // Continue to stream optimization fallback
+  } finally {
+    if (loadingTask) {
+      try {
+        await loadingTask.destroy();
+      } catch {}
+    }
   }
 
-  // Fallback for environments without canvas support or when preserving vector fidelity:
-  // Apply PDF-lib high compression (strip metadata, optimize images, and use object streams)
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   pdfDoc.setTitle("");
   pdfDoc.setAuthor("");
@@ -338,11 +370,11 @@ export async function compressPdfDocument(
     reductionPercentage,
     preservedText: true,
     preservedForms: true,
-    modeDescription: options.preset === "strong"
-      ? "Güçlü mod: Sayfalar ve görseller yüksek sıkıştırma ile optimize edildi."
-      : `Özel mod: Yapı, çözünürlük ve nesne akışları optimize edildi.`
+    modeDescription:
+      options.preset === "strong"
+        ? "Güçlü mod: Sayfalar ve görseller yüksek sıkıştırma ile optimize edildi."
+        : "Özel mod: Yapı, çözünürlük ve nesne akışları optimize edildi.",
   };
 }
 
 export { compressPdfDocument as compressPdf };
-

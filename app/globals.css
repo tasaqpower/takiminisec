@@ -27,6 +27,22 @@
 @font-face{font-family:"Forma Sans";font-weight:700;src:url('/fonts/LiberationSans-Bold.ttf') format('truetype');font-display:swap}
 @font-face{font-family:"Forma Sans";font-style:italic;src:url('/fonts/LiberationSans-Italic.ttf') format('truetype');font-display:swap}
 @font-face{font-family:"Forma Sans";font-weight:700;font-style:italic;src:url('/fonts/LiberationSans-BoldItalic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Times";src:url('/fonts/Tinos-Regular.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Times";font-weight:700;src:url('/fonts/Tinos-Bold.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Times";font-style:italic;src:url('/fonts/Tinos-Italic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Times";font-weight:700;font-style:italic;src:url('/fonts/Tinos-BoldItalic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Calibri";src:url('/fonts/Carlito-Regular.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Calibri";font-weight:700;src:url('/fonts/Carlito-Bold.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Calibri";font-style:italic;src:url('/fonts/Carlito-Italic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Calibri";font-weight:700;font-style:italic;src:url('/fonts/Carlito-BoldItalic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Cambria";src:url('/fonts/Caladea-Regular.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Cambria";font-weight:700;src:url('/fonts/Caladea-Bold.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Cambria";font-style:italic;src:url('/fonts/Caladea-Italic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Cambria";font-weight:700;font-style:italic;src:url('/fonts/Caladea-BoldItalic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Mono";src:url('/fonts/Cousine-Regular.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Mono";font-weight:700;src:url('/fonts/Cousine-Bold.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Mono";font-style:italic;src:url('/fonts/Cousine-Italic.ttf') format('truetype');font-display:swap}
+@font-face{font-family:"Forma Mono";font-weight:700;font-style:italic;src:url('/fonts/Cousine-BoldItalic.ttf') format('truetype');font-display:swap}
 @font-face{font-family:"Forma Lora";src:url('/fonts/Lora-Regular.ttf') format('truetype');font-display:swap}
 .original-text-hit{fill:transparent;stroke:transparent;cursor:pointer;pointer-events:all;transition:fill .15s,stroke .15s}
 .original-text-hit:hover{fill:rgba(101,82,223,.12);stroke:rgba(101,82,223,.4);stroke-dasharray:2 2}
@@ -965,4 +981,581 @@ html.dark .toolbar-chip-btn.active {
   max-width: calc(100vw - 32px) !important;
   height: 560px !important;
   max-height: calc(100vh - 48px) !important;
+}
+
+/* ==========================================================================
+   ADOBE ACROBAT PRO STUDIO EXTENSIONS (RULERS, NOTES, REDACTION, LINKS,
+   THUMBNAIL DRAG/ACTIONS, BOOKMARKS, ZOOM PRESETS, ACCESSIBLE SCROLLBARS)
+   ========================================================================== */
+:root {
+  --scrollbar-thumb: #c8c2d8;
+  --scrollbar-track: transparent;
+  accent-color: var(--primary);
+}
+
+html.dark, [data-theme="dark"] {
+  --scrollbar-thumb: #343b54;
+  --scrollbar-track: transparent;
+}
+
+.forma-dialog,
+[role="dialog"] {
+  overscroll-behavior: contain;
+}
+
+.page-scroll,
+.page-list,
+.layers-list,
+.bookmarks-tree,
+.editor-subbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .page-scroll,
+  .page-list,
+  .layers-list,
+  .bookmarks-tree,
+  .editor-subbar {
+    scrollbar-width: auto;
+  }
+  .page-scroll::-webkit-scrollbar,
+  .page-list::-webkit-scrollbar,
+  .layers-list::-webkit-scrollbar,
+  .bookmarks-tree::-webkit-scrollbar,
+  .editor-subbar::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .page-scroll::-webkit-scrollbar-thumb,
+  .page-list::-webkit-scrollbar-thumb,
+  .layers-list::-webkit-scrollbar-thumb,
+  .bookmarks-tree::-webkit-scrollbar-thumb,
+  .editor-subbar::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+  .page-scroll::-webkit-scrollbar-track,
+  .page-list::-webkit-scrollbar-track,
+  .layers-list::-webkit-scrollbar-track,
+  .bookmarks-tree::-webkit-scrollbar-track,
+  .editor-subbar::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Tool Cursors */
+.tool-redact,
+.tool-link {
+  cursor: crosshair;
+}
+.tool-note {
+  cursor: copy;
+}
+
+/* Zoom Preset Selector */
+.zoom-preset-select {
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid #e2deee;
+  background: #faf9fd;
+  color: #463f57;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  outline: none;
+  flex-shrink: 0;
+}
+.zoom-preset-select:hover {
+  border-color: #b7a8ec;
+  color: #5d49d0;
+}
+html.dark .zoom-preset-select {
+  background: #191e2f;
+  border-color: #2c334a;
+  color: #e2e8f0;
+}
+html.dark .zoom-preset-select option {
+  background: #131622;
+  color: #e2e8f0;
+}
+
+/* Bottom Page Jump & Physical Size Bar */
+.page-jump-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #575068;
+  font-variant-numeric: tabular-nums;
+}
+.page-jump-box input {
+  width: 40px;
+  height: 26px;
+  text-align: center;
+  border-radius: 6px;
+  border: 1px solid #dbd6e9;
+  background: #ffffff;
+  color: #2f2a3d;
+  font-size: 12px;
+  font-weight: 700;
+}
+.page-jump-box input:focus {
+  border-color: #6552df;
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(101, 82, 223, 0.2);
+}
+.page-size-pill {
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: #ebe7f5;
+  color: #675c7a;
+  font-variant-numeric: tabular-nums;
+}
+html.dark .page-jump-box {
+  color: #cbd5e1;
+}
+html.dark .page-jump-box input {
+  background: #181c2b;
+  border-color: #2f3650;
+  color: #f8fafc;
+}
+html.dark .page-size-pill {
+  background: #1d2235;
+  color: #94a3b8;
+}
+
+/* Left Sidebar: Pages / Bookmarks Mode Tabs & Quick Actions */
+.sidebar-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 7px;
+  background: #eeebf5;
+  margin-bottom: 10px;
+}
+.sidebar-mode-tabs button {
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #6b647a;
+  font-size: 10px;
+  font-weight: 600;
+  gap: 0;
+}
+.sidebar-mode-tabs button.active {
+  background: #ffffff;
+  color: #5d49d0;
+  box-shadow: 0 1px 3px rgba(30, 20, 60, 0.08);
+}
+html.dark .sidebar-mode-tabs {
+  background: #191e2f;
+}
+html.dark .sidebar-mode-tabs button {
+  color: #94a3b8;
+}
+html.dark .sidebar-mode-tabs button.active {
+  background: #272250;
+  color: #c4b5fd;
+}
+
+.sidebar-page-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.sidebar-page-btns .add-pages {
+  margin-top: 0;
+  min-height: 32px;
+  font-size: 10.5px;
+}
+
+.bookmarks-tree {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+}
+.bookmarks-empty {
+  text-align: center;
+  padding: 16px 6px;
+  font-size: 11px;
+  color: #847d94;
+}
+.bookmark-item-btn {
+  width: 100%;
+  justify-content: space-between;
+  padding: 6px 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #463f57;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  gap: 6px;
+}
+.bookmark-item-btn:hover {
+  background: #efecfa;
+  color: #5d49d0;
+}
+.bookmark-item-btn.active {
+  background: #e9e4fc;
+  border-color: #c6b8f2;
+  color: #5d49d0;
+  font-weight: 600;
+}
+.bookmark-item-btn small {
+  font-size: 9px;
+  color: #8f889f;
+  flex-shrink: 0;
+}
+html.dark .bookmark-item-btn {
+  color: #cbd5e1;
+}
+html.dark .bookmark-item-btn:hover {
+  background: #1d2236;
+  color: #c4b5fd;
+}
+html.dark .bookmark-item-btn.active {
+  background: #26214c;
+  border-color: #5648a6;
+  color: #ddd6fe;
+}
+
+/* Thumbnail Drag-and-Drop & Hover Quick Action Pills */
+.page-thumb-wrap {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  border-radius: 10px;
+  transition: transform 0.14s ease;
+}
+.page-thumb-wrap.is-drag-over {
+  outline: 2px dashed #6552df;
+  outline-offset: 2px;
+  background: rgba(101, 82, 223, 0.08);
+}
+.page-thumb-actions {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid #dfd9ef;
+  border-radius: 6px;
+  padding: 2px;
+  box-shadow: 0 3px 8px rgba(24, 20, 48, 0.14);
+}
+.page-thumb-wrap:hover .page-thumb-actions,
+.page-thumb-wrap:focus-within .page-thumb-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.page-thumb-actions button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #514a63;
+}
+.page-thumb-actions button:hover {
+  background: #ede9fe;
+  color: #5d49d0;
+}
+.page-thumb-actions button.danger:hover {
+  background: #fee2e2;
+  color: #dc2626;
+}
+html.dark .page-thumb-actions {
+  background: rgba(19, 23, 36, 0.95);
+  border-color: #323a56;
+}
+html.dark .page-thumb-actions button {
+  color: #cbd5e1;
+}
+html.dark .page-thumb-actions button:hover {
+  background: #2b2654;
+  color: #c4b5fd;
+}
+
+/* Precision Millimeter / Centimeter Rulers & Alignment Grid */
+.page-scroll.has-rulers {
+  padding-top: 38px;
+  padding-left: 42px;
+}
+.pdf-ruler-top {
+  position: absolute;
+  top: -22px;
+  left: 0;
+  height: 20px;
+  background: rgba(250, 249, 253, 0.96);
+  border: 1px solid #dcd7ea;
+  border-bottom-color: #cfc9e2;
+  border-radius: 4px 4px 0 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 60;
+}
+.pdf-ruler-left {
+  position: absolute;
+  top: 0;
+  left: -22px;
+  width: 20px;
+  background: rgba(250, 249, 253, 0.96);
+  border: 1px solid #dcd7ea;
+  border-right-color: #cfc9e2;
+  border-radius: 4px 0 0 4px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 60;
+}
+.pdf-ruler-corner {
+  position: absolute;
+  top: -22px;
+  left: -22px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  font-size: 8px;
+  font-weight: 700;
+  color: #7c7390;
+  background: #f1eef8;
+  border: 1px solid #dcd7ea;
+  border-radius: 4px 0 0 0;
+  pointer-events: none;
+  z-index: 61;
+}
+.pdf-ruler-tick-major-x {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  height: 9px;
+  background: #9f96b6;
+}
+.pdf-ruler-tick-major-x i {
+  position: absolute;
+  top: -10px;
+  left: 2px;
+  font-style: normal;
+  font-size: 8px;
+  font-weight: 600;
+  color: #6b637d;
+}
+.pdf-ruler-tick-minor-x {
+  position: absolute;
+  bottom: 0;
+  width: 1px;
+  height: 4px;
+  background: #cbc4dc;
+}
+.pdf-ruler-tick-major-y {
+  position: absolute;
+  right: 0;
+  height: 1px;
+  width: 9px;
+  background: #9f96b6;
+}
+.pdf-ruler-tick-major-y i {
+  position: absolute;
+  left: -10px;
+  top: 2px;
+  font-style: normal;
+  font-size: 8px;
+  font-weight: 600;
+  color: #6b637d;
+}
+.pdf-ruler-tick-minor-y {
+  position: absolute;
+  right: 0;
+  height: 1px;
+  width: 4px;
+  background: #cbc4dc;
+}
+.pdf-precision-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+  background-image:
+    linear-gradient(to right, rgba(99, 102, 241, 0.11) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(99, 102, 241, 0.11) 1px, transparent 1px);
+}
+html.dark .pdf-ruler-top,
+html.dark .pdf-ruler-left {
+  background: rgba(19, 23, 36, 0.96);
+  border-color: #2f3752;
+}
+html.dark .pdf-ruler-corner {
+  background: #1c2236;
+  border-color: #2f3752;
+  color: #94a3b8;
+}
+html.dark .pdf-ruler-tick-major-x i,
+html.dark .pdf-ruler-tick-major-y i {
+  color: #94a3b8;
+}
+
+/* Permanent Redaction Preview, Hyperlink Preview & Live Search Highlights */
+.redact-preview-box {
+  fill-opacity: 0.78;
+  stroke: #ef4444;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 2;
+}
+.redact-preview-box.is-draft {
+  fill: #ef4444;
+  fill-opacity: 0.25;
+}
+.link-preview-box {
+  fill: rgba(37, 99, 235, 0.14);
+  stroke: #2563eb;
+  stroke-width: 1.25;
+  stroke-dasharray: 3 2;
+}
+.link-preview-box:hover {
+  fill: rgba(37, 99, 235, 0.26);
+}
+.link-preview-box.is-draft {
+  fill: rgba(37, 99, 235, 0.2);
+}
+.search-match-highlight {
+  fill: rgba(250, 204, 21, 0.42);
+  stroke: rgba(202, 138, 4, 0.65);
+  stroke-width: 1;
+}
+.search-match-highlight.is-active {
+  fill: rgba(249, 115, 22, 0.48);
+  stroke: #ea580c;
+  stroke-width: 1.75;
+}
+
+/* Interactive Sticky Note Pins & Popover */
+.sticky-note-pin {
+  position: absolute;
+  z-index: 96;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px 7px 7px 2px;
+  border: 2px solid #ffffff;
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+.sticky-note-pin:hover,
+.sticky-note-pin.is-open {
+  transform: scale(1.14);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.36);
+}
+.sticky-note-pin.is-resolved {
+  opacity: 0.55;
+}
+.sticky-note-popover {
+  position: absolute;
+  z-index: 108;
+  width: 236px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #dfd9ef;
+  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.22);
+  padding: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.sticky-note-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #393548;
+}
+.sticky-note-popover-head button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #6b647a;
+}
+.sticky-note-popover textarea {
+  width: 100%;
+  border-radius: 7px;
+  border: 1px solid #e2deee;
+  background: #faf9fd;
+  color: #232534;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+.sticky-note-popover textarea:focus {
+  border-color: #6552df;
+}
+.sticky-note-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.sticky-note-popover-foot button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 5px;
+  border: 1px solid #e2deee;
+  background: #f6f5fa;
+  color: #4b445e;
+}
+.sticky-note-popover-foot button.danger {
+  color: #dc2626;
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+html.dark .sticky-note-popover {
+  background: #161b2c;
+  border-color: #303956;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.55);
+}
+html.dark .sticky-note-popover-head {
+  color: #e2e8f0;
+}
+html.dark .sticky-note-popover textarea {
+  background: #0f1320;
+  border-color: #2c3550;
+  color: #f1f5f9;
+}
+html.dark .sticky-note-popover-foot button {
+  background: #1e2438;
+  border-color: #313b58;
+  color: #cbd5e1;
+}
+html.dark .sticky-note-popover-foot button.danger {
+  background: rgba(127, 29, 29, 0.35);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
 }
