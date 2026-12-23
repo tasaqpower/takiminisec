@@ -216,6 +216,27 @@ type Tool =
 
 const RESIZE_HANDLE_VISUAL_SIZE = 8;
 const RESIZE_HANDLE_HIT_SIZE = 18;
+const MAX_PDF_CANVAS_PIXELS = 16_777_216;
+
+function computePdfCanvasScales(viewWidth: number, viewHeight: number, zoom: number) {
+  const rawDpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+  const displayDpr = Math.min(Math.max(rawDpr, 1), 3);
+  const superFactor = displayDpr < 2 ? 2 : 1;
+  const area = Math.max(1, viewWidth * viewHeight);
+  let targetScale = displayDpr * zoom;
+  if (area * targetScale * targetScale > MAX_PDF_CANVAS_PIXELS) {
+    targetScale = Math.sqrt(MAX_PDF_CANVAS_PIXELS / area);
+  }
+  let renderScale = targetScale * superFactor;
+  if (area * renderScale * renderScale > MAX_PDF_CANVAS_PIXELS) {
+    renderScale = Math.sqrt(MAX_PDF_CANVAS_PIXELS / area);
+  }
+  return {
+    targetW: Math.max(1, Math.round(viewWidth * targetScale)),
+    targetH: Math.max(1, Math.round(viewHeight * targetScale)),
+    renderScale,
+  };
+}
 
 let measureCanvasCtx: CanvasRenderingContext2D | null = null;
 function getMeasureContext(): CanvasRenderingContext2D | null {
@@ -1952,21 +1973,15 @@ export default function Workspace({
         setDimensions({ width: view.width, height: view.height, baseWidth: base.width, baseHeight: base.height });
         const c = canvas.current;
         if (!c || cancelled) return;
-        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
-        let renderScale = desiredDpr * zoom;
-        const estPixels = view.width * view.height * renderScale * renderScale;
-        const MAX_CANVAS_PIXELS = 16_777_216;
-        if (estPixels > MAX_CANVAS_PIXELS) {
-          renderScale = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, view.width * view.height));
-        }
+        const { targetW, targetH, renderScale } = computePdfCanvasScales(view.width, view.height, zoom);
         const viewport = page.getViewport({
           scale: renderScale,
           rotation: (page.rotate + current.rotation) % 360
         });
-        // Offscreen-first rendering: avoids white flash and flickering
+        // Offscreen-first supersampled rendering: avoids white flash, flickering, and CSS 2x->1x crossbar drop
         const offscreen = document.createElement("canvas");
-        offscreen.width = viewport.width;
-        offscreen.height = viewport.height;
+        offscreen.width = Math.max(1, Math.round(viewport.width));
+        offscreen.height = Math.max(1, Math.round(viewport.height));
         const offCtx = offscreen.getContext("2d");
         if (!offCtx || cancelled) return;
 
@@ -1975,13 +1990,16 @@ export default function Workspace({
         await task.promise;
         if (cancelled) return;
 
-        if (c.width !== viewport.width || c.height !== viewport.height) {
-          c.width = viewport.width;
-          c.height = viewport.height;
+        if (c.width !== targetW || c.height !== targetH) {
+          c.width = targetW;
+          c.height = targetH;
         }
         const visibleCtx = c.getContext("2d");
         if (visibleCtx) {
-          visibleCtx.drawImage(offscreen, 0, 0);
+          visibleCtx.clearRect(0, 0, targetW, targetH);
+          visibleCtx.imageSmoothingEnabled = true;
+          visibleCtx.imageSmoothingQuality = "high";
+          visibleCtx.drawImage(offscreen, 0, 0, targetW, targetH);
         }
         if (!cancelled) setRendering(false);
       } catch (e) {
@@ -4968,20 +4986,14 @@ export default function Workspace({
         const page = await bakedPdfEntry.doc.getPage(1);
         if (cancelled) return;
         const view = page.getViewport({ scale: 1, rotation: (page.rotate + current.rotation) % 360 });
-        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
-        let renderScale = desiredDpr * zoom;
-        const estPixels = view.width * view.height * renderScale * renderScale;
-        const MAX_CANVAS_PIXELS = 16_777_216;
-        if (estPixels > MAX_CANVAS_PIXELS) {
-          renderScale = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, view.width * view.height));
-        }
+        const { targetW, targetH, renderScale } = computePdfCanvasScales(view.width, view.height, zoom);
         const viewport = page.getViewport({
           scale: renderScale,
           rotation: (page.rotate + current.rotation) % 360
         });
         const offscreen = document.createElement("canvas");
-        offscreen.width = viewport.width;
-        offscreen.height = viewport.height;
+        offscreen.width = Math.max(1, Math.round(viewport.width));
+        offscreen.height = Math.max(1, Math.round(viewport.height));
         const offCtx = offscreen.getContext("2d");
         if (!offCtx || cancelled) return;
 
@@ -4990,14 +5002,16 @@ export default function Workspace({
         await task.promise;
         if (cancelled) return;
 
-        if (c.width !== viewport.width || c.height !== viewport.height) {
-          c.width = viewport.width;
-          c.height = viewport.height;
+        if (c.width !== targetW || c.height !== targetH) {
+          c.width = targetW;
+          c.height = targetH;
         }
         const visibleCtx = c.getContext("2d");
         if (visibleCtx) {
-          visibleCtx.clearRect(0, 0, c.width, c.height);
-          visibleCtx.drawImage(offscreen, 0, 0);
+          visibleCtx.clearRect(0, 0, targetW, targetH);
+          visibleCtx.imageSmoothingEnabled = true;
+          visibleCtx.imageSmoothingQuality = "high";
+          visibleCtx.drawImage(offscreen, 0, 0, targetW, targetH);
         }
         if (!cancelled) {
           setRenderedBaked({
