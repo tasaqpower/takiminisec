@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import {
   ArrowLeft,
   ArrowDown,
@@ -707,6 +707,10 @@ export default function Workspace({
   }
 
   const canvas = useRef<HTMLCanvasElement>(null);
+  const bakedCanvasRef = useRef<HTMLCanvasElement>(null);
+  const bakedRenderTask = useRef<any>(null);
+  const bytesVersionRef = useRef(0);
+  const lastBytesRef = useRef<Uint8Array | null>(null);
   const surface = useRef<HTMLDivElement>(null);
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLDivElement>(null);
@@ -835,6 +839,18 @@ export default function Workspace({
   const [viewPdf, setViewPdf] = useState<any>(null);
   const [viewPdfBytes, setViewPdfBytes] = useState<Uint8Array | null>(null);
   const [previewError, setPreviewError] = useState("");
+  const [bakedPdfEntry, setBakedPdfEntry] = useState<{
+    doc: any;
+    bytesVer: number;
+    pageIdx: number;
+    idsKey: string;
+    ids: Set<string>;
+  } | null>(null);
+  const [renderedBaked, setRenderedBaked] = useState<{
+    pageKey: string;
+    idsKey: string;
+    ids: Set<string>;
+  } | null>(null);
   const [previewFontMap, setPreviewFontMap] = useState<Map<string, string>>(new Map());
   const previewFontMapRef = useRef<Map<string, string>>(new Map());
   previewFontMapRef.current = previewFontMap;
@@ -4751,6 +4767,281 @@ export default function Workspace({
       : undefined;
 
   const currentPageIdx = current?.index ?? active;
+  if (bytes !== lastBytesRef.current) {
+    lastBytesRef.current = bytes;
+    bytesVersionRef.current += 1;
+  }
+  const currentBytesVer = bytesVersionRef.current;
+
+  // Determine which committed text marks on the active page can be baked directly into the
+  // PDF.js preview canvas so edited text matches original PDF text pixel-for-pixel (WYSIWYG).
+  const bakePlan = useMemo(() => {
+    const empty = { marks: [] as Mark[], ids: new Set<string>(), idsKey: "" };
+    if (!bytes || !pdf || kind !== "pdf" || compareOriginal) return empty;
+
+    const pMarks = state.marks.filter(m => m.page === currentPageIdx && !m.hidden);
+    const pImages = pageImages.filter(img => img.page === currentPageIdx && !img.deleted && !img.hidden && (!img.isOriginal || img.isModified));
+    if (!pMarks.some(m => m.kind === "text")) return empty;
+
+    const roughBox = (m: Mark): { l: number; t: number; r: number; b: number } => {
+      if (m.kind === "text") {
+        const lines = (m.text || "").split("\n");
+        const maxLen = Math.max(...lines.map(l => l.length), 1);
+        const estW = Math.max(m.w || 0, maxLen * m.size * 0.65 + 6);
+        const estH = Math.max(m.h || 0, lines.length * m.size * (m.lineHeight ?? 1.25) + 4);
+        return { l: m.x - 2, t: m.y - 2, r: m.x + estW + 2, b: m.y + estH + 2 };
+      }
+      if (m.kind === "draw" && m.points?.length) {
+        const xs = m.points.map(pt => pt.x);
+        const ys = m.points.map(pt => pt.y);
+        return { l: Math.min(...xs) - 4, t: Math.min(...ys) - 4, r: Math.max(...xs) + 4, b: Math.max(...ys) + 4 };
+      }
+      return { l: m.x - 2, t: m.y - 2, r: m.x + (m.w || 20) + 2, b: m.y + (m.h || 20) + 2 };
+    };
+    const boxesOverlap = (a: { l: number; t: number; r: number; b: number }, b: { l: number; t: number; r: number; b: number }) =>
+      a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t;
+
+    const coverBySource = new Map<string, Mark>();
+    for (const m of pMarks) {
+      if (m.sourceId && m.id.startsWith("cover-")) {
+        coverBySource.set(m.sourceId, m);
+      }
+    }
+
+    const nonTextBlockers: Array<{ z: number; box: { l: number; t: number; r: number; b: number }; id: string }> = [];
+    for (const m of pMarks) {
+      if (m.kind === "text") continue;
+      if (m.id.startsWith("cover-") || m.sourceId?.startsWith("cover-")) continue;
+      nonTextBlockers.push({ z: m.zIndex ?? 0, box: roughBox(m), id: m.id });
+    }
+    for (const img of pImages) {
+      nonTextBlockers.push({
+        z: img.zIndex ?? 0,
+        box: { l: img.x - 2, t: img.y - 2, r: img.x + img.w + 2, b: img.y + img.h + 2 },
+        id: img.id
+      });
+    }
+
+    const chosen: Mark[] = [];
+    const chosenIds = new Set<string>();
+    for (const m of pMarks) {
+      if (m.kind !== "text") continue;
+      if (m.ocrSourceCropDataUrl && !m.ocrTextDirty) continue;
+      const mb = roughBox(m);
+      const mz = m.zIndex ?? 0;
+      // Keep text in SVG only if a non-text layer (whiteout/highlight/shape/image) sits underneath it and overlaps it.
+      const hasUnderlyingNonText = nonTextBlockers.some(bl => bl.z <= mz && boxesOverlap(mb, bl.box));
+      if (hasUnderlyingNonText) continue;
+      // For edited OCR text marks, bake the matching cover patch directly underneath inside the same PDF pass!
+      if (m.sourceId?.startsWith("ocr-")) {
+        const cov = coverBySource.get(m.sourceId);
+        if (cov && !chosenIds.has(cov.id)) {
+          chosen.push(cov);
+          chosenIds.add(cov.id);
+        }
+      }
+      chosen.push(m);
+      chosenIds.add(m.id);
+    }
+
+    if (!chosen.some(m => m.kind === "text")) return empty;
+
+    const pRemovalsKey = state.removals
+      .filter(r => r.page === currentPageIdx && !r.id.startsWith("ocr-"))
+      .map(r => `${r.id}:${r.quad.map(n => Math.round(n * 10)).join(",")}`)
+      .join("|");
+    const customFontsKey = customFonts.map(f => f.id).join(",");
+    const marksSig = chosen
+      .map(m =>
+        [
+          m.id,
+          m.kind,
+          m.x.toFixed(2),
+          m.y.toFixed(2),
+          (m.w || 0).toFixed(2),
+          (m.h || 0).toFixed(2),
+          (m.size || 0).toFixed(2),
+          m.text || "",
+          m.color || "",
+          m.bg || "",
+          m.bold ? 1 : 0,
+          m.italic ? 1 : 0,
+          m.underline ? 1 : 0,
+          m.strikethrough ? 1 : 0,
+          m.font || "",
+          m.fontOverridden ? 1 : 0,
+          m.customFontId || "",
+          m.originalFontName || "",
+          m.align || "",
+          (m.angle || 0).toFixed(2),
+          (m.lineHeight ?? 1.25).toFixed(2),
+          (m.letterSpacing ?? 0).toFixed(2),
+          (m.scaleX ?? 1).toFixed(3),
+          (m.opacity ?? 1).toFixed(2),
+          m.zIndex ?? 0,
+          m.sourceId || "",
+          m.image ? m.image.length : 0
+        ].join("~")
+      )
+      .join(";;");
+    const idsKey = `${currentBytesVer}#${currentPageIdx}#${modifiedImagesKey}#${customFontsKey}#${pRemovalsKey}#${marksSig}`;
+    return { marks: chosen, ids: chosenIds, idsKey };
+  }, [bytes, pdf, kind, compareOriginal, state.marks, state.removals, pageImages, currentPageIdx, currentBytesVer, modifiedImagesKey, customFonts]);
+
+  // Bake active page committed text marks into a single-page preview PDF (cached until marks/page/images change).
+  useEffect(() => {
+    if (!bytes || !pdf || kind !== "pdf" || compareOriginal || !bakePlan.marks.length) {
+      setBakedPdfEntry(prev => {
+        if (prev?.doc) void prev.doc.loadingTask.destroy().catch(() => {});
+        return null;
+      });
+      setRenderedBaked(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const pageRemovals = state.removals.filter(r => r.page === currentPageIdx && !r.id.startsWith("ocr-"));
+          const pageImageRemovals = pageImages.filter(
+            img =>
+              img.page === currentPageIdx &&
+              img.isOriginal &&
+              img.originalBounds &&
+              (img.isModified || img.deleted)
+          );
+          const bakedBytes = await exportPdf(
+            bytes,
+            [{ index: currentPageIdx, rotation: 0 }],
+            bakePlan.marks,
+            pageRemovals,
+            pageImageRemovals,
+            customFonts
+          );
+          if (cancelled) return;
+          const nextDoc = await loadPdf(bakedBytes);
+          if (cancelled) {
+            await nextDoc.loadingTask.destroy().catch(() => {});
+            return;
+          }
+          setBakedPdfEntry(prev => {
+            if (prev?.doc) void prev.doc.loadingTask.destroy().catch(() => {});
+            return {
+              doc: nextDoc,
+              bytesVer: currentBytesVer,
+              pageIdx: currentPageIdx,
+              idsKey: bakePlan.idsKey,
+              ids: bakePlan.ids
+            };
+          });
+        } catch (err) {
+          console.warn("Live WYSIWYG text bake skipped, falling back to SVG:", err);
+        }
+      })();
+    }, 35);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [bytes, pdf, kind, compareOriginal, bakePlan.idsKey, currentPageIdx, currentBytesVer]);
+
+  // Render the baked single-page PDF onto bakedCanvasRef at the exact same DPR/viewport as the base canvas.
+  const currentPageRenderKey = `${currentBytesVer}:${current?.index ?? active}:${current?.rotation ?? 0}:${zoom}`;
+  useEffect(() => {
+    const c = bakedCanvasRef.current;
+    if (!bakedPdfEntry || !current || !c || kind !== "pdf" || compareOriginal || bakedPdfEntry.pageIdx !== current.index) {
+      return;
+    }
+    let cancelled = false;
+    const prevTask = bakedRenderTask.current;
+    if (prevTask) {
+      try { prevTask.cancel(); } catch {}
+    }
+    void (async () => {
+      try {
+        if (prevTask) {
+          try { await prevTask.promise; } catch {}
+        }
+        if (cancelled) return;
+        const page = await bakedPdfEntry.doc.getPage(1);
+        if (cancelled) return;
+        const view = page.getViewport({ scale: 1, rotation: (page.rotate + current.rotation) % 360 });
+        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5);
+        let renderScale = desiredDpr * zoom;
+        const estPixels = view.width * view.height * renderScale * renderScale;
+        const MAX_CANVAS_PIXELS = 16_777_216;
+        if (estPixels > MAX_CANVAS_PIXELS) {
+          renderScale = Math.sqrt(MAX_CANVAS_PIXELS / Math.max(1, view.width * view.height));
+        }
+        const viewport = page.getViewport({
+          scale: renderScale,
+          rotation: (page.rotate + current.rotation) % 360
+        });
+        const offscreen = document.createElement("canvas");
+        offscreen.width = viewport.width;
+        offscreen.height = viewport.height;
+        const offCtx = offscreen.getContext("2d");
+        if (!offCtx || cancelled) return;
+
+        const task = page.render({ canvasContext: offCtx, canvas: offscreen, viewport });
+        bakedRenderTask.current = task;
+        await task.promise;
+        if (cancelled) return;
+
+        if (c.width !== viewport.width || c.height !== viewport.height) {
+          c.width = viewport.width;
+          c.height = viewport.height;
+        }
+        const visibleCtx = c.getContext("2d");
+        if (visibleCtx) {
+          visibleCtx.clearRect(0, 0, c.width, c.height);
+          visibleCtx.drawImage(offscreen, 0, 0);
+        }
+        if (!cancelled) {
+          setRenderedBaked({
+            pageKey: currentPageRenderKey,
+            idsKey: bakedPdfEntry.idsKey,
+            ids: bakedPdfEntry.ids
+          });
+        }
+      } catch (e) {
+        if (!cancelled && !/RenderingCancelled|cancelled/i.test(String(e))) {
+          console.warn("Live WYSIWYG baked canvas render failed:", e);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      bakedRenderTask.current?.cancel();
+    };
+  }, [bakedPdfEntry, current?.index, current?.rotation, zoom, kind, compareOriginal, currentPageRenderKey]);
+
+  const isInteractingWithBakedMark = Boolean(
+    renderedBaked && (
+      (editingId && renderedBaked.ids.has(editingId)) ||
+      (draft && renderedBaked.ids.has(draft.id)) ||
+      (groupDragDelta && multiSelectedIds.some(id => renderedBaked.ids.has(id)))
+    )
+  );
+  const bakedCanvasActive = Boolean(
+    !compareOriginal &&
+    !rendering &&
+    !previewError &&
+    !isInteractingWithBakedMark &&
+    bakedPlanReadyMatches()
+  );
+  function bakedPlanReadyMatches() {
+    return Boolean(
+      renderedBaked &&
+      bakePlan.marks.length > 0 &&
+      renderedBaked.pageKey === currentPageRenderKey &&
+      renderedBaked.idsKey === bakePlan.idsKey
+    );
+  }
+  const activeBakedIds = bakedCanvasActive && renderedBaked ? renderedBaked.ids : null;
+
   const pageEditedImages = imageEdits.filter(img => img.page === currentPageIdx && !img.deleted);
   const unmodifiedDetectedImages = detectedImages.filter(
     det => det.page === currentPageIdx && !pageEditedImages.some(ed => ed.id === det.id)
@@ -4783,13 +5074,15 @@ export default function Workspace({
 
   function drawMark(m: Mark) {
     if (m.hidden) return null;
+    const isBakedOnCanvas = Boolean(activeBakedIds && activeBakedIds.has(m.id));
+    const isCover = Boolean(m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
+    if (isCover && isBakedOnCanvas) return null;
     const isSelected = selected === m.id;
     const isMultiSelected = multiSelectedIds.includes(m.id);
     const isEditing = editingId === m.id;
     const isText = m.kind === "text";
     const isLineOrArrow = m.kind === "shape" && (m.shapeType === "line" || m.shapeType === "arrow");
     const box = getMarkBounds(m);
-    const isCover = Boolean(m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
     const isLocked = Boolean(m.locked);
     const customFam = m.customFontId ? customFontCssMap.get(m.customFontId) : undefined;
     const regFace = (!m.fontOverridden && m.originalFontName)
@@ -5023,7 +5316,16 @@ export default function Workspace({
                 />
               </foreignObject>
             );
-          })() : (
+          })() : isBakedOnCanvas ? (
+            <rect
+              x={m.x}
+              y={m.y}
+              width={box.w}
+              height={box.h}
+              fill="transparent"
+              stroke="none"
+            />
+          ) : (
             <>
               {(m.bg || (rendering && m.sourceId && !m.ocrSourceCropDataUrl)) && (
                 <rect
@@ -5047,10 +5349,12 @@ export default function Workspace({
                 const textAnchorX = m.align === "center" ? m.x + box.w / 2 : m.align === "right" ? m.x + box.w : m.x;
                 const textBaselineY = m.y + m.size;
                 const effScaleX = computePreviewScaleX(m, previewFontMap, customFontCssMap);
-                // Render SVG text at 4x font size scaled back down by 0.25x so Chrome's minimumFontSize
-                // setting and Windows DirectWrite low-pixel vertical hinting NEVER inflate 8-10pt PDF text!
-                const SVG_SUPERSCALE = 4;
-                const scaleTransform = `translate(${textAnchorX} ${textBaselineY}) scale(${effScaleX / SVG_SUPERSCALE} ${1 / SVG_SUPERSCALE}) translate(${-textAnchorX} ${-textBaselineY})`;
+                // Mild 2x superscale only below 12pt to prevent Chrome minimumFontSize inflation while
+                // keeping fallback transition text soft (committed text renders natively via PDF.js canvas).
+                const SVG_SUPERSCALE = m.size < 12 ? 2 : 1;
+                const scaleTransform = (SVG_SUPERSCALE > 1 || Math.abs(effScaleX - 1) >= 0.015)
+                  ? `translate(${textAnchorX} ${textBaselineY}) scale(${effScaleX / SVG_SUPERSCALE} ${1 / SVG_SUPERSCALE}) translate(${-textAnchorX} ${-textBaselineY})`
+                  : undefined;
                 return (
                   <text
                     x={textAnchorX}
@@ -6085,6 +6389,21 @@ export default function Workspace({
                   }}
                 >
                   <canvas ref={canvas} aria-label={`PDF sayfa ${active + 1}`} style={{ width: "100%", height: "100%" }} />
+                  {/* Native PDF.js WYSIWYG overlay canvas: committed text edits render with identical font, gamma & anti-aliasing as original PDF text */}
+                  <canvas
+                    ref={bakedCanvasRef}
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      width: "100%",
+                      height: "100%",
+                      pointerEvents: "none",
+                      zIndex: 5,
+                      borderRadius: "2px",
+                      opacity: bakedCanvasActive ? 1 : 0
+                    }}
+                  />
 
                   {/* Optional Precision cm Rulers & Alignment Grid */}
                   {showRulers && (
