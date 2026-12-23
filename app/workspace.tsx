@@ -1952,7 +1952,7 @@ export default function Workspace({
         setDimensions({ width: view.width, height: view.height, baseWidth: base.width, baseHeight: base.height });
         const c = canvas.current;
         if (!c || cancelled) return;
-        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5);
+        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
         let renderScale = desiredDpr * zoom;
         const estPixels = view.width * view.height * renderScale * renderScale;
         const MAX_CANVAS_PIXELS = 16_777_216;
@@ -4968,7 +4968,7 @@ export default function Workspace({
         const page = await bakedPdfEntry.doc.getPage(1);
         if (cancelled) return;
         const view = page.getViewport({ scale: 1, rotation: (page.rotate + current.rotation) % 360 });
-        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 1.5), 2.5);
+        const desiredDpr = Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
         let renderScale = desiredDpr * zoom;
         const estPixels = view.width * view.height * renderScale * renderScale;
         const MAX_CANVAS_PIXELS = 16_777_216;
