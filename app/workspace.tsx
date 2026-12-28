@@ -2791,6 +2791,189 @@ export default function Workspace({
     setEditingId(`inline-orig-${item.id}`);
   }
 
+  function tryParagraphReflow(item: EditableText, rawTargetText: string): Mark | null {
+    const isOcr = Boolean((item as any).isOcr || item.id.startsWith("ocr-"));
+    if (isOcr || Math.abs(item.angle || 0) > 1 || rawTargetText.includes("\n")) return null;
+    if (!item.text.includes(" ") || !rawTargetText.trim()) return null;
+
+    const normKey = (name?: string) => normalizePdfFontKey(name || "").replace(/(regular|roman)$/, "");
+    const itemKey = normKey(item.originalFontName || item.fontName);
+    const fontVal: PdfFont = classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily);
+    const isBold = Boolean(
+      item.bold ||
+      (typeof item.fontWeight === "number" && item.fontWeight >= 600) ||
+      (typeof item.fontWeight === "string" && /bold|700|800|900/i.test(item.fontWeight)) ||
+      /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(item.originalFontName || "") ||
+      /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(item.fontName || "")
+    );
+    const isItalic = Boolean(
+      item.italic ||
+      /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "") ||
+      /italic|oblique|slanted|(?:-|,)it\b/i.test(item.fontName || "")
+    );
+    const effScaleX = Number.isFinite(item.scaleX) && (item.scaleX as number) > 0.4 && (item.scaleX as number) < 2.2
+      ? (item.scaleX as number)
+      : 1;
+    const regFam = item.originalFontName
+      ? previewFontMapRef.current.get(normalizePdfFontKey(item.originalFontName))
+      : undefined;
+    const cssFam = resolvePreviewCssFontFamily(fontVal, item.originalFontName || item.fontName, false, regFam);
+
+    const ctx = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
+    if (!ctx) return null;
+    ctx.font = `${isItalic ? "italic " : ""}${isBold ? "bold " : ""}${item.size}px ${cssFam}`;
+    const letterSp = Number.isFinite(item.letterSpacing) ? (item.letterSpacing as number) : 0;
+    const measureW = (txt: string) => {
+      if (!txt) return 0;
+      const baseW = ctx.measureText(txt).width + Math.max(0, Array.from(txt).length - 1) * letterSp;
+      return baseW * effScaleX;
+    };
+
+    const candidates = textItems
+      .filter(cand => {
+        if (cand.page !== item.page) return false;
+        if (Math.abs(cand.angle || 0) > 1) return false;
+        if (state.removals.some(r => r.id === cand.id || (typeof r.id === "string" && r.id.startsWith(`${cand.id}-sub-`)))) {
+          if (cand.id !== item.id) return false;
+        }
+        if (Math.abs(cand.x - item.x) > 4.5) return false;
+        if (Math.abs(cand.size - item.size) > 0.35) return false;
+        if (Boolean(cand.bold) !== Boolean(item.bold)) return false;
+        if (Boolean(cand.italic) !== Boolean(item.italic)) return false;
+        if ((cand.color || "#000000").toLowerCase() !== (item.color || "#000000").toLowerCase()) return false;
+        if (cand.fontFamily !== item.fontFamily) return false;
+        return normKey(cand.originalFontName || cand.fontName) === itemKey;
+      })
+      .sort((a, b) => (a.y + a.size) - (b.y + b.size));
+
+    const startIdx = candidates.findIndex(c => c.id === item.id);
+    if (startIdx < 0) return null;
+
+    const maxPageRight = Math.max(item.x + 80, dimensions.baseWidth - 18);
+    const paragraphRightMargin = Math.min(
+      maxPageRight,
+      Math.max(...candidates.map(c => c.x + c.w))
+    );
+    const maxLineW = paragraphRightMargin - item.x;
+    if (maxLineW < item.size * 8) return null;
+
+    // Only reflow when the edited line genuinely exceeds the paragraph's right margin!
+    if (measureW(rawTargetText) <= maxLineW + 2.5) return null;
+
+    const paragraph: EditableText[] = [item];
+    let prev = item;
+    for (let k = startIdx + 1; k < candidates.length; k++) {
+      const cand = candidates[k];
+      const step = (cand.y + cand.size) - (prev.y + prev.size);
+      if (step < item.size * 0.9 || step > item.size * 1.55) break;
+      if (/^(\*|•|-|\d+[.)])\s/.test(cand.text.trim())) break;
+      // Stop if the previous line already ended well short of the right margin (end of paragraph)
+      if (prev.x + prev.w < paragraphRightMargin - item.size * 3.5) break;
+      paragraph.push(cand);
+      prev = cand;
+      if (cand.x + cand.w < paragraphRightMargin - item.size * 3.5) break;
+    }
+
+    if (paragraph.length < 2) return null;
+
+    const combinedText = [rawTargetText.trim(), ...paragraph.slice(1).map(l => l.text.trim())]
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const words = combinedText.split(" ").filter(Boolean);
+    const wrappedLines: string[] = [];
+    let currentLine = "";
+    for (const word of words) {
+      const trial = currentLine ? `${currentLine} ${word}` : word;
+      if (currentLine && measureW(trial) > maxLineW + 1.0) {
+        wrappedLines.push(currentLine);
+        currentLine = word;
+      } else {
+        currentLine = trial;
+      }
+    }
+    if (currentLine) wrappedLines.push(currentLine);
+
+    if (wrappedLines.length > paragraph.length) {
+      toast.info("Metin paragraf alanını aşıyor; alt satırların kaymaması için metni kısaltabilir veya yazı boyutunu küçültebilirsin.");
+      return null;
+    }
+
+    const removalIds = new Set(paragraph.map(p => p.id));
+    const nextRemovals = [
+      ...state.removals.filter(r => !removalIds.has(r.id)),
+      ...paragraph.map(p => ({ id: p.id, page: p.page, quad: p.quad }))
+    ];
+    let zCursor = getNextZIndex(state.marks, imageEditsRef.current, item.page);
+    const origNameLower = (item.originalFontName || item.fontName || "").toLowerCase();
+    const hasNativeUnicode = Boolean(
+      origNameLower.includes("liberation") ||
+      origNameLower.includes("notosans") ||
+      origNameLower.includes("noto sans") ||
+      origNameLower.includes("tinos") ||
+      origNameLower.includes("carlito") ||
+      origNameLower.includes("caladea") ||
+      origNameLower.includes("cousine") ||
+      origNameLower.includes("roboto") ||
+      origNameLower.includes("lora") ||
+      origNameLower.includes("couriernew") ||
+      (item.originalFontName && previewFontMapRef.current.has(normalizePdfFontKey(item.originalFontName)))
+    );
+
+    const createdMarks: Mark[] = wrappedLines.map((lineText, idx) => {
+      const slot = paragraph[idx];
+      const lineBg = slot.ocrBackgroundColor || sampleCanvasBackgroundColor(
+        canvas.current,
+        { x: slot.x, y: slot.y, w: Math.max(10, slot.w), h: Math.max(10, slot.h || slot.size * 1.25) },
+        dimensions,
+        current?.rotation || 0,
+        "#ffffff"
+      );
+      const isUnicodeApprox = !canEncodeWinAnsi(lineText) && !hasNativeUnicode;
+      return {
+        id: crypto.randomUUID(),
+        page: slot.page,
+        kind: "text",
+        x: slot.x,
+        y: slot.y,
+        w: Math.max(10, measureW(lineText)),
+        h: slot.h,
+        size: Math.round(slot.size * 100) / 100,
+        scaleX: slot.scaleX ?? effScaleX,
+        originalWidth: slot.originalWidth ?? slot.w,
+        originalX: slot.x,
+        originalY: slot.y,
+        originalSize: Math.round(slot.size * 100) / 100,
+        color: slot.color || "#000000",
+        font: fontVal,
+        bold: isBold,
+        italic: isItalic,
+        angle: slot.angle || 0,
+        sourceId: slot.id,
+        bg: undefined,
+        ocrOriginalBounds: { x: slot.x, y: slot.y, w: slot.w, h: slot.h },
+        ocrTextDirty: true,
+        ocrBackgroundColor: lineBg,
+        originalFontName: slot.originalFontName || slot.fontName,
+        fontOverridden: false,
+        fontMatchQuality: isUnicodeApprox ? "yaklaşık eşleşme" : "aynı font korundu",
+        originalText: slot.text,
+        zIndex: zCursor++,
+        text: lineText
+      };
+    });
+
+    const nextMarks = [
+      ...state.marks.filter(m => !m.sourceId || !removalIds.has(m.sourceId)),
+      ...createdMarks
+    ];
+    change({ ...state, removals: nextRemovals, marks: nextMarks });
+    setSelectedOriginal(null);
+    setSelected(createdMarks[0]?.id ?? null);
+    toast.success("Paragraf sağ marja göre alt satıra hizalandı.");
+    return createdMarks[0] ?? null;
+  }
+
   function finishInlineEditOriginal() {
     const orig = editingOriginalRef.current || editingOriginal;
     const domVal = inlineTextareaRef.current?.value;
@@ -2812,6 +2995,11 @@ export default function Workspace({
 
     if (!draftText.trim()) {
       deleteOriginal(orig);
+      return;
+    }
+
+    const reflowed = tryParagraphReflow(orig, draftText);
+    if (reflowed) {
       return;
     }
 
@@ -5959,51 +6147,10 @@ export default function Workspace({
 
             {/* Undo / Redo */}
             <IconButton label="Geri al (Ctrl+Z)" onClick={undo} disabled={!history.length}>
-              <Undo2 size={17} />
+              <Undo2 size={16} />
             </IconButton>
             <IconButton label="Yinele (Ctrl+Y)" onClick={redo} disabled={!future.length}>
-              <Redo2 size={17} />
-            </IconButton>
-
-            <div className="toolbar-divider shrink-0" />
-
-            {/* Zoom controls with Adobe-style preset selector */}
-            <IconButton label="Uzaklaştır (Ctrl+-)" onClick={() => setZoom(z => Math.max(0.4, Math.round((z - 0.15) * 20) / 20))}>
-              <ZoomOut size={16} />
-            </IconButton>
-            <select
-              aria-label="Yakınlaştırma oranı"
-              className="zoom-preset-select"
-              value={String(Math.round(zoom * 100))}
-              onChange={(e) => {
-                const v = e.target.value;
-                if (v === "fit-width") fitToWidth();
-                else if (v === "fit-page") fitToPage();
-                else {
-                  const n = Number(v);
-                  if (Number.isFinite(n) && n >= 40 && n <= 300) {
-                    setZoom(n / 100);
-                  }
-                }
-              }}
-            >
-              {![50, 75, 100, 125, 150, 200].includes(Math.round(zoom * 100)) && (
-                <option value={String(Math.round(zoom * 100))}>%{Math.round(zoom * 100)}</option>
-              )}
-              <option value="50">%50</option>
-              <option value="75">%75</option>
-              <option value="100">%100</option>
-              <option value="125">%125</option>
-              <option value="150">%150</option>
-              <option value="200">%200</option>
-              <option value="fit-width">Genişliğe Sığdır</option>
-              <option value="fit-page">Sayfaya Sığdır</option>
-            </select>
-            <IconButton label="Yakınlaştır (Ctrl++)" onClick={() => setZoom(z => Math.min(3, Math.round((z + 0.15) * 20) / 20))}>
-              <ZoomIn size={16} />
-            </IconButton>
-            <IconButton label="Sayfaya sığdır" onClick={fitToPage}>
-              <Maximize2 size={15} />
+              <Redo2 size={16} />
             </IconButton>
           </fieldset>
 
@@ -7406,6 +7553,46 @@ export default function Workspace({
                 <span className="page-size-pill" title="Aktif sayfanın fiziksel boyutu">
                   {Math.round(dimensions.width * 0.352778)} × {Math.round(dimensions.height * 0.352778)} mm
                 </span>
+                <div className="page-bottom-divider" />
+                <div className="page-bottom-zoom">
+                  <IconButton label="Uzaklaştır (Ctrl+-)" onClick={() => setZoom(z => Math.max(0.4, Math.round((z - 0.15) * 20) / 20))}>
+                    <ZoomOut size={15} />
+                  </IconButton>
+                  <select
+                    aria-label="Yakınlaştırma oranı"
+                    className="zoom-preset-select"
+                    value={String(Math.round(zoom * 100))}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      if (v === "fit-width") fitToWidth();
+                      else if (v === "fit-page") fitToPage();
+                      else {
+                        const n = Number(v);
+                        if (Number.isFinite(n) && n >= 40 && n <= 300) {
+                          setZoom(n / 100);
+                        }
+                      }
+                    }}
+                  >
+                    {![50, 75, 100, 125, 150, 200].includes(Math.round(zoom * 100)) && (
+                      <option value={String(Math.round(zoom * 100))}>%{Math.round(zoom * 100)}</option>
+                    )}
+                    <option value="50">%50</option>
+                    <option value="75">%75</option>
+                    <option value="100">%100</option>
+                    <option value="125">%125</option>
+                    <option value="150">%150</option>
+                    <option value="200">%200</option>
+                    <option value="fit-width">Genişliğe Sığdır</option>
+                    <option value="fit-page">Sayfaya Sığdır</option>
+                  </select>
+                  <IconButton label="Yakınlaştır (Ctrl++)" onClick={() => setZoom(z => Math.min(3, Math.round((z + 0.15) * 20) / 20))}>
+                    <ZoomIn size={15} />
+                  </IconButton>
+                  <IconButton label="Sayfaya sığdır" onClick={fitToPage}>
+                    <Maximize2 size={14} />
+                  </IconButton>
+                </div>
               </div>
             </div>
 
