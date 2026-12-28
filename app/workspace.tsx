@@ -735,7 +735,7 @@ export default function Workspace({
   const bakedCanvasRef = useRef<HTMLCanvasElement>(null);
   const bakedFullCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bakedRenderTask = useRef<any>(null);
-  const inlineClickLocalXRef = useRef<number | null>(null);
+  const inlineClickLocalPointRef = useRef<{ x: number; y: number } | null>(null);
   const bytesVersionRef = useRef(0);
   const lastBytesRef = useRef<Uint8Array | null>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -2753,20 +2753,20 @@ export default function Workspace({
     return baseMark;
   }
 
-  function computeLocalBaseXFromClient(clientX?: number, clientY?: number): number | null {
+  function computeLocalBasePointFromClient(clientX?: number, clientY?: number): { x: number; y: number } | null {
     if (clientX == null || clientY == null || !surface.current || !Number.isFinite(zoom) || zoom <= 0) return null;
     const rect = surface.current.getBoundingClientRect();
     const vx = (clientX - rect.left) / zoom;
     const vy = (clientY - rect.top) / zoom;
     const rot = (((current?.rotation || 0) % 360) + 360) % 360;
-    if (rot === 90) return vy;
-    if (rot === 180) return dimensions.baseWidth - vx;
-    if (rot === 270) return dimensions.baseHeight - vy;
-    return vx;
+    if (rot === 90) return { x: vy, y: dimensions.baseHeight - vx };
+    if (rot === 180) return { x: dimensions.baseWidth - vx, y: dimensions.baseHeight - vy };
+    if (rot === 270) return { x: dimensions.baseWidth - vy, y: vx };
+    return { x: vx, y: vy };
   }
 
   function startInlineEditOriginal(item: EditableText, clientX?: number, clientY?: number) {
-    inlineClickLocalXRef.current = computeLocalBaseXFromClient(clientX, clientY);
+    inlineClickLocalPointRef.current = computeLocalBasePointFromClient(clientX, clientY);
     const sampledBg = item.ocrBackgroundColor || sampleCanvasBackgroundColor(
       canvas.current,
       {
@@ -2800,7 +2800,7 @@ export default function Workspace({
     editingOriginalRef.current = null;
     editingIdRef.current = null;
     selectedOriginalRef.current = null;
-    inlineClickLocalXRef.current = null;
+    inlineClickLocalPointRef.current = null;
     setEditingOriginal(null);
     setEditingId(null);
     setEditingOriginalDraftText("");
@@ -2827,7 +2827,7 @@ export default function Workspace({
     editingOriginalRef.current = null;
     editingIdRef.current = null;
     selectedOriginalRef.current = null;
-    inlineClickLocalXRef.current = null;
+    inlineClickLocalPointRef.current = null;
     setEditingOriginal(null);
     setEditingId(null);
     setEditingOriginalDraftText("");
@@ -2836,7 +2836,7 @@ export default function Workspace({
 
   function startInlineEditMark(m: Mark, clientX?: number, clientY?: number) {
     if (m.kind !== "text") return;
-    inlineClickLocalXRef.current = computeLocalBaseXFromClient(clientX, clientY);
+    inlineClickLocalPointRef.current = computeLocalBasePointFromClient(clientX, clientY);
     if (!sessionInitialRef.current) {
       sessionInitialRef.current = state;
     }
@@ -6765,7 +6765,7 @@ export default function Workspace({
                           bg: editingOriginalBg || item.ocrBackgroundColor || "#ffffff",
                         }}
                         minWidthPt={Math.max(8, item.w)}
-                        initialClickLocalX={inlineClickLocalXRef.current}
+                        initialClickLocalPoint={inlineClickLocalPointRef.current}
                       />
                     );
                   })()}
@@ -6819,7 +6819,7 @@ export default function Workspace({
                           bg: m.bg,
                         } : null}
                         minWidthPt={Math.max(18, m.originalWidth || m.w || 0)}
-                        initialClickLocalX={inlineClickLocalXRef.current}
+                        initialClickLocalPoint={inlineClickLocalPointRef.current}
                       />
                     );
                   })()}

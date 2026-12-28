@@ -53,8 +53,8 @@ export interface InlinePdfTextEditorProps {
   } | null;
   /** Minimum logical width in base page points (e.g. original span width) */
   minWidthPt?: number;
-  /** Screen clientX of the user's double-click so caret lands at the exact clicked character */
-  initialClickLocalX?: number | null;
+  /** Unrotated base PDF-point coordinate of the user's double-click so caret lands at the exact clicked character */
+  initialClickLocalPoint?: { x: number; y: number } | null;
   /** Mark background fill (if user explicitly set a non-transparent bg) */
   textBg?: string;
 }
@@ -86,7 +86,7 @@ export function InlinePdfTextEditor({
   pageRotation,
   origCoverBox,
   minWidthPt = 0,
-  initialClickLocalX = null,
+  initialClickLocalPoint = null,
   textBg,
 }: InlinePdfTextEditorProps) {
   const [fontRev, setFontRev] = useState(0);
@@ -164,8 +164,16 @@ export function InlinePdfTextEditor({
     el.focus({ preventScroll: true });
 
     let caretPos = el.value.length;
-    if (initialClickLocalX != null && Number.isFinite(initialClickLocalX)) {
-      const relX = (initialClickLocalX - x * safeZoom) / safeScaleX;
+    if (
+      initialClickLocalPoint &&
+      Number.isFinite(initialClickLocalPoint.x) &&
+      Number.isFinite(initialClickLocalPoint.y)
+    ) {
+      const rad = (angle * Math.PI) / 180;
+      const alongPt =
+        (initialClickLocalPoint.x - x) * Math.cos(rad) +
+        (initialClickLocalPoint.y - baselineY) * Math.sin(rad);
+      const relX = (alongPt * safeZoom) / safeScaleX;
       const firstLine = (el.value || "").split("\n")[0] || "";
       const ctx = getMeasureCtx();
       if (relX <= 0) {
@@ -197,12 +205,29 @@ export function InlinePdfTextEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Measure whether text fits cleanly on one line within the page right margin
+  // Measure available width along the text's actual baseline direction (ray-box intersection)
+  // so 90°/180°/270° rotated PDF text never prematurely wraps into multiple lines.
   const leftPx = x * safeZoom;
   const basePx = baselineY * safeZoom;
   const minW = Math.max(minWidthPt * safeZoom, 14);
   const measuredScaledW = metrics.maxLineW * safeScaleX;
-  const maxPageAvailW = Math.max(36, (pageBaseWidth - x - 4) * safeZoom);
+  const rad = (angle * Math.PI) / 180;
+  const dirX = Math.cos(rad);
+  const dirY = Math.sin(rad);
+  const marginPt = 4;
+  let maxRayPt = Infinity;
+  if (dirX > 1e-4) {
+    maxRayPt = Math.min(maxRayPt, (pageBaseWidth - marginPt - x) / dirX);
+  } else if (dirX < -1e-4) {
+    maxRayPt = Math.min(maxRayPt, (marginPt - x) / dirX);
+  }
+  if (dirY > 1e-4) {
+    maxRayPt = Math.min(maxRayPt, (pageBaseHeight - marginPt - baselineY) / dirY);
+  } else if (dirY < -1e-4) {
+    maxRayPt = Math.min(maxRayPt, (marginPt - baselineY) / dirY);
+  }
+  const safeMaxRayPt = Number.isFinite(maxRayPt) && maxRayPt > 0 ? maxRayPt : pageBaseWidth;
+  const maxPageAvailW = Math.max(minW, Math.max(36, safeMaxRayPt * safeZoom));
   const rawBoxW = Math.max(minW, measuredScaledW) + 4;
   const shouldWrap = rawBoxW > maxPageAvailW && !value.includes("\n") && value.includes(" ");
   const visualW = shouldWrap ? maxPageAvailW : Math.min(rawBoxW, Math.max(minW + 4, maxPageAvailW));

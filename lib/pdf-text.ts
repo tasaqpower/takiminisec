@@ -1,7 +1,7 @@
 import type { WrappedPdfiumModule, PdfiumRuntimeMethods } from "@embedpdf/pdfium";
 import { PDFDocument, PDFName, PDFDict, PDFRef } from "pdf-lib";
 import pako from "pako";
-import { classifyPdfFontFamily, resolvePreviewCssFontFamily, type PdfFont } from "./pdf-fonts.ts";
+import { classifyPdfFontFamily, normalizePdfFontKey, resolvePreviewCssFontFamily, type PdfFont } from "./pdf-fonts.ts";
 
 export type TextRemoval = { id: string; page: number; quad: number[] };
 
@@ -2979,13 +2979,15 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
     for (let k = 1; k < rowIndices.length; k++) {
       const next = rawItems[rowIndices[k]];
       const gap = next.x - (cur.x + cur.w);
+      const normCurFont = normalizePdfFontKey(cur.originalFontName || "").replace(/(regular|roman)$/, "");
+      const normNextFont = normalizePdfFontKey(next.originalFontName || "").replace(/(regular|roman)$/, "");
       const sameStyle = (
         Math.abs(cur.size - next.size) <= 0.35 &&
         Boolean(cur.bold) === Boolean(next.bold) &&
         Boolean(cur.italic) === Boolean(next.italic) &&
         (cur.color || "#000000").toLowerCase() === (next.color || "#000000").toLowerCase() &&
         cur.fontFamily === next.fontFamily &&
-        (cur.originalFontName || "") === (next.originalFontName || "")
+        normCurFont === normNextFont
       );
       const isLabelColonBreak = cur.text.trimEnd().endsWith(":") && gap > cur.size * 0.42;
       const canMerge = (
