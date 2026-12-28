@@ -123,14 +123,17 @@ export function resolvePreviewCssFontFamily(
     if (clean && !/^(?:sans\s*serif|serif|monospace|g_d\d+_f\d+|f\d+)$/i.test(clean)) {
       // When the PDF uses one of our exact bundled open-source TTFs, prefer our bundled @font-face FIRST
       // so the live preview matches the exported PDF 1:1 regardless of OS-installed font variants.
-      if (/liberation\s*sans/i.test(clean)) parts.push('"Forma Sans"');
-      if (/noto\s*sans/i.test(clean)) parts.push('"Forma Noto"');
-      if (/carlito/i.test(clean)) parts.push('"Forma Calibri"');
-      if (/tinos/i.test(clean)) parts.push('"Forma Times"');
-      if (/caladea/i.test(clean)) parts.push('"Forma Cambria"');
-      if (/cousine/i.test(clean)) parts.push('"Forma Mono"');
-      if (/roboto/i.test(clean)) parts.push('"Forma Roboto"');
-      if (/\blora\b/i.test(clean)) parts.push('"Forma Lora"');
+      const pushedBundled =
+        /liberation\s*sans/i.test(clean) ? '"Forma Sans"' :
+        /noto\s*sans/i.test(clean) ? '"Forma Noto"' :
+        /carlito/i.test(clean) ? '"Forma Calibri"' :
+        /tinos/i.test(clean) ? '"Forma Times"' :
+        /caladea/i.test(clean) ? '"Forma Cambria"' :
+        /cousine/i.test(clean) ? '"Forma Mono"' :
+        /roboto/i.test(clean) ? '"Forma Roboto"' :
+        /\blora\b/i.test(clean) ? '"Forma Lora"' :
+        "";
+      if (pushedBundled) parts.push(pushedBundled);
       parts.push(`"${clean.replace(/"/g, "")}"`);
       if (/times/i.test(clean)) parts.push('"Times New Roman"', '"Forma Times"', "Times");
       if (/noto\s*sans/i.test(clean)) parts.push('"Noto Sans"', '"Forma Noto"');
@@ -143,5 +146,48 @@ export function resolvePreviewCssFontFamily(
     }
   }
   parts.push(baseStack);
-  return Array.from(new Set(parts)).join(", ");
+  // Deduplicate individual comma-separated tokens cleanly so stacks never contain repeated families
+  const seen = new Set<string>();
+  const flat: string[] = [];
+  for (const chunk of parts) {
+    for (const token of chunk.split(",")) {
+      const trimmed = token.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        flat.push(trimmed);
+      }
+    }
+  }
+  return flat.join(", ");
+}
+
+let bundledPreloadPromise: Promise<void> | null = null;
+/**
+ * Eagerly loads all bundled static @font-face families so clicking any PDF text line
+ * enters edit mode using its exact metric-matched font with zero fallback flash.
+ */
+export function ensureBundledPdfFontsLoaded(): Promise<void> {
+  if (typeof document === "undefined" || !document.fonts?.load) return Promise.resolve();
+  if (!bundledPreloadPromise) {
+    const families = [
+      '"Forma Sans"',
+      '"Forma Noto"',
+      '"Forma Calibri"',
+      '"Forma Times"',
+      '"Forma Cambria"',
+      '"Forma Mono"',
+      '"Forma Roboto"',
+      '"Forma Lora"',
+    ];
+    const loads: Promise<unknown>[] = [];
+    for (const fam of families) {
+      for (const spec of [`400 12px ${fam}`, `700 12px ${fam}`, `italic 400 12px ${fam}`, `italic 700 12px ${fam}`]) {
+        loads.push(document.fonts.load(spec).catch(() => []));
+      }
+    }
+    bundledPreloadPromise = Promise.all(loads).then(() => {});
+  }
+  return bundledPreloadPromise;
 }

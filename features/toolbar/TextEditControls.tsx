@@ -95,7 +95,7 @@ export function TextEditControls({
   const currentFont = selectedMark.font || "roboto";
   const selectFontValue = selectedMark.customFontId ? `custom:${selectedMark.customFontId}` : currentFont;
   const rawSize = Number(selectedMark.size || 16);
-  const currentSize = Math.max(6, Math.min(120, Math.round(rawSize * 2) / 2));
+  const currentSize = Math.max(4, Math.min(200, Math.round(rawSize * 10) / 10));
   const currentLineHeight = Number(selectedMark.lineHeight ?? 1.25);
   const currentLetterSpacing = Number(selectedMark.letterSpacing ?? 0);
   const isBold = Boolean(selectedMark.bold);
@@ -183,22 +183,22 @@ export function TextEditControls({
         </span>
       ) : null}
 
-      {/* Font Size (supports 0.5pt precision) */}
+      {/* Font Size (supports 0.1pt precision) */}
       <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 h-8">
         <span className="text-[10px] text-muted-foreground uppercase font-semibold">Pt</span>
         <input
           type="number"
           aria-label="Yazı boyutu"
           className="w-12 text-xs bg-transparent text-slate-800 dark:text-slate-100 font-semibold text-center outline-none"
-          min={6}
-          max={120}
-          step={0.5}
+          min={4}
+          max={200}
+          step={0.1}
           value={currentSize}
           disabled={disabled}
           onChange={(e) => {
             const parsed = Number(e.target.value);
             if (!Number.isFinite(parsed)) return;
-            const next = Math.max(6, Math.min(120, Math.round(parsed * 2) / 2));
+            const next = Math.max(4, Math.min(200, Math.round(parsed * 10) / 10));
             onUpdateFormat({ size: next });
           }}
         />
@@ -211,6 +211,7 @@ export function TextEditControls({
         aria-pressed={isBold}
         title="Kalın (Bold)"
         disabled={disabled}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => onUpdateFormat({ bold: !isBold })}
         className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
           isBold
@@ -228,6 +229,7 @@ export function TextEditControls({
         aria-pressed={isItalic}
         title="İtalik (Italic)"
         disabled={disabled}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => onUpdateFormat({ italic: !isItalic })}
         className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
           isItalic
@@ -245,6 +247,7 @@ export function TextEditControls({
         aria-pressed={isUnderline}
         title="Altı Çizili (Underline)"
         disabled={disabled}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => onUpdateFormat({ underline: !isUnderline })}
         className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
           isUnderline
@@ -262,6 +265,7 @@ export function TextEditControls({
         aria-pressed={isStrikethrough}
         title="Üstü Çizili (Strikethrough)"
         disabled={disabled}
+        onMouseDown={(e) => e.preventDefault()}
         onClick={() => onUpdateFormat({ strikethrough: !isStrikethrough })}
         className={`w-8 h-8 flex items-center justify-center rounded-md transition-colors ${
           isStrikethrough
@@ -286,6 +290,7 @@ export function TextEditControls({
             aria-pressed={currentAlign === val}
             title={label}
             disabled={disabled}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => onUpdateFormat({ align: val })}
             className={`w-6 h-7 flex items-center justify-center rounded transition-colors ${
               currentAlign === val

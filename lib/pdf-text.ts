@@ -39,6 +39,8 @@ export type EditableText = TextRemoval & {
   letterSpacing?: number;
   lineHeight?: number;
   scaleX?: number;
+  ascent?: number;
+  descent?: number;
   originalWidth?: number;
   transform?: number[];
   charBoxes?: CharBox[];
@@ -2930,6 +2932,8 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
       h: finalSize * (ascent - descent),
       size: finalSize,
       scaleX,
+      ascent,
+      descent,
       originalWidth: w,
       angle: angle * 180 / Math.PI,
       fontName: finalFontName || style.fontFamily || item.fontName,

@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from "react";
 import {
   ArrowLeft,
   ArrowDown,
@@ -107,7 +107,8 @@ import {
   type LayerReorderAction
 } from "@/lib/pdf-layers";
 import { editablePageText, removePdfText, removePdfImages, canRemovePdfImage, calculateSubstringGlyphMetricsSync, calculateSubstringGlyphMetrics, type EditableText, type TextRemoval, type ImageRemoval } from "@/lib/pdf-text";
-import { PDF_FONTS, pdfFont, classifyPdfFontFamily, normalizePdfFontKey, isExactBundledFontMatch, resolvePreviewCssFontFamily, type PdfFont } from "@/lib/pdf-fonts";
+import { PDF_FONTS, pdfFont, classifyPdfFontFamily, normalizePdfFontKey, isExactBundledFontMatch, resolvePreviewCssFontFamily, ensureBundledPdfFontsLoaded, type PdfFont } from "@/lib/pdf-fonts";
+import { InlinePdfTextEditor } from "@/components/InlinePdfTextEditor";
 import {
   sampleCanvasBackgroundColor,
   sampleCanvasPixelColor,
@@ -355,6 +356,8 @@ function renderResizeHandles(
     { corner: "sw", x: bx, y: by + bh }
   ];
 
+  const visSize = bh < 26 ? 5.5 : RESIZE_HANDLE_VISUAL_SIZE;
+  const hitSize = bh < 26 ? 12 : RESIZE_HANDLE_HIT_SIZE;
   return corners.map(({ corner, x, y }) => {
     const cursor = (corner === "nw" || corner === "se") ? "nwse-resize" : "nesw-resize";
     return (
@@ -366,24 +369,24 @@ function renderResizeHandles(
       >
         <rect
           className={`resize-handle-hit ${corner}`}
-          x={x - RESIZE_HANDLE_HIT_SIZE / 2}
-          y={y - RESIZE_HANDLE_HIT_SIZE / 2}
-          width={RESIZE_HANDLE_HIT_SIZE}
-          height={RESIZE_HANDLE_HIT_SIZE}
+          x={x - hitSize / 2}
+          y={y - hitSize / 2}
+          width={hitSize}
+          height={hitSize}
           fill="transparent"
           style={{ cursor, pointerEvents: "all" }}
           onPointerDown={getHandler(corner)}
         />
         <rect
           className={`resize-handle ${corner}`}
-          x={x - RESIZE_HANDLE_VISUAL_SIZE / 2}
-          y={y - RESIZE_HANDLE_VISUAL_SIZE / 2}
-          width={RESIZE_HANDLE_VISUAL_SIZE}
-          height={RESIZE_HANDLE_VISUAL_SIZE}
-          rx={RESIZE_HANDLE_VISUAL_SIZE / 2}
-          fill="#8b5cf6"
-          stroke="#ffffff"
-          strokeWidth={1.5}
+          x={x - visSize / 2}
+          y={y - visSize / 2}
+          width={visSize}
+          height={visSize}
+          rx={visSize / 2}
+          fill="#ffffff"
+          stroke="#6366f1"
+          strokeWidth={1}
           style={{ cursor, pointerEvents: "none" }}
         />
       </g>
@@ -730,7 +733,9 @@ export default function Workspace({
 
   const canvas = useRef<HTMLCanvasElement>(null);
   const bakedCanvasRef = useRef<HTMLCanvasElement>(null);
+  const bakedFullCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bakedRenderTask = useRef<any>(null);
+  const inlineClickLocalXRef = useRef<number | null>(null);
   const bytesVersionRef = useRef(0);
   const lastBytesRef = useRef<Uint8Array | null>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -867,11 +872,13 @@ export default function Workspace({
     pageIdx: number;
     idsKey: string;
     ids: Set<string>;
+    marksMap: Map<string, Mark>;
   } | null>(null);
   const [renderedBaked, setRenderedBaked] = useState<{
     pageKey: string;
     idsKey: string;
     ids: Set<string>;
+    marksMap: Map<string, Mark>;
   } | null>(null);
   const [previewFontMap, setPreviewFontMap] = useState<Map<string, string>>(new Map());
   const previewFontMapRef = useRef<Map<string, string>>(new Map());
@@ -900,6 +907,7 @@ export default function Workspace({
       setPreviewFontMap(new Map());
       return;
     }
+    void ensureBundledPdfFontsLoaded();
     let cancelled = false;
     (async () => {
       try {
@@ -1608,13 +1616,7 @@ export default function Workspace({
     };
   }, []);
 
-  useEffect(() => {
-    if (editingId && inlineTextareaRef.current) {
-      const el = inlineTextareaRef.current;
-      el.focus();
-      el.select();
-    }
-  }, [editingId]);
+  // Caret placement & preventScroll focus are handled cleanly inside <InlinePdfTextEditor />.
 
   useEffect(() => {
     const ctx = (document as any).modelContext;
@@ -2751,7 +2753,20 @@ export default function Workspace({
     return baseMark;
   }
 
-  function startInlineEditOriginal(item: EditableText) {
+  function computeLocalBaseXFromClient(clientX?: number, clientY?: number): number | null {
+    if (clientX == null || clientY == null || !surface.current || !Number.isFinite(zoom) || zoom <= 0) return null;
+    const rect = surface.current.getBoundingClientRect();
+    const vx = (clientX - rect.left) / zoom;
+    const vy = (clientY - rect.top) / zoom;
+    const rot = (((current?.rotation || 0) % 360) + 360) % 360;
+    if (rot === 90) return vy;
+    if (rot === 180) return dimensions.baseWidth - vx;
+    if (rot === 270) return dimensions.baseHeight - vy;
+    return vx;
+  }
+
+  function startInlineEditOriginal(item: EditableText, clientX?: number, clientY?: number) {
+    inlineClickLocalXRef.current = computeLocalBaseXFromClient(clientX, clientY);
     const sampledBg = item.ocrBackgroundColor || sampleCanvasBackgroundColor(
       canvas.current,
       {
@@ -2785,6 +2800,7 @@ export default function Workspace({
     editingOriginalRef.current = null;
     editingIdRef.current = null;
     selectedOriginalRef.current = null;
+    inlineClickLocalXRef.current = null;
     setEditingOriginal(null);
     setEditingId(null);
     setEditingOriginalDraftText("");
@@ -2811,14 +2827,16 @@ export default function Workspace({
     editingOriginalRef.current = null;
     editingIdRef.current = null;
     selectedOriginalRef.current = null;
+    inlineClickLocalXRef.current = null;
     setEditingOriginal(null);
     setEditingId(null);
     setEditingOriginalDraftText("");
     setEditingOriginalDirty(false);
   }
 
-  function startInlineEditMark(m: Mark) {
+  function startInlineEditMark(m: Mark, clientX?: number, clientY?: number) {
     if (m.kind !== "text") return;
+    inlineClickLocalXRef.current = computeLocalBaseXFromClient(clientX, clientY);
     if (!sessionInitialRef.current) {
       sessionInitialRef.current = state;
     }
@@ -4940,6 +4958,7 @@ export default function Workspace({
   // Bake active page committed text marks into a single-page preview PDF (cached until marks/page/images change).
   useEffect(() => {
     if (!bytes || !pdf || kind !== "pdf" || compareOriginal || !bakePlan.marks.length) {
+      bakedFullCanvasRef.current = null;
       setBakedPdfEntry(prev => {
         if (prev?.doc) void prev.doc.loadingTask.destroy().catch(() => {});
         return null;
@@ -4981,7 +5000,8 @@ export default function Workspace({
               bytesVer: currentBytesVer,
               pageIdx: currentPageIdx,
               idsKey: bakePlan.idsKey,
-              ids: bakePlan.ids
+              ids: bakePlan.ids,
+              marksMap: new Map(bakePlan.marks.map(m => [m.id, m]))
             };
           });
         } catch (err) {
@@ -5033,6 +5053,17 @@ export default function Workspace({
         await task.promise;
         if (cancelled) return;
 
+        const fullCanvas = document.createElement("canvas");
+        fullCanvas.width = targetW;
+        fullCanvas.height = targetH;
+        const fullCtx = fullCanvas.getContext("2d");
+        if (fullCtx) {
+          fullCtx.clearRect(0, 0, targetW, targetH);
+          fullCtx.imageSmoothingEnabled = true;
+          fullCtx.imageSmoothingQuality = "high";
+          fullCtx.drawImage(offscreen, 0, 0, targetW, targetH);
+          bakedFullCanvasRef.current = fullCanvas;
+        }
         if (c.width !== targetW || c.height !== targetH) {
           c.width = targetW;
           c.height = targetH;
@@ -5040,15 +5071,14 @@ export default function Workspace({
         const visibleCtx = c.getContext("2d");
         if (visibleCtx) {
           visibleCtx.clearRect(0, 0, targetW, targetH);
-          visibleCtx.imageSmoothingEnabled = true;
-          visibleCtx.imageSmoothingQuality = "high";
-          visibleCtx.drawImage(offscreen, 0, 0, targetW, targetH);
+          visibleCtx.drawImage(fullCanvas, 0, 0);
         }
         if (!cancelled) {
           setRenderedBaked({
             pageKey: currentPageRenderKey,
             idsKey: bakedPdfEntry.idsKey,
-            ids: bakedPdfEntry.ids
+            ids: bakedPdfEntry.ids,
+            marksMap: bakedPdfEntry.marksMap
           });
         }
       } catch (e) {
@@ -5063,20 +5093,114 @@ export default function Workspace({
     };
   }, [bakedPdfEntry, current?.index, current?.rotation, zoom, kind, compareOriginal, currentPageRenderKey]);
 
-  const isInteractingWithBakedMark = Boolean(
-    renderedBaked && (
-      (editingId && renderedBaked.ids.has(editingId)) ||
-      (draft && renderedBaked.ids.has(draft.id)) ||
-      (groupDragDelta && multiSelectedIds.some(id => renderedBaked.ids.has(id)))
-    )
-  );
-  const bakedCanvasActive = Boolean(
-    !compareOriginal &&
-    !rendering &&
-    !previewError &&
-    !isInteractingWithBakedMark &&
-    bakedPlanReadyMatches()
-  );
+  const bakedCutoutState = useMemo(() => {
+    const empty = { ids: new Set<string>(), rects: [] as Array<{ x: number; y: number; w: number; h: number }>, fallbackHideAll: false };
+    if (!renderedBaked || compareOriginal || rendering || previewError) return empty;
+    if (bakePlan.marks.length === 0 || renderedBaked.pageKey !== currentPageRenderKey || renderedBaked.idsKey !== bakePlan.idsKey) return empty;
+
+    const interacted = new Set<string>();
+    if (editingId && renderedBaked.ids.has(editingId)) interacted.add(editingId);
+    if (draft && renderedBaked.ids.has(draft.id)) interacted.add(draft.id);
+    if (groupDragDelta) {
+      for (const id of multiSelectedIds) {
+        if (renderedBaked.ids.has(id)) interacted.add(id);
+      }
+    }
+    if (interacted.size === 0) return empty;
+
+    const rot = (((current?.rotation || 0) % 360) + 360) % 360;
+    const baseW = dimensions.baseWidth || 595;
+    const baseH = dimensions.baseHeight || 842;
+    const toViewportRect = (bx: number, by: number, bw: number, bh: number) => {
+      const pts: Array<[number, number]> = [
+        [bx, by],
+        [bx + bw, by],
+        [bx, by + bh],
+        [bx + bw, by + bh],
+      ].map(([px, py]) => {
+        if (rot === 90) return [baseH - py, px];
+        if (rot === 180) return [baseW - px, baseH - py];
+        if (rot === 270) return [py, baseW - px];
+        return [px, py];
+      });
+      const minX = Math.min(...pts.map(p => p[0]));
+      const maxX = Math.max(...pts.map(p => p[0]));
+      const minY = Math.min(...pts.map(p => p[1]));
+      const maxY = Math.max(...pts.map(p => p[1]));
+      return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+    };
+
+    const getTightMarkRect = (mk: Mark) => {
+      const b = mk.kind === "text" ? getTextDimensions(mk, previewFontMap, customFontCssMap) : { w: mk.w || 40, h: mk.h || 24 };
+      const padX = Math.max(3, (mk.size || 10) * 0.25);
+      const padY = Math.max(3, (mk.size || 10) * 0.35);
+      const rx = mk.x - padX;
+      const ry = mk.y - padY;
+      const rw = Math.max(b.w, mk.originalWidth || 0) + padX * 2;
+      const rh = b.h + padY * 2;
+      if (Math.abs(mk.angle || 0) > 0.1) {
+        const rad = ((mk.angle || 0) * Math.PI) / 180;
+        const cx = mk.x;
+        const cy = mk.y + mk.size;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+        const corners = [
+          [rx, ry], [rx + rw, ry], [rx, ry + rh], [rx + rw, ry + rh]
+        ].map(([px, py]) => {
+          const dx = px - cx, dy = py - cy;
+          return [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos];
+        });
+        const lx = Math.min(...corners.map(p => p[0]));
+        const hx = Math.max(...corners.map(p => p[0]));
+        const ly = Math.min(...corners.map(p => p[1]));
+        const hy = Math.max(...corners.map(p => p[1]));
+        return { x: lx, y: ly, w: hx - lx, h: hy - ly };
+      }
+      return { x: rx, y: ry, w: rw, h: rh };
+    };
+
+    const cutoutRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    for (const id of interacted) {
+      const mk = renderedBaked.marksMap.get(id);
+      if (!mk) return { ids: interacted, rects: [], fallbackHideAll: true };
+      const rBase = getTightMarkRect(mk);
+      cutoutRects.push(toViewportRect(rBase.x, rBase.y, rBase.w, rBase.h));
+    }
+
+    for (const [otherId, otherMk] of renderedBaked.marksMap.entries()) {
+      if (interacted.has(otherId)) continue;
+      if (otherMk.sourceId?.startsWith("cover-") || otherMk.id.startsWith("cover-")) continue;
+      const oBase = getTightMarkRect(otherMk);
+      const oRect = toViewportRect(oBase.x, oBase.y, oBase.w, oBase.h);
+      for (const cRect of cutoutRects) {
+        const ovW = Math.min(cRect.x + cRect.w, oRect.x + oRect.w) - Math.max(cRect.x, oRect.x);
+        const ovH = Math.min(cRect.y + cRect.h, oRect.y + oRect.h) - Math.max(cRect.y, oRect.y);
+        if (ovW > 0 && ovH > 0) {
+          return { ids: interacted, rects: [], fallbackHideAll: true };
+        }
+      }
+    }
+    return { ids: interacted, rects: cutoutRects, fallbackHideAll: false };
+  }, [renderedBaked, compareOriginal, rendering, previewError, bakePlan.marks.length, bakePlan.idsKey, currentPageRenderKey, editingId, draft, groupDragDelta, multiSelectedIds, current?.rotation, dimensions.baseWidth, dimensions.baseHeight, previewFontMap, customFontCssMap]);
+
+  useLayoutEffect(() => {
+    const c = bakedCanvasRef.current;
+    const full = bakedFullCanvasRef.current;
+    if (!c || !full || !renderedBaked || renderedBaked.pageKey !== currentPageRenderKey) return;
+    if (c.width !== full.width || c.height !== full.height) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    ctx.drawImage(full, 0, 0);
+    if (!bakedCutoutState.fallbackHideAll && bakedCutoutState.rects.length > 0 && dimensions.width > 0 && dimensions.height > 0) {
+      const sx = c.width / dimensions.width;
+      const sy = c.height / dimensions.height;
+      for (const r of bakedCutoutState.rects) {
+        ctx.clearRect(Math.floor(r.x * sx), Math.floor(r.y * sy), Math.ceil(r.w * sx), Math.ceil(r.h * sy));
+      }
+    }
+  }, [renderedBaked, currentPageRenderKey, bakedCutoutState, dimensions.width, dimensions.height]);
+
   function bakedPlanReadyMatches() {
     return Boolean(
       renderedBaked &&
@@ -5085,7 +5209,22 @@ export default function Workspace({
       renderedBaked.idsKey === bakePlan.idsKey
     );
   }
-  const activeBakedIds = bakedCanvasActive && renderedBaked ? renderedBaked.ids : null;
+  const bakedCanvasActive = Boolean(
+    !compareOriginal &&
+    !rendering &&
+    !previewError &&
+    !bakedCutoutState.fallbackHideAll &&
+    bakedPlanReadyMatches()
+  );
+  const activeBakedIds = useMemo(() => {
+    if (!bakedCanvasActive || !renderedBaked) return null;
+    if (bakedCutoutState.ids.size === 0) return renderedBaked.ids;
+    const kept = new Set<string>();
+    for (const id of renderedBaked.ids) {
+      if (!bakedCutoutState.ids.has(id)) kept.add(id);
+    }
+    return kept;
+  }, [bakedCanvasActive, renderedBaked, bakedCutoutState.ids]);
 
   const pageEditedImages = imageEdits.filter(img => img.page === currentPageIdx && !img.deleted);
   const unmodifiedDetectedImages = detectedImages.filter(
@@ -5301,67 +5440,11 @@ export default function Workspace({
         onDoubleClick={e => {
           if (tool !== "select" || !isText || isCover || isLocked) return;
           e.stopPropagation();
-          startInlineEditMark(m);
+          startInlineEditMark(m, e.clientX, e.clientY);
         }}
       >
         {isText ? (
-          isEditing ? (() => {
-            const editLines = (m.text || "").split("\n");
-            const editLineCount = Math.max(1, editLines.length);
-            const editW = Math.max(box.w + 20, 80);
-            const editH = Math.ceil(Math.max(m.size * lineMult + 2, editLineCount * m.size * lineMult + 2));
-            const uiScale = m.size < 14 ? 2 : 1;
-            return (
-              <foreignObject
-                x={m.x}
-                y={m.y}
-                width={Math.max(editW + 16, 100)}
-                height={editH + 4}
-                style={{ overflow: "visible" }}
-              >
-                <textarea
-                  ref={inlineTextareaRef}
-                  className="inline-text-editor"
-                  rows={editLineCount}
-                  wrap="off"
-                  autoFocus
-                  style={{
-                    width: `${editW * uiScale}px`,
-                    height: `${editH * uiScale}px`,
-                    minHeight: `${editH * uiScale}px`,
-                    fontSize: `${m.size * uiScale}px`,
-                    fontFamily: markFontFamily,
-                    fontWeight: m.bold ? 700 : 400,
-                    fontStyle: m.italic ? "italic" : "normal",
-                    textDecoration: [m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined,
-                    color: m.color,
-                    lineHeight: lineMult,
-                    letterSpacing: letterSp ? `${letterSp * uiScale}px` : undefined,
-                    whiteSpace: "pre",
-                    caretColor: "#6552df",
-                    backgroundColor: m.bg || "transparent",
-                    transform: uiScale > 1 ? `scale(${1 / uiScale})` : undefined,
-                    transformOrigin: uiScale > 1 ? "0 0" : undefined
-                  }}
-                  value={m.text || ""}
-                  onChange={e => updateActiveText(e.target.value, true)}
-                  onBlur={finishInlineEdit}
-                  onPointerDown={e => e.stopPropagation()}
-                  onKeyDown={e => {
-                    e.stopPropagation();
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                      e.preventDefault();
-                      finishInlineEdit();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      cancelInlineEdit();
-                    }
-                  }}
-                />
-              </foreignObject>
-            );
-          })() : isBakedOnCanvas ? (
+          isEditing ? null : isBakedOnCanvas ? (
             <rect
               x={m.x}
               y={m.y}
@@ -5489,22 +5572,22 @@ export default function Workspace({
           </>
         )}
 
-        {(isSelected || isMultiSelected) && !isCover && (
+        {(isSelected || isMultiSelected) && !isCover && !isEditing && (
           <>
             <rect
-              className={`selection-frame ${isEditing ? "is-editing" : ""} ${isLocked ? "is-locked" : ""} ${isMultiSelected && !isSelected ? "is-multi" : ""}`}
+              className={`selection-frame ${isLocked ? "is-locked" : ""} ${isMultiSelected && !isSelected ? "is-multi" : ""}`}
               x={box.x - 4}
               y={box.y - 2}
               width={box.w + 8}
               height={box.h + 4}
               rx={2}
-              pointerEvents={isEditing ? "none" : "all"}
+              pointerEvents="all"
               onPointerDown={handleMarkPointerDown}
               onContextMenu={handleMarkContextMenu}
               onDoubleClick={e => {
                 if (isText && !isLocked && !isMultiSelected) {
                   e.stopPropagation();
-                  startInlineEditMark(m);
+                  startInlineEditMark(m, e.clientX, e.clientY);
                 }
               }}
             />
@@ -6513,92 +6596,20 @@ export default function Workspace({
                               };
                               return (
                                 <g key={item.id} transform={`rotate(${item.angle} ${item.x} ${item.y + item.size})`}>
-                                  {editingOriginal?.id === item.id ? (() => {
-                                    const origLines = editingOriginalDraftText.split("\n");
-                                    const origLineCount = Math.max(1, origLines.length);
-                                    const maxLineChars = Math.max(...origLines.map(l => l.length), 1);
-                                    const estDraftW = Math.max(item.w + 14, maxLineChars * item.size * 0.58 + 18, 80);
-                                    const origEditH = Math.ceil(Math.max(item.h + 2, origLineCount * item.size * 1.2 + 2));
-                                    const uiScale = item.size < 14 ? 2 : 1;
-                                    const origCssFam = resolvePreviewCssFontFamily(
-                                      classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily),
-                                      item.originalFontName || item.fontName,
-                                      false,
-                                      previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
-                                    );
-                                    const origIsBold = Boolean(item.bold || /bold|black|heavy|demi|semibold|700|800|900|\bbd\b/i.test(item.originalFontName || "") || (typeof item.fontWeight === "number" && item.fontWeight >= 600));
-                                    const origIsItalic = Boolean(item.italic || /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || ""));
+                                  {editingOriginal?.id === item.id ? null : (() => {
+                                    const baseY = item.y + item.size;
+                                    const hitAsc = typeof item.ascent === "number" && Number.isFinite(item.ascent) ? Math.max(item.ascent, 0.85) : 0.9;
+                                    const hitDesc = typeof item.descent === "number" && Number.isFinite(item.descent) ? Math.max(Math.abs(item.descent), 0.18) : 0.22;
+                                    const hitY = baseY - item.size * hitAsc;
+                                    const hitH = Math.max(6, item.size * (hitAsc + hitDesc));
                                     return (
-                                    <>
-                                      <rect
-                                        x={item.x - 1}
-                                        y={item.y - 1}
-                                        width={item.w + 2}
-                                        height={item.h + 2}
-                                        fill={editingOriginalBg || item.ocrBackgroundColor || "#ffffff"}
-                                        pointerEvents="none"
-                                      />
-                                      <foreignObject
-                                        x={item.x}
-                                        y={item.y}
-                                        width={estDraftW + 16}
-                                        height={origEditH + 4}
-                                        style={{ overflow: "visible" }}
-                                      >
-                                        <textarea
-                                          ref={inlineTextareaRef}
-                                          className="inline-text-editor"
-                                          rows={origLineCount}
-                                          wrap="off"
-                                          autoFocus
-                                          style={{
-                                            width: `${estDraftW * uiScale}px`,
-                                            height: `${origEditH * uiScale}px`,
-                                            minHeight: `${origEditH * uiScale}px`,
-                                            fontSize: `${item.size * uiScale}px`,
-                                            fontFamily: origCssFam,
-                                            fontWeight: origIsBold ? 700 : 400,
-                                            fontStyle: origIsItalic ? "italic" : "normal",
-                                            color: item.color || "#000000",
-                                            lineHeight: 1.15,
-                                            whiteSpace: "pre",
-                                            caretColor: "#6552df",
-                                            backgroundColor: "transparent",
-                                            transform: uiScale > 1 ? `scale(${1 / uiScale})` : undefined,
-                                            transformOrigin: uiScale > 1 ? "0 0" : undefined
-                                          }}
-                                          value={editingOriginalDraftText}
-                                          onChange={e => {
-                                            setEditingOriginalDraftText(e.target.value);
-                                            if (e.target.value !== item.text) {
-                                              setEditingOriginalDirty(true);
-                                            }
-                                          }}
-                                          onBlur={finishInlineEditOriginal}
-                                          onPointerDown={e => e.stopPropagation()}
-                                          onKeyDown={e => {
-                                            e.stopPropagation();
-                                            if (e.key === "Enter" && !e.shiftKey) {
-                                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                              e.preventDefault();
-                                              finishInlineEditOriginal();
-                                            } else if (e.key === "Escape") {
-                                              e.preventDefault();
-                                              cancelInlineEditOriginal();
-                                            }
-                                          }}
-                                        />
-                                      </foreignObject>
-                                    </>
-                                    );
-                                  })() : (
                                     <>
                                       <rect
                                         className={`original-text-hit ${isSel ? "is-selected" : ""} ${(item as any).isOcr ? "is-ocr" : ""}`}
                                         x={item.x - 1}
-                                        y={item.y - 1}
+                                        y={hitY}
                                         width={Math.max(8, item.w + 2)}
-                                        height={item.size * 1.25}
+                                        height={hitH}
                                         tabIndex={0}
                                         role="button"
                                         aria-label={`Metni düzenle: ${item.text}`}
@@ -6628,7 +6639,7 @@ export default function Workspace({
                                         }}
                                         onDoubleClick={e => {
                                           e.stopPropagation();
-                                          startInlineEditOriginal(item);
+                                          startInlineEditOriginal(item, e.clientX, e.clientY);
                                         }}
                                         onKeyDown={e => {
                                           if (e.key === "Enter" || e.key === " ") {
@@ -6651,7 +6662,7 @@ export default function Workspace({
                                             onPointerDown={e => startDragOriginal(item, e)}
                                             onDoubleClick={e => {
                                               e.stopPropagation();
-                                              startInlineEditOriginal(item);
+                                              startInlineEditOriginal(item, e.clientX, e.clientY);
                                             }}
                                           />
                                           {renderResizeHandles(
@@ -6664,13 +6675,154 @@ export default function Workspace({
                                         </>
                                       )}
                                     </>
-                                  )}
+                                    );
+                                  })()}
                                 </g>
                               );
                             })}
                       </g>
                     </svg>
                   )}
+
+                  {/* Layer 95: Pure HTML baseline-locked inline PDF text editor (zero <foreignObject> blur/outline/shift) */}
+                  {!compareOriginal && editingOriginal && (() => {
+                    const item = editingOriginal;
+                    const origFontClass = classifyPdfFontFamily(item.originalFontName || item.fontName || item.fontFamily);
+                    const origIsBold = Boolean(
+                      item.bold ||
+                      /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(item.originalFontName || "") ||
+                      (typeof item.fontWeight === "number" && item.fontWeight >= 600)
+                    );
+                    const origIsItalic = Boolean(
+                      item.italic ||
+                      /italic|oblique|slanted|(?:-|,)it\b/i.test(item.originalFontName || "")
+                    );
+                    const origCssFam = resolvePreviewCssFontFamily(
+                      origFontClass,
+                      item.originalFontName || item.fontName,
+                      false,
+                      previewFontMap.get(normalizePdfFontKey(item.originalFontName || item.fontName))
+                    );
+                    const origScaleX = computePreviewScaleX(
+                      {
+                        id: item.id,
+                        page: item.page,
+                        kind: "text",
+                        x: item.x,
+                        y: item.y,
+                        w: item.w,
+                        h: item.h,
+                        size: item.size,
+                        color: item.color || "#000000",
+                        font: origFontClass,
+                        bold: origIsBold,
+                        italic: origIsItalic,
+                        scaleX: item.scaleX ?? 1,
+                        originalFontName: item.originalFontName || item.fontName,
+                        originalText: item.text,
+                        originalWidth: item.originalWidth ?? item.w,
+                        originalSize: item.size,
+                      },
+                      previewFontMap,
+                      customFontCssMap
+                    );
+                    const baseLineY = item.y + item.size;
+                    const maskAsc = typeof item.ascent === "number" && Number.isFinite(item.ascent) ? Math.max(item.ascent, 0.92) : 0.96;
+                    const maskDesc = typeof item.descent === "number" && Number.isFinite(item.descent) ? Math.max(Math.abs(item.descent), 0.22) : 0.25;
+                    return (
+                      <InlinePdfTextEditor
+                        key={`orig-edit-${item.id}`}
+                        textareaRef={inlineTextareaRef}
+                        value={editingOriginalDraftText}
+                        onChange={(val) => {
+                          setEditingOriginalDraftText(val);
+                          if (val !== item.text) setEditingOriginalDirty(true);
+                        }}
+                        onBlur={finishInlineEditOriginal}
+                        onCommit={finishInlineEditOriginal}
+                        onCancel={cancelInlineEditOriginal}
+                        x={item.x}
+                        baselineY={baseLineY}
+                        fontSize={item.size}
+                        fontFamily={origCssFam}
+                        fontWeight={origIsBold ? 700 : 400}
+                        fontStyle={origIsItalic ? "italic" : "normal"}
+                        color={item.color || "#000000"}
+                        lineHeightMult={1.2}
+                        letterSpacing={item.letterSpacing || 0}
+                        scaleX={origScaleX}
+                        align="left"
+                        angle={item.angle || 0}
+                        zoom={zoom}
+                        pageBaseWidth={dimensions.baseWidth}
+                        pageBaseHeight={dimensions.baseHeight}
+                        pageRotation={current?.rotation || 0}
+                        origCoverBox={{
+                          x: item.x,
+                          y: baseLineY - item.size * maskAsc,
+                          w: Math.max(8, item.w),
+                          h: item.size * (maskAsc + maskDesc),
+                          bg: editingOriginalBg || item.ocrBackgroundColor || "#ffffff",
+                        }}
+                        minWidthPt={Math.max(8, item.w)}
+                        initialClickLocalX={inlineClickLocalXRef.current}
+                      />
+                    );
+                  })()}
+                  {!compareOriginal && !editingOriginal && editingId && (() => {
+                    const m = state.marks.find(mk => mk.id === editingId && mk.kind === "text" && mk.page === currentPageIdx);
+                    if (!m) return null;
+                    const customFam = m.customFontId ? customFontCssMap.get(m.customFontId) : undefined;
+                    const regFace = (!m.fontOverridden && m.originalFontName)
+                      ? previewFontMap.get(normalizePdfFontKey(m.originalFontName))
+                      : undefined;
+                    const markCssFam = customFam
+                      ? `"${customFam}", sans-serif`
+                      : resolvePreviewCssFontFamily(m.font, m.originalFontName, m.fontOverridden, regFace);
+                    const effScaleX = computePreviewScaleX(m, previewFontMap, customFontCssMap);
+                    const lineMult = (typeof m.lineHeight === "number" && Number.isFinite(m.lineHeight) && m.lineHeight >= 0.7 && m.lineHeight <= 4)
+                      ? m.lineHeight
+                      : 1.25;
+                    const coverW = Math.max(m.w || 0, m.originalWidth || 0);
+                    return (
+                      <InlinePdfTextEditor
+                        key={`mark-edit-${m.id}`}
+                        textareaRef={inlineTextareaRef}
+                        value={m.text || ""}
+                        onChange={(val) => updateActiveText(val, true)}
+                        onBlur={finishInlineEdit}
+                        onCommit={finishInlineEdit}
+                        onCancel={cancelInlineEdit}
+                        x={m.x}
+                        baselineY={m.y + m.size}
+                        fontSize={m.size}
+                        fontFamily={markCssFam}
+                        fontWeight={m.bold ? 700 : 400}
+                        fontStyle={m.italic ? "italic" : "normal"}
+                        textDecoration={[m.underline ? "underline" : "", m.strikethrough ? "line-through" : ""].filter(Boolean).join(" ") || undefined}
+                        color={m.color || "#000000"}
+                        opacity={m.opacity ?? 1}
+                        lineHeightMult={lineMult}
+                        letterSpacing={m.letterSpacing || 0}
+                        scaleX={effScaleX}
+                        align={m.align || "left"}
+                        angle={m.angle || 0}
+                        zoom={zoom}
+                        pageBaseWidth={dimensions.baseWidth}
+                        pageBaseHeight={dimensions.baseHeight}
+                        pageRotation={current?.rotation || 0}
+                        origCoverBox={m.bg && coverW > 0 ? {
+                          x: m.x,
+                          y: m.y,
+                          w: coverW,
+                          h: Math.max(m.h || 0, m.size * 1.25),
+                          bg: m.bg,
+                        } : null}
+                        minWidthPt={Math.max(18, m.originalWidth || m.w || 0)}
+                        initialClickLocalX={inlineClickLocalXRef.current}
+                      />
+                    );
+                  })()}
 
                   {/* Layer 12: Base hitboxes for unmodified original PDF detected images */}
                   {!compareOriginal && unmodifiedDetectedImages.length > 0 && (
@@ -6931,15 +7083,17 @@ export default function Workspace({
                     </div>
                   )}
 
-                  {/* Floating Quick Bar for selected original text, mark (including draw/whiteout/shape), OR image */}
+                  {/* Floating Quick Bar for non-text selections (images, shapes, drawings, whiteouts) so text editing NEVER blocks adjacent PDF lines */}
                   {!compareOriginal &&
                     tool === "select" &&
                     !editingId &&
                     !draft &&
                     !rendering &&
-                    (selectedOriginal ||
-                      activeSelectedImage ||
-                      (activeMark && !activeMark.sourceId?.startsWith("cover-") && !activeMark.id.startsWith("cover-"))) &&
+                    (activeSelectedImage ||
+                      (activeMark &&
+                        activeMark.kind !== "text" &&
+                        !activeMark.sourceId?.startsWith("cover-") &&
+                        !activeMark.id.startsWith("cover-"))) &&
                     (() => {
                       const targetBox = activeSelectedImage
                         ? { x: activeSelectedImage.x, y: activeSelectedImage.y, w: activeSelectedImage.w, h: activeSelectedImage.h }
@@ -6969,7 +7123,7 @@ export default function Workspace({
                           ? dimensions.baseWidth - (targetBox.x + targetBox.w)
                           : targetBox.y;
                       const barLeft = Math.min(Math.max(8, vx * zoom), Math.max(8, dimensions.width * zoom - 210));
-                      const barTop = vy * zoom > 44 ? vy * zoom - 38 : (vy + targetBox.h) * zoom + 10;
+                      const barTop = vy * zoom > 52 ? vy * zoom - 44 : (vy + targetBox.h) * zoom + 12;
                       const canInlineEdit = Boolean(
                         !activeSelectedImage && (selectedOriginal || (activeMark && activeMark.kind === "text" && !activeMark.locked))
                       );
