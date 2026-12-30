@@ -55,6 +55,8 @@ export interface InlinePdfTextEditorProps {
   minWidthPt?: number;
   /** Unrotated base PDF-point coordinate of the user's double-click so caret lands at the exact clicked character */
   initialClickLocalPoint?: { x: number; y: number } | null;
+  /** If true, selects all text on mount (only used when placing a brand-new placeholder text box) */
+  initialSelectAll?: boolean;
   /** Mark background fill (if user explicitly set a non-transparent bg) */
   textBg?: string;
 }
@@ -87,6 +89,7 @@ export function InlinePdfTextEditor({
   origCoverBox,
   minWidthPt = 0,
   initialClickLocalPoint = null,
+  initialSelectAll = false,
   textBg,
 }: InlinePdfTextEditorProps) {
   const [fontRev, setFontRev] = useState(0);
@@ -199,7 +202,11 @@ export function InlinePdfTextEditor({
       }
     }
     try {
-      el.setSelectionRange(caretPos, caretPos);
+      if (initialSelectAll) {
+        el.setSelectionRange(0, el.value.length);
+      } else {
+        el.setSelectionRange(caretPos, caretPos);
+      }
     } catch {}
     // Only run once when mounting this edit session
     // eslint-disable-next-line react-hooks/exhaustive-deps

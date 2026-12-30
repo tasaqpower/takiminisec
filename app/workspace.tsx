@@ -736,6 +736,8 @@ export default function Workspace({
   const bakedFullCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bakedRenderTask = useRef<any>(null);
   const inlineClickLocalPointRef = useRef<{ x: number; y: number } | null>(null);
+  const inlineSelectAllRef = useRef(false);
+  const skipToolSelectionResetRef = useRef(false);
   const bytesVersionRef = useRef(0);
   const lastBytesRef = useRef<Uint8Array | null>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -2019,6 +2021,10 @@ export default function Workspace({
   }, [displayPdf, current?.index, current?.rotation, zoom, kind, busy]);
 
   useEffect(() => {
+    if (skipToolSelectionResetRef.current) {
+      skipToolSelectionResetRef.current = false;
+      return;
+    }
     finishInlineEdit();
     setSelected(null);
     setSelectedOriginal(null);
@@ -3022,8 +3028,9 @@ export default function Workspace({
     setEditingOriginalDirty(false);
   }
 
-  function startInlineEditMark(m: Mark, clientX?: number, clientY?: number) {
+  function startInlineEditMark(m: Mark, clientX?: number, clientY?: number, selectAll = false) {
     if (m.kind !== "text") return;
+    inlineSelectAllRef.current = selectAll;
     inlineClickLocalPointRef.current = computeLocalBasePointFromClient(clientX, clientY);
     if (!sessionInitialRef.current) {
       sessionInitialRef.current = state;
@@ -4353,8 +4360,9 @@ export default function Workspace({
     if (tool === "text") {
       const created = newMark("text", p.x, p.y);
       addMark(created);
+      skipToolSelectionResetRef.current = true;
       setTool("select");
-      startInlineEditMark(created);
+      startInlineEditMark(created, undefined, undefined, true);
     } else if (tool === "signature") {
       if (!sig) {
         setSignOpen(true);
@@ -6312,8 +6320,9 @@ export default function Workspace({
                 onQuickAdd={() => {
                   const created = newMark("text", 50, 80);
                   addMark(created);
+                  skipToolSelectionResetRef.current = true;
                   setTool("select");
-                  startInlineEditMark(created);
+                  startInlineEditMark(created, undefined, undefined, true);
                 }}
               />
             ) : tool === "whiteout" ? (
@@ -6967,6 +6976,7 @@ export default function Workspace({
                         } : null}
                         minWidthPt={Math.max(18, m.originalWidth || m.w || 0)}
                         initialClickLocalPoint={inlineClickLocalPointRef.current}
+                        initialSelectAll={inlineSelectAllRef.current}
                       />
                     );
                   })()}
