@@ -730,32 +730,8 @@ async function executeFindReplaceInPdf(
   const marks: Mark[] = [];
   let matchCount = 0;
 
-  // Check character support in source standard fonts
-  const unsupportedChars: string[] = [];
-  for (const ch of replaceTerm) {
-    if (!canEncodeWinAnsi(ch) && !unsupportedChars.includes(ch)) {
-      unsupportedChars.push(ch);
-    }
-  }
-  const hasUnsupportedChars = unsupportedChars.length > 0;
-
-  // Rule: If source font cannot encode character and user didn't explicitly choose approximate font -> STOP
-  if (hasUnsupportedChars && !allowApproximateFont) {
-    return {
-      success: false,
-      stoppedDueToUnsupportedChars: true,
-      unsupportedChars,
-      message: `Bu karakter mevcut yazı tipiyle yazılamıyor ("${replaceTerm}" içerisindeki '${unsupportedChars.join(", ")}' karakteri kaynak yazı tipi tarafından desteklenmiyor). Yazı tipi kalitesini ve özgünlüğünü korumak için işlem durduruldu. Yaklaşık yazı tipi ile uygulamak isterseniz bu seçeneği ayrıca onaylayabilirsiniz.`,
-      newMarks: [],
-      newRemovals: [],
-      metadata: {
-        searchTerm,
-        replaceTerm,
-        unsupportedChars,
-        allowApproximateFontAvailable: true
-      }
-    };
-  }
+  // Normalize replacement text to NFC so Turkish diacritics (Ş, Ü, Ğ, İ, Ö, Ç) use canonical single code points
+  const normalizedReplaceTerm = replaceTerm.normalize('NFC');
 
   let helvFont: any = null;
   try {
@@ -774,6 +750,60 @@ async function executeFindReplaceInPdf(
       fkFont = (fontkit.default || fontkit).create(fontBuf);
     }
   } catch {}
+
+  // Forma embeds full-Unicode TrueType Turkish fonts (LiberationSans, NotoSans, Tinos, Carlito, Roboto, etc.),
+  // so all Turkish & European Latin-Extended glyphs (Ç, Ğ, İ, ı, Ö, Ş, Ü, ₺, €, etc.) are natively supported!
+  function canEncodeFormaUnicode(ch: string): boolean {
+    if (!ch || /\s/.test(ch)) return true;
+    if (canEncodeWinAnsi(ch)) return true;
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) return false;
+    if (fkFont && typeof fkFont.hasGlyphForCodePoint === 'function') {
+      try {
+        if (fkFont.hasGlyphForCodePoint(cp)) return true;
+      } catch {}
+    }
+    // Native glyph coverage in bundled LiberationSans / NotoSans TrueType font families:
+    // Latin Extended-A/B (includes Turkish ĞğİıŞş), Greek, Cyrillic, General Punctuation & Currency (₺, €), Math/Arrows
+    if (
+      (cp >= 0x0100 && cp <= 0x024f) ||
+      (cp >= 0x0370 && cp <= 0x04ff) ||
+      (cp >= 0x2000 && cp <= 0x20cf) ||
+      (cp >= 0x2100 && cp <= 0x22ff)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Only flag characters that even Forma's bundled Unicode TrueType fonts cannot render (e.g. unsupported emoji/CJK)
+  const unsupportedChars: string[] = [];
+  for (const ch of normalizedReplaceTerm) {
+    if (!canEncodeFormaUnicode(ch) && !unsupportedChars.includes(ch)) {
+      unsupportedChars.push(ch);
+    }
+  }
+  const hasUnsupportedChars = unsupportedChars.length > 0;
+
+  // Rule: Only stop if character is truly outside bundled Unicode TTF support and user didn't approve fallback
+  if (hasUnsupportedChars && !allowApproximateFont) {
+    return {
+      success: false,
+      stoppedDueToUnsupportedChars: true,
+      unsupportedChars,
+      message: `Bu karakter gömülü Türkçe/Unicode yazı tiplerimizle desteklenmiyor ("${normalizedReplaceTerm}" içerisindeki '${unsupportedChars.join(", ")}' karakteri). Yaklaşık yazı tipi ile uygulamak isterseniz bu seçeneği ayrıca onaylayabilirsiniz.`,
+      newMarks: [],
+      newRemovals: [],
+      metadata: {
+        searchTerm,
+        replaceTerm: normalizedReplaceTerm,
+        unsupportedChars,
+        allowApproximateFontAvailable: true
+      }
+    };
+  }
+
+  const needsUnicodeTtf = !canEncodeWinAnsi(normalizedReplaceTerm);
 
   function measureStr(str: string): number {
     if (fkFont) {
@@ -800,19 +830,47 @@ async function executeFindReplaceInPdf(
     return str.length * 8;
   }
 
-  function normalizeTr(s: string): string {
-    return s
-      .toLowerCase()
-      .replace(/[iİıI]/g, 'i')
-      .replace(/[şŞ]/g, 's')
-      .replace(/[ğĞ]/g, 'g')
-      .replace(/[üÜ]/g, 'u')
-      .replace(/[öÖ]/g, 'o')
-      .replace(/[çÇ]/g, 'c');
+  function foldTurkishLowerWithMap(s: string): { norm: string; map: number[] } {
+    let norm = '';
+    const map: number[] = [];
+    for (let i = 0; i < s.length; ) {
+      const ch = s[i];
+      if ((ch === 'I' || ch === 'i') && s[i + 1] === '\u0307') {
+        map.push(i);
+        norm += 'i';
+        i += 2;
+        continue;
+      }
+      const folded = ch === '\u0130' ? 'i' : ch === 'I' ? '\u0131' : ch.toLocaleLowerCase('tr-TR');
+      for (let k = 0; k < folded.length; k++) map.push(i);
+      norm += folded;
+      i += 1;
+    }
+    map.push(s.length);
+    return { norm, map };
+  }
+
+  function foldAsciiDiacriticsWithMap(s: string): { norm: string; map: number[] } {
+    const { norm: trLower, map } = foldTurkishLowerWithMap(s);
+    const ascii = trLower
+      .replace(/[ıi]/g, 'i')
+      .replace(/ş/g, 's')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c');
+    return { norm: ascii, map };
   }
 
   const isUnicodeApprox = hasUnsupportedChars && allowApproximateFont;
-  const fontMatchQuality = isUnicodeApprox ? 'yaklaşık eşleşme' : 'aynı font korundu';
+  const fontMatchQuality = isUnicodeApprox
+    ? 'yaklaşık eşleşme'
+    : needsUnicodeTtf
+    ? 'Türkçe Unicode font'
+    : 'aynı font korundu';
+
+  const trSearchNorm = foldTurkishLowerWithMap(searchTerm).norm;
+  const asciiSearchNorm = foldAsciiDiacriticsWithMap(searchTerm).norm;
 
   for (let p = 0; p < totalPages; p++) {
     const page = await doc.getPage(p + 1);
@@ -828,11 +886,22 @@ async function executeFindReplaceInPdf(
 
         if (idx === -1) {
           const remainingText = item.text.slice(searchFrom);
-          const normRemaining = normalizeTr(remainingText);
-          const normSearch = normalizeTr(searchTerm);
-          const subIdx = normRemaining.indexOf(normSearch);
+          const { norm: trRem, map: trMap } = foldTurkishLowerWithMap(remainingText);
+          const subIdx = trRem.indexOf(trSearchNorm);
           if (subIdx !== -1) {
-            idx = searchFrom + subIdx;
+            const origS = trMap[subIdx];
+            const origE = trMap[subIdx + trSearchNorm.length] ?? remainingText.length;
+            idx = searchFrom + origS;
+            matchLen = Math.max(1, origE - origS);
+          } else {
+            const { norm: ascRem, map: ascMap } = foldAsciiDiacriticsWithMap(remainingText);
+            const ascIdx = ascRem.indexOf(asciiSearchNorm);
+            if (ascIdx !== -1) {
+              const origS = ascMap[ascIdx];
+              const origE = ascMap[ascIdx + asciiSearchNorm.length] ?? remainingText.length;
+              idx = searchFrom + origS;
+              matchLen = Math.max(1, origE - origS);
+            }
           }
         }
 
@@ -847,7 +916,7 @@ async function executeFindReplaceInPdf(
         const prefixAdv = measureStr(prefixStr);
         const matchAdv = measureStr(matchStr);
         const fullAdv = measureStr(fullStr);
-        const repAdv = measureStr(replaceTerm);
+        const repAdv = measureStr(normalizedReplaceTerm);
 
         let rStart = idx / Math.max(1, item.text.length);
         let rEnd = Math.min(1, (idx + matchLen) / Math.max(1, item.text.length));
@@ -891,7 +960,7 @@ async function executeFindReplaceInPdf(
           h: item.h,
           size: Math.round(item.size * 10) / 10,
           color: item.color || '#1e293b',
-          text: replaceTerm,
+          text: normalizedReplaceTerm,
           font: fontVal,
           bold: isItemBold,
           italic: isItemItalic,
@@ -921,8 +990,8 @@ async function executeFindReplaceInPdf(
   const exportedBytes = await exportPdf(pdfBytes, pagesConfig, allMarks, allRemovals, []);
 
   const resultMsg = isUnicodeApprox
-    ? `Belgedeki "${searchTerm}" ifadesi kullanıcı onayıyla yaklaşık yazı tipi eşleştirmesi kullanılarak "${replaceTerm}" olarak güncellendi (${matchCount} eşleşme güncellendi).`
-    : `Belgedeki "${searchTerm}" ifadesi kaynak yazı tipi ('${marks[0]?.originalFontName || "kaynak font"}') ve stili (${marks[0]?.bold ? "kalın" : "normal"}) birebir korunarak "${replaceTerm}" ile başarıyla değiştirildi (${matchCount} eşleşme güncellendi).`;
+    ? `Belgedeki "${searchTerm}" ifadesi kullanıcı onayıyla yaklaşık yazı tipi eşleştirmesi kullanılarak "${normalizedReplaceTerm}" olarak güncellendi (${matchCount} eşleşme güncellendi).`
+    : `Belgedeki "${searchTerm}" ifadesi kaynak yazı tipi ('${marks[0]?.originalFontName || "kaynak font"}') ve stili (${marks[0]?.bold ? "kalın" : "normal"}) korunarak "${normalizedReplaceTerm}" ile başarıyla değiştirildi (${matchCount} eşleşme güncellendi).`;
 
   return {
     success: true,
@@ -932,7 +1001,7 @@ async function executeFindReplaceInPdf(
     newRemovals: removals,
     metadata: {
       searchTerm,
-      replaceTerm,
+      replaceTerm: normalizedReplaceTerm,
       matchCount,
       fontMatchQuality
     }

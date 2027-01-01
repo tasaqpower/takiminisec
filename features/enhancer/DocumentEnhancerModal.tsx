@@ -79,11 +79,26 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
     }
   }, [isOpen, initialPdfBytes, fileName]);
 
+  // Close on Escape key
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   // Render current view whenever file, pdfData, currentPage, mode, or intensity changes
   useEffect(() => {
     if (!isOpen) return;
 
     let isSubscribed = true;
+    let activeLoadingTask: { destroy: () => Promise<void> | void } | null = null;
+    let activeObjectUrl: string | null = null;
 
     const renderPreview = async () => {
       if (pdfData && isPdf) {
@@ -93,12 +108,19 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
           if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
             pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
           }
-          const doc = await pdfjsLib.getDocument({ data: pdfData.slice(0) }).promise;
-          if (!isSubscribed) return;
+          const loadingTask = pdfjsLib.getDocument({ data: pdfData.slice(0) });
+          activeLoadingTask = loadingTask;
+          const doc = await loadingTask.promise;
+          if (!isSubscribed) {
+            void Promise.resolve(loadingTask.destroy()).catch(() => {});
+            activeLoadingTask = null;
+            return;
+          }
           setTotalPages(doc.numPages);
 
           const pageNum = Math.min(Math.max(1, currentPage), doc.numPages);
           const page = await doc.getPage(pageNum);
+          if (!isSubscribed) return;
           const viewport = page.getViewport({ scale: 1.6 });
 
           // 1. Render Original Canvas
@@ -111,6 +133,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
               origCtx.fillStyle = '#FFFFFF';
               origCtx.fillRect(0, 0, origCanvas.width, origCanvas.height);
               await page.render({ canvasContext: origCtx, viewport, canvas: origCanvas }).promise;
+              if (!isSubscribed) return;
 
               // 2. Render Enhanced Canvas (paint the returned enhanced canvas back onto preview!)
               const enhCanvas = enhancedCanvasRef.current;
@@ -136,8 +159,13 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
         try {
           const img = new Image();
           const objectUrl = URL.createObjectURL(file);
+          activeObjectUrl = objectUrl;
           img.onload = () => {
-            if (!isSubscribed) return;
+            if (!isSubscribed) {
+              URL.revokeObjectURL(objectUrl);
+              activeObjectUrl = null;
+              return;
+            }
             const maxDim = 1200;
             let w = img.naturalWidth || img.width;
             let h = img.naturalHeight || img.height;
@@ -169,7 +197,13 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
               }
             }
             URL.revokeObjectURL(objectUrl);
+            activeObjectUrl = null;
             setLoading(false);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            activeObjectUrl = null;
+            if (isSubscribed) setLoading(false);
           };
           img.src = objectUrl;
         } catch (err) {
@@ -183,6 +217,14 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
     return () => {
       isSubscribed = false;
+      if (activeLoadingTask) {
+        void Promise.resolve(activeLoadingTask.destroy()).catch(() => {});
+        activeLoadingTask = null;
+      }
+      if (activeObjectUrl) {
+        URL.revokeObjectURL(activeObjectUrl);
+        activeObjectUrl = null;
+      }
     };
   }, [isOpen, pdfData, file, isPdf, currentPage, mode, intensity, despeckle]);
 
@@ -283,28 +325,35 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-[999] flex items-center justify-center bg-black/70 backdrop-blur-md p-3 sm:p-6 animate-in fade-in duration-200">
-      <div className="relative flex flex-col w-full max-w-5xl max-h-[92vh] bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="enhancer-modal-title"
+        className="relative flex flex-col w-full max-w-5xl max-h-[92vh] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-2xl shadow-2xl overflow-hidden border border-slate-200 dark:border-slate-700"
+      >
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/80">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70">
           <div className="flex items-center gap-3">
-            <div className="p-2.5 rounded-xl bg-violet-600 text-white shadow-md shadow-violet-200">
+            <div className="p-2.5 rounded-xl bg-violet-600 text-white shadow-md shadow-violet-200 dark:shadow-violet-950/60">
               <Sparkles size={20} />
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <h2 id="enhancer-modal-title" className="text-base font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
                 Belge & Görsel Netleştirici
-                <span className="text-[11px] font-semibold bg-violet-100 text-violet-700 px-2 py-0.5 rounded-full border border-violet-200">
+                <span className="text-[11px] font-semibold bg-violet-100 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 px-2 py-0.5 rounded-full border border-violet-200 dark:border-violet-500/30">
                   Kristal Netlik
                 </span>
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 Bulanık yazıları derin siyah yapar, kirli arka planı siler, fotoğrafları keskinleştirir.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors"
+            aria-label="Kapat"
+            className="p-2 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors"
           >
             <X size={19} />
           </button>
@@ -313,12 +362,12 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
         {/* Body Content */}
         <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
           {/* Left Preview Pane */}
-          <div className="flex-1 bg-slate-100/90 flex flex-col items-center justify-center p-4 relative overflow-hidden select-none">
+          <div className="flex-1 bg-slate-100/90 dark:bg-slate-950/80 flex flex-col items-center justify-center p-4 relative overflow-hidden select-none">
             {(!pdfData && !file) ? (
-              <label className="flex flex-col items-center justify-center p-8 border-2 border-dashed border-slate-300 rounded-2xl hover:border-violet-500 hover:bg-white/80 cursor-pointer transition-all max-w-md text-center bg-white/50 shadow-sm">
-                <Upload size={36} className="text-violet-500 mb-3" />
-                <span className="text-sm font-semibold text-slate-800">Netleştirmek İstediğin Belge veya Görseli Seç</span>
-                <span className="text-xs text-slate-500 mt-1">PDF, PNG, JPG, JPEG veya WEBP dosyalarını buraya bırak</span>
+              <label className="flex flex-col items-center justify-center p-8 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-2xl hover:border-violet-500 hover:bg-white/80 dark:hover:bg-slate-900/90 cursor-pointer transition-all max-w-md text-center bg-white/50 dark:bg-slate-900/60 shadow-sm">
+                <Upload size={36} className="text-violet-500 dark:text-violet-400 mb-3" />
+                <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">Netleştirmek İstediğin Belge veya Görseli Seç</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 mt-1">PDF, PNG, JPG, JPEG veya WEBP dosyalarını buraya bırak</span>
                 <input
                   type="file"
                   className="hidden"
@@ -331,7 +380,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                 {/* Comparison Split Viewer */}
                 <div
                   ref={splitContainerRef}
-                  className="relative flex-1 w-full max-h-[56vh] flex items-center justify-center overflow-hidden cursor-ew-resize rounded-xl shadow-inner border border-slate-300/80 bg-white"
+                  className="relative flex-1 w-full max-h-[56vh] flex items-center justify-center overflow-hidden cursor-ew-resize rounded-xl shadow-inner border border-slate-300/80 dark:border-slate-700 bg-white dark:bg-slate-900"
                   onMouseDown={handleMouseDown}
                   onMouseUp={handleMouseUp}
                   onMouseLeave={handleMouseUp}
@@ -376,21 +425,23 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
                 {/* Page Controls for Multi-Page PDF */}
                 {isPdf && totalPages > 1 && (
-                  <div className="flex items-center gap-3 mt-3 bg-white px-4 py-1.5 rounded-xl shadow-sm border border-slate-200">
+                  <div className="flex items-center gap-3 mt-3 bg-white dark:bg-slate-900 px-4 py-1.5 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700">
                     <button
+                      type="button"
                       onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
                       disabled={currentPage <= 1 || loading}
-                      className="p-1 rounded-lg hover:bg-slate-100 disabled:opacity-30"
+                      className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 text-slate-700 dark:text-slate-200"
                     >
                       <ChevronLeft size={16} />
                     </button>
-                    <span className="text-xs font-semibold text-slate-700">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                       Sayfa {currentPage} / {totalPages}
                     </span>
                     <button
+                      type="button"
                       onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
                       disabled={currentPage >= totalPages || loading}
-                      className="p-1 rounded-lg hover:bg-slate-100 disabled:opacity-30"
+                      className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30 text-slate-700 dark:text-slate-200"
                     >
                       <ChevronRight size={16} />
                     </button>
@@ -401,11 +452,11 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
           </div>
 
           {/* Right Control Sidebar */}
-          <div className="w-full md:w-80 bg-white border-t md:border-t-0 md:border-l border-slate-100 p-5 flex flex-col justify-between overflow-y-auto">
+          <div className="w-full md:w-80 bg-white dark:bg-slate-900 border-t md:border-t-0 md:border-l border-slate-100 dark:border-slate-800 p-5 flex flex-col justify-between overflow-y-auto">
             <div className="space-y-5">
               {/* Target Type: Document vs Photo */}
               <div>
-                <label className="text-xs font-bold text-slate-800 uppercase tracking-wider block mb-2">
+                <label className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider block mb-2">
                   1. Belge Türü Seçimi
                 </label>
                 <div className="grid grid-cols-2 gap-2">
@@ -414,13 +465,13 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                     onClick={() => setMode('document')}
                     className={`flex flex-col items-center justify-center p-3 rounded-xl border text-center transition-all ${
                       mode === 'document'
-                        ? 'border-violet-600 bg-violet-50/70 text-violet-950 font-bold shadow-sm ring-1 ring-violet-600'
-                        : 'border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                        ? 'border-violet-600 dark:border-violet-500 bg-violet-50/70 dark:bg-violet-950/50 text-violet-950 dark:text-violet-100 font-bold shadow-sm ring-1 ring-violet-600 dark:ring-violet-500'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <FileText size={20} className={mode === 'document' ? 'text-violet-600' : 'text-slate-400'} />
+                    <FileText size={20} className={mode === 'document' ? 'text-violet-600 dark:text-violet-400' : 'text-slate-400 dark:text-slate-500'} />
                     <span className="text-xs mt-1.5">📄 Belge / Metin</span>
-                    <span className="text-[10px] text-slate-500 font-normal leading-tight mt-0.5">
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400 font-normal leading-tight mt-0.5">
                       Fatura, sözleşme, yazı
                     </span>
                   </button>
@@ -430,13 +481,13 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                     onClick={() => setMode('photo')}
                     className={`flex flex-col items-center justify-center p-3 rounded-xl border text-center transition-all ${
                       mode === 'photo'
-                        ? 'border-violet-600 bg-violet-50/70 text-violet-950 font-bold shadow-sm ring-1 ring-violet-600'
-                        : 'border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
+                        ? 'border-violet-600 dark:border-violet-500 bg-violet-50/70 dark:bg-violet-950/50 text-violet-950 dark:text-violet-100 font-bold shadow-sm ring-1 ring-violet-600 dark:ring-violet-500'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-600 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <ImageIcon size={20} className={mode === 'photo' ? 'text-violet-600' : 'text-slate-400'} />
+                    <ImageIcon size={20} className={mode === 'photo' ? 'text-violet-600 dark:text-violet-400' : 'text-slate-400 dark:text-slate-500'} />
                     <span className="text-xs mt-1.5">🖼️ Fotoğraf</span>
-                    <span className="text-[10px] text-slate-500 font-normal leading-tight mt-0.5">
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400 font-normal leading-tight mt-0.5">
                       Kimlik, renkli görsel
                     </span>
                   </button>
@@ -445,7 +496,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
               {/* Intensity Settings */}
               <div>
-                <label className="text-xs font-bold text-slate-800 uppercase tracking-wider block mb-2">
+                <label className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider block mb-2">
                   2. Netlik Yoğunluğu
                 </label>
                 <div className="grid grid-cols-2 gap-1.5">
@@ -462,7 +513,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                         className={`px-3 py-2 rounded-lg text-xs font-medium border transition-all ${
                           intensity === lvl
                             ? 'border-violet-600 bg-violet-600 text-white shadow-sm'
-                            : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                         }`}
                       >
                         {label}
@@ -474,17 +525,17 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
               {/* Mode-specific switches */}
               {mode === 'document' && (
-                <div className="pt-2 border-t border-slate-100">
-                  <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <label className="flex items-center justify-between text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
                     <span className="font-medium">Leke ve Nokta Temizliği (Despeckle)</span>
                     <input
                       type="checkbox"
                       checked={despeckle}
                       onChange={(e) => setDespeckle(e.target.checked)}
-                      className="rounded border-slate-300 text-violet-600 focus:ring-violet-500"
+                      className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-violet-600 focus:ring-violet-500"
                     />
                   </label>
-                  <p className="text-[10px] text-slate-400 mt-1">
+                  <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-1">
                     Tarama sırasında oluşan küçük toz ve leke noktacıklarını temizler.
                   </p>
                 </div>
@@ -492,8 +543,8 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
               {/* PDF Scope */}
               {isPdf && totalPages > 1 && (
-                <div className="pt-2 border-t border-slate-100">
-                  <label className="text-xs font-bold text-slate-800 block mb-1.5">
+                <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <label className="text-xs font-bold text-slate-800 dark:text-slate-200 block mb-1.5">
                     İşlem Kapsamı
                   </label>
                   <div className="flex gap-2">
@@ -502,8 +553,8 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                       onClick={() => setProcessAllPages(true)}
                       className={`flex-1 py-1.5 px-2 text-xs rounded-lg border font-medium ${
                         processAllPages
-                          ? 'border-violet-600 bg-violet-50 text-violet-700'
-                          : 'border-slate-200 text-slate-600'
+                          ? 'border-violet-600 dark:border-violet-500 bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-200'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
                       Tüm Sayfalar ({totalPages})
@@ -513,8 +564,8 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                       onClick={() => setProcessAllPages(false)}
                       className={`flex-1 py-1.5 px-2 text-xs rounded-lg border font-medium ${
                         !processAllPages
-                          ? 'border-violet-600 bg-violet-50 text-violet-700'
-                          : 'border-slate-200 text-slate-600'
+                          ? 'border-violet-600 dark:border-violet-500 bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-200'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
                       Sadece Sayfa {currentPage}
@@ -525,7 +576,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
 
               {/* Replace File */}
               <div className="pt-2">
-                <label className="flex items-center justify-center gap-1.5 text-xs text-violet-600 hover:text-violet-700 font-semibold cursor-pointer py-1.5 border border-dashed border-violet-200 rounded-lg hover:bg-violet-50 transition-colors">
+                <label className="flex items-center justify-center gap-1.5 text-xs text-violet-600 dark:text-violet-400 hover:text-violet-700 dark:hover:text-violet-300 font-semibold cursor-pointer py-1.5 border border-dashed border-violet-200 dark:border-violet-700 rounded-lg hover:bg-violet-50 dark:hover:bg-violet-950/40 transition-colors">
                   <RefreshCw size={12} /> Farklı Belge / Görsel Seç
                   <input
                     type="file"
@@ -538,9 +589,9 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
             </div>
 
             {/* Bottom Actions */}
-            <div className="pt-5 mt-4 border-t border-slate-100 space-y-2">
+            <div className="pt-5 mt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
               {progressMsg && (
-                <div className="p-2 rounded-lg bg-violet-50 border border-violet-200 text-[11px] text-violet-700 font-medium animate-pulse text-center">
+                <div className="p-2 rounded-lg bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-700 dark:text-violet-200 font-medium animate-pulse text-center">
                   {progressMsg}
                 </div>
               )}
@@ -549,7 +600,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                 type="button"
                 onClick={() => handleExport(false)}
                 disabled={(!pdfData && !file) || loading}
-                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-violet-600 hover:bg-violet-700 active:scale-[0.99] text-white text-xs font-semibold rounded-xl shadow-md shadow-violet-200 transition-all disabled:opacity-40 disabled:pointer-events-none"
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-4 bg-violet-600 hover:bg-violet-700 active:scale-[0.99] text-white text-xs font-semibold rounded-xl shadow-md shadow-violet-200 dark:shadow-violet-950/50 transition-all disabled:opacity-40 disabled:pointer-events-none"
               >
                 <Download size={15} />
                 {loading ? 'Netleştiriliyor…' : isPdf ? 'Netleştirilmiş PDF İndir' : 'Netleştirilmiş Görseli İndir'}
@@ -560,7 +611,7 @@ export const DocumentEnhancerModal: React.FC<DocumentEnhancerModalProps> = ({
                   type="button"
                   onClick={() => handleExport(true)}
                   disabled={!pdfData || loading}
-                  className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-xl transition-all disabled:opacity-40"
+                  className="w-full flex items-center justify-center gap-2 py-2 px-4 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-all disabled:opacity-40"
                 >
                   <FolderOpen size={14} />
                   Düzenleyicide Aç

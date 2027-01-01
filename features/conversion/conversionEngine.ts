@@ -22,6 +22,67 @@ function escapeXml(str: string): string {
 }
 
 /**
+ * Sanitizes Excel sheet names per ECMA-376 / Excel specification:
+ * - No []:*?/\\ characters
+ * - Max 31 characters
+ * - No leading/trailing single quotes
+ * - Non-empty fallback
+ */
+function sanitizeExcelSheetName(name: string, fallback = 'Sayfa 1'): string {
+  const cleaned = String(name || '')
+    .replace(/[\[\]:*?/\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^'+|'+$/g, '')
+    .slice(0, 31)
+    .replace(/'+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+/**
+ * Detects whether a cell value should be stored as an Excel numeric cell `<v>`
+ * WITHOUT corrupting leading-zero identifiers (phone numbers like 0532..., codes like 00123),
+ * dates, times, or Turkish formatted decimals (e.g. `1.250,50` -> `1250.50`, `45,80` -> `45.80`).
+ */
+function parseExcelNumericValue(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Never coerce IDs/phones/times/dates/formulas
+  if (/[:/a-zA-Z%]/.test(trimmed)) return null;
+
+  // Reject leading zeros on integer-like values (e.g. "05321234567", "00123", "01") while allowing "0" and "0.xx" / "0,xx"
+  if (/^[+-]?0\d+$/.test(trimmed)) return null;
+
+  // Standard US/invariant decimal or integer: e.g. "123", "-45.67", "0.5"
+  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+    // Reject huge digit strings (>= 16 digits like TC/IBAN/card numbers) where IEEE-754 loses precision
+    const digitsOnly = trimmed.replace(/[+-.,]/g, '');
+    if (digitsOnly.length >= 16) return null;
+    return trimmed;
+  }
+
+  // Turkish decimal format with optional thousands separator dots and decimal comma: e.g. "1.250,50" or "45,80" or "0,75"
+  if (/^[+-]?(?:0|[1-9]\d{0,2}(?:\.\d{3})+|[1-9]\d*),\d+$/.test(trimmed)) {
+    const normalized = trimmed.replace(/\./g, '').replace(',', '.');
+    const digitsOnly = normalized.replace(/[+-.]/g, '');
+    if (digitsOnly.length >= 16) return null;
+    if (!Number.isNaN(Number(normalized)) && Number.isFinite(Number(normalized))) {
+      return normalized;
+    }
+  }
+
+  // Turkish integer thousands grouping: e.g. "1.250" or "1.250.000" (exact 3-digit groups)
+  if (/^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$/.test(trimmed)) {
+    const normalized = trimmed.replace(/\./g, '');
+    if (normalized.replace(/[+-]/g, '').length >= 16) return null;
+    return normalized;
+  }
+
+  return null;
+}
+
+/**
  * Converts column index (0-based) to Excel column letters (0 -> A, 27 -> AB)
  */
 function colToLetter(colIndex: number): string {
@@ -34,10 +95,156 @@ function colToLetter(colIndex: number): string {
   return letter;
 }
 
+interface PositionedTextChunk {
+  str: string;
+  x: number;
+  y: number;
+  w: number;
+  fontSize: number;
+}
+
+interface ExtractedPageData {
+  lines: string[];
+  rows: string[][];
+}
+
 /**
- * Extract approximate text lines per page from PDF bytes
+ * Clusters positioned text chunks into spatial columns by X-coordinate
+ * so adjacent words in the same cell stay grouped and multi-column PDF tables
+ * align consistently across rows instead of shattering words across columns.
  */
-async function extractPageTexts(pdfBytes: Uint8Array): Promise<string[][]> {
+function clusterLineItemsIntoColumns(pageItems: PositionedTextChunk[]): string[][] {
+  if (pageItems.length === 0) return [];
+
+  // 1. Cluster items into rows by baseline Y proximity
+  const sortedByY = [...pageItems].sort((a, b) => b.y - a.y);
+  const rowClusters: { refY: number; items: PositionedTextChunk[] }[] = [];
+
+  for (const item of sortedByY) {
+    const thresh = Math.max(3.5, Math.min(6.5, item.fontSize * 0.45));
+    let placed = false;
+    for (let i = rowClusters.length - 1; i >= 0; i--) {
+      if (Math.abs(rowClusters[i].refY - item.y) <= thresh) {
+        rowClusters[i].items.push(item);
+        placed = true;
+        break;
+      }
+      if (rowClusters[i].refY - item.y > thresh * 2) break;
+    }
+    if (!placed) {
+      rowClusters.push({ refY: item.y, items: [item] });
+    }
+  }
+
+  // 2. First merge tightly adjacent items on each line into visual cell phrases
+  const rowPhrases: { x: number; text: string }[][] = rowClusters.map((rc) => {
+    const sorted = [...rc.items].sort((a, b) => a.x - b.x);
+    const phrases: { x: number; endX: number; text: string; fontSize: number }[] = [];
+
+    for (const chunk of sorted) {
+      // Handle explicit tab delimiters embedded inside a single PDF text run
+      if (chunk.str.includes('\t')) {
+        const parts = chunk.str.split('\t');
+        const totalChars = Math.max(1, chunk.str.length);
+        let curX = chunk.x;
+        for (let pi = 0; pi < parts.length; pi++) {
+          const part = parts[pi].trim();
+          const partW = (parts[pi].length / totalChars) * Math.max(chunk.w, chunk.str.length * chunk.fontSize * 0.5);
+          if (part) {
+            phrases.push({ x: curX, endX: curX + partW, text: part, fontSize: chunk.fontSize });
+          }
+          curX += partW + Math.max(24, chunk.fontSize * 2);
+        }
+        continue;
+      }
+
+      const trimmed = chunk.str.trim();
+      if (!trimmed) continue;
+
+      const estW = chunk.w > 0 ? chunk.w : chunk.str.length * chunk.fontSize * 0.5;
+      const last = phrases[phrases.length - 1];
+      if (!last) {
+        phrases.push({ x: chunk.x, endX: chunk.x + estW, text: trimmed, fontSize: chunk.fontSize });
+        continue;
+      }
+
+      const gap = chunk.x - last.endX;
+      const sameCellMaxGap = Math.max(10, Math.min(20, Math.max(last.fontSize, chunk.fontSize) * 1.15));
+      if (gap <= sameCellMaxGap) {
+        const needSpace = gap > Math.max(1.2, chunk.fontSize * 0.14);
+        last.text = needSpace ? `${last.text} ${trimmed}` : `${last.text}${trimmed}`;
+        last.endX = Math.max(last.endX, chunk.x + estW);
+      } else {
+        phrases.push({ x: chunk.x, endX: chunk.x + estW, text: trimmed, fontSize: chunk.fontSize });
+      }
+    }
+
+    return phrases.map((p) => ({ x: p.x, text: p.text }));
+  });
+
+  // 3. Build global X column anchors across all multi-cell rows on the page
+  const allAnchors: number[] = [];
+  for (const r of rowPhrases) {
+    if (r.length >= 2) {
+      for (const cell of r) allAnchors.push(cell.x);
+    }
+  }
+
+  // If no multi-column structure exists on the page, return single-column rows
+  if (allAnchors.length < 2) {
+    return rowPhrases
+      .map((r) => [r.map((c) => c.text).join(' ').trim()])
+      .filter((r) => r[0].length > 0);
+  }
+
+  allAnchors.sort((a, b) => a - b);
+  const colCenters: number[] = [];
+  const colTol = 22; // pt tolerance for left-aligned column clustering
+
+  for (const x of allAnchors) {
+    const existingIdx = colCenters.findIndex((cx) => Math.abs(cx - x) <= colTol);
+    if (existingIdx !== -1) {
+      colCenters[existingIdx] = (colCenters[existingIdx] + x) / 2;
+    } else {
+      colCenters.push(x);
+    }
+  }
+  colCenters.sort((a, b) => a - b);
+
+  const matrix: string[][] = [];
+  for (const r of rowPhrases) {
+    if (r.length === 0) continue;
+    const outRow = new Array<string>(colCenters.length).fill('');
+    for (const cell of r) {
+      let bestCol = 0;
+      let bestDist = Infinity;
+      for (let c = 0; c < colCenters.length; c++) {
+        const d = Math.abs(cell.x - colCenters[c]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestCol = c;
+        }
+      }
+      outRow[bestCol] = outRow[bestCol] ? `${outRow[bestCol]} ${cell.text}` : cell.text;
+    }
+    if (outRow.some((v) => v.length > 0)) {
+      matrix.push(outRow);
+    }
+  }
+
+  // Remove completely empty columns
+  const activeCols: number[] = [];
+  for (let c = 0; c < colCenters.length; c++) {
+    if (matrix.some((row) => (row[c] || '').length > 0)) activeCols.push(c);
+  }
+
+  return matrix.map((row) => activeCols.map((c) => row[c] || ''));
+}
+
+/**
+ * Extract structured text lines and spatially clustered column rows per page from PDF bytes
+ */
+async function extractPageData(pdfBytes: Uint8Array): Promise<ExtractedPageData[]> {
   const prefix = new TextDecoder('latin1').decode(pdfBytes.slice(0, 1024));
   if (!prefix.includes('%PDF-')) {
     throw new Error('Failed to parse PDF: Geçersiz veya bozuk PDF formatı.');
@@ -76,37 +283,49 @@ async function extractPageTexts(pdfBytes: Uint8Array): Promise<string[][]> {
       cMapPacked: true,
       ...(isNode ? {} : { cMapUrl: '/cmaps/', standardFontDataUrl: '/standard_fonts/' }),
     }).promise;
-    const pagesText: string[][] = [];
+    const pagesData: ExtractedPageData[] = [];
 
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p);
       const textContent = await page.getTextContent();
-      const linesMap = new Map<number, string[]>();
+      const positioned: PositionedTextChunk[] = [];
 
       for (const item of textContent.items as any[]) {
         if (!item.str || item.str.trim() === '') continue;
-        const y = Math.round((item.transform ? item.transform[5] : 0) / 4) * 4; // group close Y
-        if (!linesMap.has(y)) linesMap.set(y, []);
-        linesMap.get(y)!.push(item.str);
+        const tr = item.transform || [12, 0, 0, 12, 0, 0];
+        const fontSize = Math.round(Math.hypot(tr[0], tr[1])) || item.height || 11;
+        positioned.push({
+          str: item.str,
+          x: Number(tr[4]) || 0,
+          y: Number(tr[5]) || 0,
+          w: Number(item.width) || 0,
+          fontSize,
+        });
       }
 
-      // Sort lines by Y descending (top to bottom)
-      const sortedYs = Array.from(linesMap.keys()).sort((a, b) => b - a);
-      const pageLines: string[] = [];
-      for (const y of sortedYs) {
-        pageLines.push(linesMap.get(y)!.join(' \t '));
-      }
+      const rows = clusterLineItemsIntoColumns(positioned);
+      const lines = rows.map((r) => r.filter(Boolean).join('   ').trim()).filter(Boolean);
 
-      pagesText.push(pageLines.length > 0 ? pageLines : ['[Boş Sayfa]']);
+      pagesData.push({
+        lines: lines.length > 0 ? lines : ['[Boş Sayfa]'],
+        rows: rows.length > 0 ? rows : [['[Boş Sayfa]']],
+      });
     }
-    return pagesText;
+    return pagesData;
   } catch (err: any) {
     if (err?.message?.includes('Failed to parse')) throw err;
     // Fallback parser if pdfjs fails or text is raw
     const text = new TextDecoder('latin1').decode(pdfBytes);
     const textMatches = text.match(/\(([^)]+)\)\s*Tj/g) || [];
     const extracted = textMatches.map((m) => m.replace(/^\(/, '').replace(/\)\s*Tj$/, ''));
-    if (extracted.length > 0) return [extracted];
+    if (extracted.length > 0) {
+      return [
+        {
+          lines: extracted,
+          rows: extracted.map((line) => line.split(/\t|(?:\s{2,})/).map((c) => c.trim())),
+        },
+      ];
+    }
     throw new Error('Failed to parse PDF: Belgeden metin okunamadı.');
   }
 }
@@ -265,7 +484,6 @@ export async function pdfToImagesZip(
     }
   } else {
     // Node.js environment fallback / test runner
-    // Generates valid standalone PNG images for each page
     const doc = await PDFDocument.load(pdfBytes);
     const numPages = doc.getPageCount();
 
@@ -273,15 +491,14 @@ export async function pdfToImagesZip(
       if (options.pageRange && !options.pageRange.includes(p)) continue;
       onProgress?.(p, numPages, `Sayfa ${p}/${numPages} işleniyor...`);
 
-      // 1x1 white PNG stub with valid PNG header and chunks
       const samplePng = new Uint8Array([
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG Signature
-        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR length & type
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 1x1
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
         0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
-        0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, // IDAT
+        0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54,
         0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4,
-        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 // IEND
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
       ]);
 
       const ext = options.format === 'jpeg' ? 'jpg' : 'png';
@@ -295,43 +512,47 @@ export async function pdfToImagesZip(
 
 /**
  * 3. Convert PDF to Excel Spreadsheet (.xlsx)
- * Generates an ECMA-376 OpenXML standard workbook
+ * Generates an ECMA-376 OpenXML standard workbook with:
+ * - Spatial X-coordinate column alignment
+ * - Leading-zero preservation (phone numbers / codes kept as strings!)
+ * - Turkish decimal normalization
+ * - Sanitized Excel sheet names (<=31 chars, no []:*?/\\)
  */
 export async function pdfToExcel(
   pdfBytes: Uint8Array,
   options?: PdfToExcelOptions
 ): Promise<Uint8Array> {
-  const pagesText = await extractPageTexts(pdfBytes);
-  const sheetName = options?.sheetName || 'Sayfa 1';
+  const pagesData = await extractPageData(pdfBytes);
+  const sheetName = sanitizeExcelSheetName(options?.sheetName || 'Sayfa 1');
 
   // Build sheet rows
   let sheetRowsXml = '';
   let rowIndex = 1;
 
-  for (let p = 0; p < pagesText.length; p++) {
-    const lines = pagesText[p];
+  for (let p = 0; p < pagesData.length; p++) {
+    const rows = pagesData[p].rows;
     if (p > 0) {
-      // Add page separator row
       sheetRowsXml += `<row r="${rowIndex}"><c r="A${rowIndex}" t="inlineStr"><is><t>[--- Sayfa ${p + 1} ---]</t></is></c></row>`;
       rowIndex++;
     }
 
-    for (const line of lines) {
-      // Split line by tab, semicolon, comma or multi-spaces
-      const cells = line.split(/[\t;]|(?:\s{2,})/).map((c) => c.trim()).filter(Boolean);
-      if (cells.length === 0) continue;
+    for (const cells of rows) {
+      if (cells.length === 0 || cells.every((c) => !c.trim())) continue;
 
       sheetRowsXml += `<row r="${rowIndex}">`;
       for (let c = 0; c < cells.length; c++) {
+        const rawVal = cells[c] ?? '';
+        if (!rawVal.trim()) continue;
+
         const colRef = colToLetter(c);
         const cellRef = `${colRef}${rowIndex}`;
-        const val = escapeXml(cells[c]);
-        // Numeric check
-        const isNum = !isNaN(Number(val)) && val !== '' && !val.includes(':');
-        if (isNum) {
-          sheetRowsXml += `<c r="${cellRef}"><v>${val}</v></c>`;
+        const numericVal = parseExcelNumericValue(rawVal);
+
+        if (numericVal !== null) {
+          sheetRowsXml += `<c r="${cellRef}"><v>${numericVal}</v></c>`;
         } else {
-          sheetRowsXml += `<c r="${cellRef}" t="inlineStr"><is><t>${val}</t></is></c>`;
+          const escaped = escapeXml(rawVal);
+          sheetRowsXml += `<c r="${cellRef}" t="inlineStr"><is><t xml:space="preserve">${escaped}</t></is></c>`;
         }
       }
       sheetRowsXml += `</row>`;
@@ -345,7 +566,6 @@ export async function pdfToExcel(
 
   const zip = new JSZip();
 
-  // [Content_Types].xml
   zip.file(
     '[Content_Types].xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -358,7 +578,6 @@ export async function pdfToExcel(
 </Types>`
   );
 
-  // _rels/.rels
   zip.file(
     '_rels/.rels',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -367,7 +586,6 @@ export async function pdfToExcel(
 </Relationships>`
   );
 
-  // xl/_rels/workbook.xml.rels
   zip.file(
     'xl/_rels/workbook.xml.rels',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -377,7 +595,6 @@ export async function pdfToExcel(
 </Relationships>`
   );
 
-  // xl/workbook.xml
   zip.file(
     'xl/workbook.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -388,7 +605,6 @@ export async function pdfToExcel(
 </workbook>`
   );
 
-  // xl/styles.xml
   zip.file(
     'xl/styles.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -401,7 +617,6 @@ export async function pdfToExcel(
 </styleSheet>`
   );
 
-  // xl/worksheets/sheet1.xml
   zip.file(
     'xl/worksheets/sheet1.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -417,18 +632,40 @@ export async function pdfToExcel(
 
 /**
  * 4. Convert PDF to PowerPoint Presentation (.pptx)
- * Generates an ECMA-376 OpenXML standard presentation
+ * Generates an ECMA-376 OpenXML standard presentation without truncating long documents
+ * (splits overflow lines cleanly onto continuation slides!).
  */
 export async function pdfToPptx(
   pdfBytes: Uint8Array,
   _options?: PdfToPptxOptions
 ): Promise<Uint8Array> {
-  const pagesText = await extractPageTexts(pdfBytes);
+  const pagesData = await extractPageData(pdfBytes);
   const zip = new JSZip();
 
-  const numSlides = Math.max(1, pagesText.length);
+  const MAX_LINES_PER_SLIDE = 22;
+  const slides: { title: string; lines: string[] }[] = [];
 
-  // Types
+  for (let p = 0; p < pagesData.length; p++) {
+    const lines = pagesData[p].lines || [];
+    if (lines.length === 0) {
+      slides.push({ title: `Sayfa ${p + 1}`, lines: [] });
+      continue;
+    }
+    const chunkCount = Math.ceil(lines.length / MAX_LINES_PER_SLIDE);
+    for (let ci = 0; ci < chunkCount; ci++) {
+      const start = ci * MAX_LINES_PER_SLIDE;
+      const chunk = lines.slice(start, start + MAX_LINES_PER_SLIDE);
+      const title = chunkCount > 1 ? `Sayfa ${p + 1} (${ci + 1}/${chunkCount})` : `Sayfa ${p + 1}`;
+      slides.push({ title, lines: chunk });
+    }
+  }
+
+  if (slides.length === 0) {
+    slides.push({ title: 'Sayfa 1', lines: [] });
+  }
+
+  const numSlides = slides.length;
+
   let typesOverrides = '';
   for (let i = 1; i <= numSlides; i++) {
     typesOverrides += `<Override PartName="/ppt/slides/slide${i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>\n`;
@@ -447,7 +684,6 @@ export async function pdfToPptx(
 </Types>`
   );
 
-  // _rels/.rels
   zip.file(
     '_rels/.rels',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -456,7 +692,6 @@ export async function pdfToPptx(
 </Relationships>`
   );
 
-  // ppt/_rels/presentation.xml.rels
   let presRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>\n`;
@@ -467,7 +702,6 @@ export async function pdfToPptx(
   presRels += `</Relationships>`;
   zip.file('ppt/_rels/presentation.xml.rels', presRels);
 
-  // ppt/presentation.xml
   let sldIdLst = '';
   for (let i = 1; i <= numSlides; i++) {
     sldIdLst += `<p:sldId id="${255 + i}" r:id="rId${i + 1}"/>`;
@@ -488,7 +722,6 @@ export async function pdfToPptx(
 </p:presentation>`
   );
 
-  // Slide Master & Layout
   zip.file(
     'ppt/slideMasters/slideMaster1.xml',
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -523,12 +756,10 @@ export async function pdfToPptx(
 </Relationships>`
   );
 
-  // Generate each slide
   for (let i = 1; i <= numSlides; i++) {
-    const lines = pagesText[i - 1] || [];
+    const slide = slides[i - 1];
     let shapesXml = '';
 
-    // Title shape
     shapesXml += `
     <p:sp>
       <p:nvSpPr>
@@ -537,33 +768,33 @@ export async function pdfToPptx(
         <p:nvPr/>
       </p:nvSpPr>
       <p:spPr>
-        <a:xfrm><a:off x="457200" y="365125"/><a:ext cx="8229600" cy="800000"/></a:xfrm>
+        <a:xfrm><a:off x="457200" y="300000"/><a:ext cx="8229600" cy="600000"/></a:xfrm>
         <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
       </p:spPr>
       <p:txBody>
         <a:bodyPr/>
         <a:p>
           <a:r>
-            <a:rPr lang="tr-TR" sz="2400" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr>
-            <a:t>${escapeXml(`Sayfa ${i}`)}</a:t>
+            <a:rPr lang="tr-TR" sz="2200" b="1"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr>
+            <a:t>${escapeXml(slide.title)}</a:t>
           </a:r>
         </a:p>
       </p:txBody>
     </p:sp>`;
 
-    // Content shape
     let paragraphsXml = '';
-    for (const line of lines.slice(0, 15)) {
+    const fontSz = slide.lines.length > 15 ? 1150 : 1350;
+    for (const line of slide.lines) {
       paragraphsXml += `
         <a:p>
           <a:r>
-            <a:rPr lang="tr-TR" sz="1400"><a:solidFill><a:srgbClr val="334155"/></a:solidFill></a:rPr>
+            <a:rPr lang="tr-TR" sz="${fontSz}"><a:solidFill><a:srgbClr val="334155"/></a:solidFill></a:rPr>
             <a:t>${escapeXml(line)}</a:t>
           </a:r>
         </a:p>`;
     }
     if (!paragraphsXml) {
-      paragraphsXml = `<a:p><a:r><a:rPr lang="tr-TR" sz="1400"/><a:t>Boş içerik</a:t></a:r></a:p>`;
+      paragraphsXml = `<a:p><a:r><a:rPr lang="tr-TR" sz="1350"/><a:t>Boş içerik</a:t></a:r></a:p>`;
     }
 
     shapesXml += `
@@ -574,16 +805,15 @@ export async function pdfToPptx(
         <p:nvPr/>
       </p:nvSpPr>
       <p:spPr>
-        <a:xfrm><a:off x="457200" y="1300000"/><a:ext cx="8229600" cy="3400000"/></a:xfrm>
+        <a:xfrm><a:off x="457200" y="1000000"/><a:ext cx="8229600" cy="3800000"/></a:xfrm>
         <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
       </p:spPr>
       <p:txBody>
-        <a:bodyPr/>
+        <a:bodyPr wrap="square"/>
         ${paragraphsXml}
       </p:txBody>
     </p:sp>`;
 
-    // Slide XML
     zip.file(
       `ppt/slides/slide${i}.xml`,
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -598,7 +828,6 @@ export async function pdfToPptx(
 </p:sld>`
     );
 
-    // Slide rels linking to slideLayout1
     zip.file(
       `ppt/slides/_rels/slide${i}.xml.rels`,
       `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

@@ -585,6 +585,7 @@ export default function Workspace({
       ? (intent as ProfessionalToolId)
       : null
   );
+  const [conversionInitialTab, setConversionInitialTab] = useState<string>("pdf-to-docx");
   const [showCommentsPanel, setShowCommentsPanel] = useState(intent === "annotations");
   const [showRulers, setShowRulers] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<"pages" | "bookmarks">("pages");
@@ -817,7 +818,14 @@ export default function Workspace({
           const cropUrl = (seg as any).cropDataUrl || segStyle?.cropDataUrl || line.style?.cropDataUrl || "";
 
           const fontFam = fontCat === "courier" ? "'Courier New', Courier, monospace" : fontCat === "serif" ? "Lora, Georgia, serif" : "Forma Sans, Helvetica, Arial, sans-serif";
-          const fittedSize = fitFontSizeToBox(seg.text, segW, segH, fontFam, isBold);
+          // Clamp skewed OCR line bbox height using word median height so tilted underlines don't inflate font size
+          const wordHeights = (line.words || [])
+            .map((w: any) => (w?.bbox?.height || 0) * scaleY)
+            .filter((h: number) => h > 3)
+            .sort((a: number, b: number) => a - b);
+          const medianWordH = wordHeights.length > 0 ? wordHeights[Math.floor(wordHeights.length / 2)] : segH;
+          const safeSegH = Math.min(segH, Math.max(8, medianWordH * 1.35));
+          const fittedSize = Math.min(32, fitFontSizeToBox(seg.text, segW, safeSegH, fontFam, isBold));
 
           const quad = [
             segX, segY,
@@ -840,6 +848,7 @@ export default function Workspace({
             fontName: fontCat,
             fontFamily: fontCat,
             originalFontName: fontCat === "courier" ? "Courier" : fontCat === "serif" ? "Lora" : "LiberationSans",
+            fontMatchQuality: "görsel eşleştirme",
             bold: isBold,
             italic: isItalic,
             color: textColor,
@@ -848,7 +857,7 @@ export default function Workspace({
             ocrOriginalBounds: { x: segX, y: segY, w: segW, h: segH },
             ocrTextDirty: false,
             ocrBackgroundColor: bgColor
-          });
+          } as EditableText);
         });
       });
 
@@ -976,6 +985,19 @@ export default function Workspace({
     }
   }, [state, active, dirty, zoom, formFields, pageImages, bytes]);
 
+  const autosavePageRotations = useMemo(
+    () => Object.fromEntries(state.pages.map((p, i) => [i, p.rotation])),
+    [state.pages]
+  );
+  const autosavePageImages = useMemo(
+    () => imageEdits.filter(i => i.isModified || i.deleted || !i.isOriginal),
+    [imageEdits]
+  );
+  const autosavePageOrder = useMemo(
+    () => state.pages.map((p) => p.index),
+    [state.pages]
+  );
+
   const { clearCurrentDraft } = useAutosave({
     file: files[0] || null,
     type: kind,
@@ -983,11 +1005,11 @@ export default function Workspace({
     marks: state.marks,
     removals: state.removals,
     wordContent: kind === "word" ? (editor.current?.innerHTML || htmlRef.current) : undefined,
-    pageRotations: Object.fromEntries(state.pages.map((p, i) => [i, p.rotation])),
+    pageRotations: autosavePageRotations,
     currentPage: active + 1,
     formFields,
-    pageImages: imageEdits.filter(i => i.isModified || i.deleted || !i.isOriginal),
-    pageOrder: state.pages.map((p) => p.index),
+    pageImages: autosavePageImages,
+    pageOrder: autosavePageOrder,
     annotations: pdfAnnotations,
     zoom,
     isDirty: dirty,
@@ -995,6 +1017,26 @@ export default function Workspace({
     enabled: dirty,
     isDragging: isDraggingImage
   });
+
+  const anyModalOpen = Boolean(
+    showShortcuts ||
+    showToolHub ||
+    exportOpen ||
+    signOpen ||
+    showStampModal ||
+    showPageOrganizer ||
+    showCompress ||
+    showSecurity ||
+    showOcr ||
+    showDocProperties ||
+    showWatermarkModal ||
+    activeProfessionalTool ||
+    croppingImageId ||
+    pendingEncryptedBytes ||
+    exit
+  );
+  const anyModalOpenRef = useRef(anyModalOpen);
+  anyModalOpenRef.current = anyModalOpen;
 
   const fitToWidth = useCallback(() => {
     const scroller = pageScrollRef.current;
@@ -1038,15 +1080,18 @@ export default function Workspace({
         target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
       );
 
+      // Do not leak single-key tool/navigation shortcuts when any modal/dialog is open
+      const modalOpen = anyModalOpenRef.current;
+
       // Space-to-pan hand tool when not editing text
-      if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
+      if (e.code === "Space" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current && !modalOpen) {
         e.preventDefault();
         setIsSpaceHeld(true);
         return;
       }
 
       // Backslash toggles Before / After original preview
-      if (e.key === "\\" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
+      if (e.key === "\\" && !e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current && !modalOpen) {
         e.preventDefault();
         setCompareOriginal((v) => !v);
         return;
@@ -1055,11 +1100,12 @@ export default function Workspace({
       // Single-key Adobe Acrobat / Figma tool & navigation shortcuts
       if (!e.ctrlKey && !e.metaKey && !e.altKey && kind === "pdf" && !inEditable && !editingIdRef.current) {
         const lower = e.key.toLowerCase();
-        if (e.key === "?") {
+        if (e.key === "?" && (!modalOpen || showShortcuts)) {
           e.preventDefault();
           setShowShortcuts((v) => !v);
           return;
         }
+        if (modalOpen) return;
         if (e.key === "PageDown") {
           e.preventDefault();
           setActive((a) => Math.min(stateRef.current.pages.length - 1, a + 1));
@@ -1098,6 +1144,34 @@ export default function Workspace({
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
       const key = e.key.toLowerCase();
+
+      if (kind === "pdf" && !inEditable && !editingIdRef.current && !modalOpen && key === "a") {
+        e.preventDefault();
+        const curPage = stateRef.current.pages[active]?.index ?? active;
+        const selectableIds = stateRef.current.marks
+          .filter(
+            (m) =>
+              m.page === curPage &&
+              !m.hidden &&
+              !m.locked &&
+              !m.sourceId?.startsWith("cover-") &&
+              !m.id.startsWith("cover-")
+          )
+          .map((m) => m.id);
+        if (selectableIds.length >= 2) {
+          setSelected(null);
+          setSelectedOriginal(null);
+          setSelectedImageId(null);
+          setMultiSelectedIds(selectableIds);
+          toast.info(`${selectableIds.length} öğe seçildi.`);
+        } else if (selectableIds.length === 1) {
+          setMultiSelectedIds([]);
+          setSelectedOriginal(null);
+          setSelectedImageId(null);
+          setSelected(selectableIds[0]);
+        }
+        return;
+      }
 
       if (key === "f") {
         e.preventDefault();
@@ -1161,7 +1235,7 @@ export default function Workspace({
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleBlur);
     };
-  }, [kind, fitToWidth, state, history, future, pageImages, sig]);
+  }, [kind, active, showShortcuts, fitToWidth, state, history, future, pageImages, sig]);
 
   // Global Ctrl+V paste handler: pastes clipboard images (screenshots!) OR copied Forma marks/images across pages
   useEffect(() => {
@@ -1353,6 +1427,11 @@ export default function Workspace({
       };
       stateRef.current = nextSnap;
       setState(nextSnap);
+      setHistory([]);
+      historyRef.current = [];
+      setFuture([]);
+      futureRef.current = [];
+      setOcrItemsByPage({});
       setSelected(null);
       setSelectedOriginal(null);
       setEditingId(null);
@@ -1527,19 +1606,31 @@ export default function Workspace({
     }
   }, [intent, bytes]);
 
-  // Detect and maintain images across pages
+  // Route sidebar/hub tool clicks from Home (app/page.tsx) to the open workspace with live PDF bytes
+  useEffect(() => {
+    const onOpenTool = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tool?: ProfessionalToolId; tab?: string }>).detail;
+      if (!detail?.tool) return;
+      if (detail.tab) setConversionInitialTab(detail.tab);
+      void openWithLiveBytes(() => setActiveProfessionalTool(detail.tool!));
+    };
+    window.addEventListener("forma:open-workspace-tool", onOpenTool);
+    return () => window.removeEventListener("forma:open-workspace-tool", onOpenTool);
+  }, [bytes, state, customFonts]);
+
+  // Detect and maintain images across pages (always in base 0-deg coordinates; ImageOverlay handles rotation)
   useEffect(() => {
     if (!pdf || kind !== "pdf") return;
     let mounted = true;
-    const pageRotation = state.pages[active]?.rotation || 0;
-    pdf.getPage(active + 1).then((p: any) => {
-      return detectImagesOnPage(p, active, pageRotation);
+    const pageIdx = state.pages[active]?.index ?? active;
+    pdf.getPage(pageIdx + 1).then((p: any) => {
+      return detectImagesOnPage(p, pageIdx, 0);
     }).then((imgs: PdfImageItem[]) => {
       if (mounted) {
         setDetectedImages((prev) => {
-          const existingThisPage = prev.filter((img) => img.page === active);
+          const existingThisPage = prev.filter((img) => img.page === pageIdx);
           if (existingThisPage.length > 0) return prev;
-          const others = prev.filter((img) => img.page !== active);
+          const others = prev.filter((img) => img.page !== pageIdx);
           return [...others, ...(imgs as PdfDetectedImage[])];
         });
       }
@@ -1783,9 +1874,9 @@ export default function Workspace({
     const restoredMarks = initialDraft?.marks || [];
     const restoredRemovals = initialDraft?.removals || [];
     const initialPages = initialDraft?.pageOrder?.length
-      ? initialDraft.pageOrder.map((idx) => ({
+      ? initialDraft.pageOrder.map((idx, slotIdx) => ({
           index: idx,
-          rotation: initialDraft?.pageRotations?.[idx] ?? 0
+          rotation: initialDraft?.pageRotations?.[slotIdx] ?? initialDraft?.pageRotations?.[idx] ?? 0
         }))
       : Array.from({ length: next.numPages }, (_, index) => ({
           index,
@@ -1835,12 +1926,18 @@ export default function Workspace({
     if (initialDraft?.zoom) {
       setZoom(initialDraft.zoom);
     }
+    const hasRestoredPageMutation = Boolean(
+      initialDraft?.pageOrder?.some((idx, slotIdx) => idx !== slotIdx) ||
+      (initialDraft?.pageRotations && Object.values(initialDraft.pageRotations).some((r) => r && r % 360 !== 0))
+    );
     if (
       restoredMarks.length ||
       restoredRemovals.length ||
       initialDraft?.formFields?.length ||
       initialDraft?.pageImages?.length ||
-      initialDraft?.annotations?.length
+      initialDraft?.imageEdits?.length ||
+      initialDraft?.annotations?.length ||
+      hasRestoredPageMutation
     ) {
       setDirty(true);
     }
@@ -3174,6 +3271,8 @@ export default function Workspace({
     }
     if (selected) {
       const cur = stateRef.current;
+      const targetMark = cur.marks.find(m => m.id === selected);
+      if (targetMark?.locked) return;
       if (isSession) {
         if (!sessionInitialRef.current) {
           sessionInitialRef.current = cur;
@@ -3238,6 +3337,11 @@ export default function Workspace({
     }
     if (selected) {
       const cur = stateRef.current;
+      const targetMark = cur.marks.find(m => m.id === selected);
+      if (targetMark?.locked) {
+        toast.info("Bu öğe kilitli. Düzenlemek için önce kilidi açın.");
+        return;
+      }
       change({
         ...cur,
         marks: cur.marks.map(m => {
@@ -3312,6 +3416,10 @@ export default function Workspace({
       deleteOriginal(selectedOriginal);
     } else if (selected) {
       const targetMark = state.marks.find(m => m.id === selected);
+      if (targetMark?.locked) {
+        toast.info("Bu öğe kilitli. Silmek için önce kilidi açın.");
+        return;
+      }
       const isOcrMark = Boolean(targetMark?.sourceId?.startsWith("ocr-"));
       let nextMarks = state.marks.filter(m => m.id !== selected);
       if (isOcrMark && targetMark) {
@@ -3403,6 +3511,11 @@ export default function Workspace({
   function handleDeleteLayer(targetId: string, targetType: LayerItemType) {
     if (targetType === "mark") {
       const cur = stateRef.current;
+      const targetMark = cur.marks.find(m => m.id === targetId);
+      if (targetMark?.locked) {
+        toast.info("Kilitli öğe silinemez. Önce kilidi açın.");
+        return;
+      }
       change({
         ...cur,
         marks: cur.marks.filter(m => m.id !== targetId)
@@ -3411,6 +3524,11 @@ export default function Workspace({
       if (editingIdRef.current === targetId) setEditingId(null);
       toast.success("Öğe silindi.");
     } else {
+      const targetImg = imageEditsRef.current.find(img => img.id === targetId);
+      if (targetImg?.locked) {
+        toast.info("Kilitli görsel silinemez. Önce kilidi açın.");
+        return;
+      }
       setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
       setFuture([]);
       setImageEdits(prev => prev.map(img => (img.id === targetId ? { ...img, deleted: true } : img)));
@@ -4005,14 +4123,20 @@ export default function Workspace({
     if (!ids.length) return;
     const idSet = new Set(ids);
     const cur = stateRef.current;
-    change({ ...cur, marks: cur.marks.filter((m) => !idSet.has(m.id)) });
+    const deletableCount = cur.marks.filter((m) => idSet.has(m.id) && !m.locked).length;
+    if (deletableCount === 0) {
+      toast.info("Seçili öğeler kilitli olduğu için silinemedi.");
+      return;
+    }
+    change({ ...cur, marks: cur.marks.filter((m) => !(idSet.has(m.id) && !m.locked)) });
     setMultiSelectedIds([]);
     setSelected(null);
-    toast.success(`${ids.length} öğe silindi.`);
+    toast.success(`${deletableCount} öğe silindi.`);
   }
 
   function clearPageDrawings() {
-    const nextMarks = state.marks.filter(m => !(m.page === active && m.kind === "draw"));
+    const pageIdx = current?.index ?? active;
+    const nextMarks = state.marks.filter(m => !(m.page === pageIdx && m.kind === "draw" && !m.locked));
     if (nextMarks.length !== state.marks.length) {
       change({ ...state, marks: nextMarks });
       toast.success("Bu sayfadaki çizimler temizlendi.");
@@ -4051,7 +4175,7 @@ export default function Workspace({
         return;
       }
 
-      if (isEditingInline) {
+      if (isEditingInline || anyModalOpenRef.current) {
         return;
       }
 
@@ -4072,28 +4196,51 @@ export default function Workspace({
         if (e.key === "ArrowLeft") dx = -step;
         if (e.key === "ArrowRight") dx = step;
 
+        const nudgeMark = (item: Mark): Mark => {
+          const bw = dimensions.baseWidth || 595;
+          const bh = dimensions.baseHeight || 842;
+          if (item.kind === "draw" && item.points?.length) {
+            const xs = item.points.map(p => p.x);
+            const ys = item.points.map(p => p.y);
+            const minX = Math.min(...xs), maxX = Math.max(...xs);
+            const minY = Math.min(...ys), maxY = Math.max(...ys);
+            const cdx = Math.max(-minX, Math.min(bw - maxX, dx));
+            const cdy = Math.max(-minY, Math.min(bh - maxY, dy));
+            return {
+              ...item,
+              x: Math.max(0, Math.min(bw, item.x + cdx)),
+              y: Math.max(0, Math.min(bh, item.y + cdy)),
+              points: item.points.map(p => ({ x: p.x + cdx, y: p.y + cdy }))
+            };
+          }
+          const maxW = Math.max(0, item.w || 0);
+          const maxH = Math.max(0, item.h || 0);
+          const nx = Math.max(0, Math.min(Math.max(0, bw - maxW), item.x + dx));
+          const ny = Math.max(0, Math.min(Math.max(0, bh - maxH), item.y + dy));
+          const adx = nx - item.x;
+          const ady = ny - item.y;
+          return {
+            ...item,
+            x: nx,
+            y: ny,
+            x2: item.x2 !== undefined ? Math.max(0, Math.min(bw, item.x2 + adx)) : item.x2,
+            y2: item.y2 !== undefined ? Math.max(0, Math.min(bh, item.y2 + ady)) : item.y2,
+          };
+        };
+
         if (multiSelectedIds.length >= 2) {
           const idSet = new Set(multiSelectedIds);
           change({
             ...state,
             marks: state.marks.map(item =>
-              idSet.has(item.id) && !item.locked
-                ? {
-                    ...item,
-                    x: Math.max(0, Math.min(dimensions.baseWidth, item.x + dx)),
-                    y: Math.max(0, Math.min(dimensions.baseHeight, item.y + dy)),
-                    x2: item.x2 !== undefined ? Math.max(0, Math.min(dimensions.baseWidth, item.x2 + dx)) : item.x2,
-                    y2: item.y2 !== undefined ? Math.max(0, Math.min(dimensions.baseHeight, item.y2 + dy)) : item.y2,
-                    points: item.kind === "draw" ? item.points?.map(p => ({ x: p.x + dx, y: p.y + dy })) : item.points
-                  }
-                : item
+              idSet.has(item.id) && !item.locked ? nudgeMark(item) : item
             )
           });
         } else if (selectedImageId) {
           const img = imageEditsRef.current.find(item => item.id === selectedImageId && !item.deleted);
           if (img && !img.locked && img.isMovable !== false) {
-            const nextX = Math.max(0, Math.min(dimensions.baseWidth - img.w, img.x + dx));
-            const nextY = Math.max(0, Math.min(dimensions.baseHeight - img.h, img.y + dy));
+            const nextX = Math.max(0, Math.min(Math.max(0, dimensions.baseWidth - img.w), img.x + dx));
+            const nextY = Math.max(0, Math.min(Math.max(0, dimensions.baseHeight - img.h), img.y + dy));
             setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
             setFuture([]);
             setImageEdits(prev => prev.map(item => item.id === selectedImageId ? { ...item, x: nextX, y: nextY, isModified: true } : item));
@@ -4102,27 +4249,14 @@ export default function Workspace({
         } else if (selected) {
           const m = state.marks.find(item => item.id === selected);
           if (m && !m.locked) {
-            const nextX = Math.max(0, Math.min(dimensions.baseWidth, m.x + dx));
-            const nextY = Math.max(0, Math.min(dimensions.baseHeight, m.y + dy));
             change({
               ...state,
-              marks: state.marks.map(item =>
-                item.id === selected
-                  ? {
-                      ...item,
-                      x: nextX,
-                      y: nextY,
-                      x2: item.x2 !== undefined ? Math.max(0, Math.min(dimensions.baseWidth, item.x2 + dx)) : item.x2,
-                      y2: item.y2 !== undefined ? Math.max(0, Math.min(dimensions.baseHeight, item.y2 + dy)) : item.y2,
-                      points: item.kind === "draw" ? item.points?.map(p => ({ x: p.x + dx, y: p.y + dy })) : item.points
-                    }
-                  : item
-              )
+              marks: state.marks.map(item => (item.id === selected ? nudgeMark(item) : item))
             });
           }
         } else if (selectedOriginal) {
-          const nextX = Math.max(0, Math.min(dimensions.baseWidth, selectedOriginal.x + dx));
-          const nextY = Math.max(0, Math.min(dimensions.baseHeight, selectedOriginal.y + dy));
+          const nextX = Math.max(0, Math.min(Math.max(0, dimensions.baseWidth - (selectedOriginal.w || 0)), selectedOriginal.x + dx));
+          const nextY = Math.max(0, Math.min(Math.max(0, dimensions.baseHeight - (selectedOriginal.h || 0)), selectedOriginal.y + dy));
           convertOriginalToMark(selectedOriginal, { x: nextX, y: nextY }, false);
         }
       }
@@ -4190,7 +4324,7 @@ export default function Workspace({
       italic,
       lineHeight: kind === "text" ? textLineHeight : undefined,
       letterSpacing: kind === "text" ? textLetterSpacing : undefined,
-      image: sig || undefined,
+      image: kind === "signature" ? (sig || undefined) : undefined,
       opacity:
         kind === "highlight"
           ? highlightOpacity
@@ -4427,7 +4561,7 @@ export default function Workspace({
       const p = basePoint(e);
       const hitRadius = Math.max(12, drawSize * 2);
       const remainingMarks = state.marks.filter(m => {
-        if (m.page !== current.index || m.kind !== "draw" || !m.points) return true;
+        if (m.page !== current.index || m.kind !== "draw" || !m.points || m.locked) return true;
         return !m.points.some(pt => Math.hypot(pt.x - p.x, pt.y - p.y) <= hitRadius);
       });
       if (remainingMarks.length !== state.marks.length) {
@@ -4782,15 +4916,20 @@ export default function Workspace({
     gesture.current = null;
   }
 
+  const pointerMoveRef = useRef(pointerMove);
+  pointerMoveRef.current = pointerMove;
+  const pointerUpRef = useRef(pointerUp);
+  pointerUpRef.current = pointerUp;
+
   useEffect(() => {
     function onWinMove(e: PointerEvent) {
       if (gesture.current) {
-        pointerMove(e as any);
+        pointerMoveRef.current(e as any);
       }
     }
     function onWinUp() {
       if (gesture.current) {
-        pointerUp();
+        pointerUpRef.current();
       }
     }
     window.addEventListener("pointermove", onWinMove);
@@ -4803,7 +4942,7 @@ export default function Workspace({
       window.removeEventListener("pointercancel", onWinUp);
       window.removeEventListener("blur", onWinUp);
     };
-  }, [dimensions, current]);
+  }, []);
 
   function rotate() {
     change({
@@ -5424,7 +5563,7 @@ export default function Workspace({
 
   const pageEditedImages = imageEdits.filter(img => img.page === currentPageIdx && !img.deleted);
   const unmodifiedDetectedImages = detectedImages.filter(
-    det => det.page === currentPageIdx && !pageEditedImages.some(ed => ed.id === det.id)
+    det => det.page === currentPageIdx && !imageEdits.some(ed => ed.page === currentPageIdx && ed.id === det.id)
   );
   const isNewDraftMark = Boolean(draft && !state.marks.some(m => m.id === draft.id));
   const visibleMarks = [
@@ -5536,6 +5675,7 @@ export default function Workspace({
       if (tool !== "select" || isCover || isEditing) return;
       e.preventDefault();
       e.stopPropagation();
+      setMultiSelectedIds([]);
       setSelected(m.id);
       setSelectedOriginal(null);
       setSelectedImageId(null);
@@ -6017,6 +6157,7 @@ export default function Workspace({
             <button
               type="button"
               className={`toolbar-chip-btn ${formMode !== "none" ? "active" : ""}`}
+              aria-label="PDF Formları (Tasarla veya Doldur)"
               aria-pressed={formMode !== "none"}
               title={
                 formMode === "none"
@@ -6168,10 +6309,13 @@ export default function Workspace({
               <ImageControls
                 image={activeSelectedImage}
                 onUpdate={(up) => {
+                  const isOpacityOnly = Object.keys(up).length === 1 && "opacity" in up;
+                  if (!isOpacityOnly) {
+                    setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+                    setFuture([]);
+                  }
                   setImageEdits(prev => prev.map(i => i.id === activeSelectedImage.id ? { ...i, ...up, isModified: true } : i));
                   setDirty(true);
-                  setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
-                  setFuture([]);
                 }}
                 onBringForward={() => handleReorderLayer(activeSelectedImage.id, "image", "forward")}
                 onSendBackward={() => handleReorderLayer(activeSelectedImage.id, "image", "backward")}
@@ -6289,7 +6433,7 @@ export default function Workspace({
                     setSelected(null);
                     setSelectedOriginal(null);
                   }}
-                  hasSelectableText={textItems.length > 0}
+                  hasSelectableText={textLoading || rendering || Boolean(pendingEncryptedBytes) || !pdf ? true : textItems.length > 0}
                   onStartOcr={() => setShowOcr(true)}
                 />
               )
@@ -6657,6 +6801,23 @@ export default function Workspace({
                   className={`pdf-surface tool-${tool} ${eyedropperTarget ? "eyedropper-active" : ""}`}
                   ref={surface}
                   style={{ width: dimensions.width * zoom, height: dimensions.height * zoom }}
+                  onPointerDownCapture={(e) => {
+                    if (!eyedropperTarget || e.button === 2) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const box = surface.current?.getBoundingClientRect();
+                    if (box && box.width && box.height) {
+                      const vx = e.clientX - box.left;
+                      const vy = e.clientY - box.top;
+                      const hex = sampleCanvasPixelColor(canvas.current, vx, vy, box.width, box.height);
+                      if (hex) {
+                        applyEyedropperColor(hex);
+                        return;
+                      }
+                    }
+                    setEyedropperTarget(null);
+                    setEyedropperPreview(null);
+                  }}
                   onPointerDown={pointerDown}
                   onPointerMove={pointerMove}
                   onPointerUp={pointerUp}
@@ -6770,7 +6931,7 @@ export default function Workspace({
                                         role="button"
                                         aria-label={`Metni düzenle: ${item.text}`}
                                         onPointerDown={e => {
-                                          if (e.button === 2) return;
+                                          if (eyedropperTarget || e.button === 2) return;
                                           e.stopPropagation();
                                           setContextMenu(null);
                                           finishInlineEdit();
@@ -6990,6 +7151,7 @@ export default function Workspace({
                       editedImages={[]}
                       selectedId={null}
                       tool={tool}
+                      disableInteraction={Boolean(eyedropperTarget)}
                       onSelect={(id) => {
                         if (!id) return;
                         const det = unmodifiedDetectedImages.find(d => d.id === id);
@@ -7031,6 +7193,7 @@ export default function Workspace({
                           editedImages={[slice.image]}
                           selectedId={selectedImageId}
                           tool={tool}
+                          disableInteraction={Boolean(eyedropperTarget)}
                           onSelect={(id) => {
                             if (!id) {
                               setSelectedImageId(null);
@@ -7231,7 +7394,7 @@ export default function Workspace({
                     <div
                       className="drag-coords-pill"
                       style={{
-                        zIndex: 98,
+                        zIndex: 38,
                         left: Math.min(dimensions.width * zoom - 92, Math.max(8, dragCoords.x * zoom)),
                         top: Math.max(6, dragCoords.y * zoom - 28)
                       }}
@@ -7457,7 +7620,7 @@ export default function Workspace({
                       })}
 
                   {rendering && (
-                    <div className="rendering-label" style={{ zIndex: 110 }}>
+                    <div className="rendering-label" style={{ zIndex: 35 }}>
                       <LoaderCircle className="spin" size={15} /> Sayfa yükleniyor
                     </div>
                   )}
@@ -7670,12 +7833,22 @@ export default function Workspace({
           </div>
 
           {/* Right-click Context Menu for Marks, Images, and Original Text */}
-          {contextMenu && (
+          {contextMenu && (() => {
+            const winW = typeof window !== "undefined" ? window.innerWidth : 1200;
+            const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+            const estMenuH = contextMenu.targetType === "original" ? 190 : 368;
+            const clampedLeft = Math.max(8, Math.min(contextMenu.x, winW - 216));
+            const clampedTop = Math.max(8, Math.min(contextMenu.y, winH - estMenuH - 8));
+            const ctxMark = contextMenu.targetType === "mark" ? state.marks.find(item => item.id === contextMenu.targetId) : null;
+            const ctxImg = contextMenu.targetType === "image" ? imageEdits.find(item => item.id === contextMenu.targetId) : null;
+            const ctxLocked = Boolean(ctxMark?.locked || ctxImg?.locked);
+            const ctxHidden = Boolean(ctxMark?.hidden || ctxImg?.hidden);
+            return (
             <div
               className="canvas-context-menu"
               style={{
-                left: Math.min(contextMenu.x, (typeof window !== "undefined" ? window.innerWidth : 1200) - 204),
-                top: Math.min(contextMenu.y, (typeof window !== "undefined" ? window.innerHeight : 800) - 290)
+                left: clampedLeft,
+                top: clampedTop
               }}
               onPointerDown={(e) => e.stopPropagation()}
             >
@@ -7691,21 +7864,18 @@ export default function Workspace({
                   <span>Metni Düzenle</span>
                 </button>
               )}
-              {contextMenu.targetType === "mark" && (() => {
-                const m = state.marks.find(item => item.id === contextMenu.targetId);
-                return m?.kind === "text" && !m.locked ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      startInlineEditMark(m);
-                      setContextMenu(null);
-                    }}
-                  >
-                    <Pencil size={13} />
-                    <span>Metni Düzenle</span>
-                  </button>
-                ) : null;
-              })()}
+              {contextMenu.targetType === "mark" && ctxMark?.kind === "text" && !ctxMark.locked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    startInlineEditMark(ctxMark);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Pencil size={13} />
+                  <span>Metni Düzenle</span>
+                </button>
+              )}
               {(contextMenu.targetType === "mark" || contextMenu.targetType === "image") && (
                 <>
                   <button
@@ -7757,7 +7927,7 @@ export default function Workspace({
                     }}
                   >
                     <Lock size={13} />
-                    <span>Kilitle / Kilidi Aç</span>
+                    <span>{ctxLocked ? "Kilidi Aç" : "Kilitle"}</span>
                   </button>
                   <button
                     type="button"
@@ -7767,7 +7937,7 @@ export default function Workspace({
                     }}
                   >
                     <EyeOff size={13} />
-                    <span>Gizle</span>
+                    <span>{ctxHidden ? "Göster" : "Gizle"}</span>
                   </button>
                 </>
               )}
@@ -7808,7 +7978,8 @@ export default function Workspace({
                 <span>Sil (Delete)</span>
               </button>
             </div>
-          )}
+            );
+          })()}
         </>
       ) : (
         <>
@@ -8257,6 +8428,7 @@ export default function Workspace({
           setModalBytes(null);
         }}
         pdfBytes={modalBytes || bytes}
+        fileName={files[0]?.name || `${name || "belge"}.pdf`}
         onApplyToWorkspace={(newPdfBytes: Uint8Array) => {
           void handleApplyProfessionalPdf(newPdfBytes, active);
           setActiveProfessionalTool(null);
@@ -8313,6 +8485,7 @@ export default function Workspace({
         }}
         pdfBytes={modalBytes || bytes}
         fileName={files[0]?.name}
+        initialTab={conversionInitialTab as any}
         onOpenConvertedPdf={(newPdfBytes) => {
           void handleApplyProfessionalPdf(newPdfBytes, 0);
           setActiveProfessionalTool(null);
@@ -8339,9 +8512,11 @@ export default function Workspace({
           setModalBytes(null);
         }}
         pdfBytes={modalBytes || bytes}
-        onApply={(newPdfBytes: Uint8Array) => {
+        onApply={(newPdfBytes: Uint8Array, options?: { keepOpen?: boolean }) => {
           void handleApplyProfessionalPdf(newPdfBytes, active);
-          setActiveProfessionalTool(null);
+          if (!options?.keepOpen) {
+            setActiveProfessionalTool(null);
+          }
         }}
       />
 

@@ -33,6 +33,21 @@ export function toSafePdfText(str: string): string {
     .trim();
 }
 
+function isLegacyOleCompoundBinary(bytes: Uint8Array): boolean {
+  // OLE2 Compound File Binary signature: D0 CF 11 E0 A1 B1 1A E1 (.xls, .doc, .ppt)
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
 function colLetterToIndex(colStr: string): number {
   let index = 0;
   for (let i = 0; i < colStr.length; i++) {
@@ -41,13 +56,36 @@ function colLetterToIndex(colStr: string): number {
   return Math.max(0, index - 1);
 }
 
+/**
+ * Decodes XML named & numeric character entities (`&#123;`, `&#x1F;`, `&amp;`, `&lt;`, etc.)
+ */
 function unescapeXml(str: string): string {
+  if (!str) return '';
   return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'");
+}
+
+function isRightAlignedNumeric(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed || /[:/a-zA-Z%]/.test(trimmed)) return false;
+  // Leading-zero identifiers (phone numbers, codes) stay left-aligned as strings
+  if (/^[+-]?0\d+$/.test(trimmed)) return false;
+  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return true;
+  if (/^[+-]?(?:0|[1-9]\d{0,2}(?:\.\d{3})+|[1-9]\d*),\d+$/.test(trimmed)) return true;
+  if (/^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$/.test(trimmed)) return true;
+  return false;
 }
 
 export function parseCsvContent(csvText: string): string[][] {
@@ -98,6 +136,12 @@ export function parseCsvContent(csvText: string): string[][] {
 }
 
 export async function parseXlsxSheets(xlsxBytes: Uint8Array): Promise<ParsedSheet[]> {
+  if (isLegacyOleCompoundBinary(xlsxBytes)) {
+    throw new Error(
+      'Eski ikili Excel (.xls) formatı doğrudan desteklenmiyor. Lütfen dosyayı Excel veya LibreOffice ile .xlsx ya da .csv olarak kaydedip yeniden deneyin.'
+    );
+  }
+
   const zip = await JSZip.loadAsync(xlsxBytes);
 
   const sharedStrings: string[] = [];
@@ -230,13 +274,35 @@ export async function excelToPdf(
     rows = parseCsvContent(input);
     sheetName = options.title || 'CSV Verisi';
   } else {
-    const textSample = new TextDecoder('utf-8', { fatal: false }).decode(input.slice(0, 100));
-    if (textSample.startsWith('PK\x03\x04') || textSample.includes('[Content_Types].xml')) {
+    if (isLegacyOleCompoundBinary(input)) {
+      throw new Error(
+        'Eski ikili Excel (.xls) formatı doğrudan desteklenmiyor. Lütfen dosyayı Microsoft Excel veya LibreOffice ile .xlsx ya da .csv olarak kaydedip yeniden deneyin.'
+      );
+    }
+
+    const isZip =
+      input.length >= 4 &&
+      input[0] === 0x50 &&
+      input[1] === 0x4b &&
+      (input[2] === 0x03 || input[2] === 0x05 || input[2] === 0x07);
+
+    if (isZip) {
       const sheets = await parseXlsxSheets(input);
       const chosenSheet = sheets[options.sheetIndex || 0] || sheets[0];
       rows = chosenSheet.rows;
       sheetName = chosenSheet.name;
     } else {
+      // Guard against other arbitrary binary files being decoded as UTF-8 garbage
+      const sample = input.slice(0, Math.min(input.length, 512));
+      let nullCount = 0;
+      for (let i = 0; i < sample.length; i++) {
+        if (sample[i] === 0) nullCount++;
+      }
+      if (nullCount > 2) {
+        throw new Error(
+          'Desteklenmeyen ikili tablo dosyası. Lütfen geçerli bir .xlsx veya UTF-8 .csv dosyası yükleyin.'
+        );
+      }
       const csvStr = new TextDecoder('utf-8').decode(input);
       rows = parseCsvContent(csvStr);
       sheetName = options.title || 'Tablo';
@@ -331,9 +397,10 @@ export async function excelToPdf(
       color: headerBg
     });
 
-    const metaText = `Sayfa ${pIdx}  |  Toplam: ${rows.length - 1} Satır  |  Tarih: ${new Date().toLocaleDateString('tr-TR')}`;
-    page.drawText(encode(metaText), {
-      x: pageWidth - margin - 220,
+    const metaText = encode(`Sayfa ${pIdx}  |  Toplam: ${Math.max(0, rows.length - 1)} Satır  |  Tarih: ${new Date().toLocaleDateString('tr-TR')}`);
+    const metaW = fontRegular.widthOfTextAtSize(metaText, 8);
+    page.drawText(metaText, {
+      x: pageWidth - margin - metaW,
       y: pageHeight - margin + 7,
       size: 8,
       font: fontRegular,
@@ -362,8 +429,9 @@ export async function excelToPdf(
     for (let c = 0; c < colCount; c++) {
       const w = colWidths[c];
       const cellText = encode(headerRow[c] || `Sütun ${c + 1}`);
+      const maxChars = Math.max(2, Math.floor((w - 10) / (fontSize * 0.5)));
 
-      page.drawText(cellText.slice(0, Math.floor(w / (fontSize * 0.5))), {
+      page.drawText(cellText.slice(0, maxChars), {
         x: curX + 6,
         y: yPos - headerHeight + (headerHeight - fontSize) / 2 + 2,
         size: fontSize,
@@ -416,13 +484,12 @@ export async function excelToPdf(
     for (let c = 0; c < colCount; c++) {
       const w = colWidths[c];
       const val = encode(row[c] || '');
-
-      const isNum = !isNaN(Number(val)) && val !== '' && !val.includes('/');
-      const textMaxChars = Math.floor((w - 10) / (fontSize * 0.48));
+      const isNum = isRightAlignedNumeric(val);
+      const textMaxChars = Math.max(2, Math.floor((w - 10) / (fontSize * 0.48)));
       const displayVal = val.length > textMaxChars ? val.slice(0, textMaxChars - 1) + '...' : val;
 
       const textX = isNum
-        ? curX + w - Math.min(w - 6, displayVal.length * (fontSize * 0.5) + 6)
+        ? curX + w - Math.min(w - 6, fontRegular.widthOfTextAtSize(displayVal, fontSize) + 6)
         : curX + 6;
 
       currentPage.drawText(displayVal, {
@@ -452,8 +519,9 @@ export async function excelToPdf(
   for (let i = 0; i < totalPages; i++) {
     const page = pagesList[i];
     const footerText = encode(`Forma Belge Atölyesi  -  Sayfa ${i + 1} / ${totalPages}`);
+    const footerW = fontRegular.widthOfTextAtSize(footerText, 8);
     page.drawText(footerText, {
-      x: pageWidth / 2 - 60,
+      x: (pageWidth - footerW) / 2,
       y: margin - 15,
       size: 8,
       font: fontRegular,

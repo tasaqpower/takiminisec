@@ -1,4 +1,4 @@
-import { PDFDocument, PDFName, PDFDict, PDFTextField } from "pdf-lib";
+import { PDFDocument, PDFName, PDFDict, PDFHexString, PDFTextField } from "pdf-lib";
 import { isEncryptedPdf } from "./pdfEncryption.ts";
 
 export interface PdfMetadata {
@@ -53,17 +53,20 @@ export async function getPdfMetadata(pdfBytes: Uint8Array): Promise<PdfMetadata>
   const head = new TextDecoder("latin1").decode(pdfBytes.slice(0, 32));
   const verMatch = head.match(/%PDF-(\d+\.\d+)/);
 
+  const rawKeywords = pdfDoc.getKeywords();
+  const keywords = rawKeywords
+    ? (rawKeywords.includes(",") || rawKeywords.includes(";")
+        ? rawKeywords.split(/[,;]+/)
+        : rawKeywords.split(/\s+/))
+        .map((k) => k.trim())
+        .filter(Boolean)
+    : [];
+
   return {
     title: pdfDoc.getTitle() || undefined,
     author: pdfDoc.getAuthor() || undefined,
     subject: pdfDoc.getSubject() || undefined,
-    keywords: pdfDoc.getKeywords()
-      ? pdfDoc
-          .getKeywords()!
-          .split(",")
-          .map((k) => k.trim())
-          .filter(Boolean)
-      : [],
+    keywords,
     producer: pdfDoc.getProducer() || undefined,
     creator: pdfDoc.getCreator() || undefined,
     creationDate: pdfDoc.getCreationDate(),
@@ -99,7 +102,19 @@ export async function updatePdfMetadata(
   if (fields.title !== undefined) pdfDoc.setTitle(fields.title);
   if (fields.author !== undefined) pdfDoc.setAuthor(fields.author);
   if (fields.subject !== undefined) pdfDoc.setSubject(fields.subject);
-  if (fields.keywords !== undefined) pdfDoc.setKeywords(fields.keywords);
+  if (fields.keywords !== undefined) {
+    const cleanKeywords = fields.keywords.map((k) => k.trim()).filter(Boolean);
+    pdfDoc.setKeywords(cleanKeywords);
+    const infoRef = pdfDoc.context.trailerInfo.Info;
+    const info = infoRef ? pdfDoc.context.lookupMaybe(infoRef, PDFDict) : undefined;
+    if (info) {
+      if (cleanKeywords.length > 0) {
+        info.set(PDFName.of("Keywords"), PDFHexString.fromText(cleanKeywords.join(", ")));
+      } else {
+        info.delete(PDFName.of("Keywords"));
+      }
+    }
+  }
   if (fields.creator !== undefined) pdfDoc.setCreator(fields.creator);
   pdfDoc.setModificationDate(new Date());
   return await pdfDoc.save();

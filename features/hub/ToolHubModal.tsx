@@ -225,36 +225,36 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
 
   const filteredTools = TOOLS.filter((tool) => {
     if (selectedCategory !== 'all' && tool.category !== selectedCategory) return false;
-    const query = searchQuery.toLowerCase().trim();
+    const query = searchQuery.toLocaleLowerCase('tr-TR').trim();
     if (!query) return true;
     return (
-      tool.title.toLowerCase().includes(query) ||
-      tool.description.toLowerCase().includes(query) ||
-      tool.category.toLowerCase().includes(query)
+      tool.title.toLocaleLowerCase('tr-TR').includes(query) ||
+      tool.description.toLocaleLowerCase('tr-TR').includes(query) ||
+      tool.category.toLocaleLowerCase('tr-TR').includes(query)
     );
   });
 
   const categories = Array.from(new Set(filteredTools.map((t) => t.category)));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4">
-      <div className="w-full max-w-3xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/70 backdrop-blur-md p-4">
+      <div className="w-full max-w-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[88vh] animate-in fade-in zoom-in-95 duration-150">
         {/* Header & Search */}
-        <div className="px-6 py-4 border-b border-slate-800 bg-slate-950/80">
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/80">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400">
+              <div className="w-7 h-7 rounded-lg bg-blue-50 dark:bg-blue-600/20 border border-blue-200 dark:border-blue-500/40 flex items-center justify-center text-blue-600 dark:text-blue-400">
                 <Sparkles size={16} />
               </div>
-              <h2 className="text-base font-semibold text-white">Forma Profesyonel Atölye Araçları</h2>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-white">Forma Profesyonel Atölye Araçları</h2>
             </div>
             <div className="flex items-center gap-2">
-              <span className="hidden sm:inline-block text-[11px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded border border-slate-700">
+              <span className="hidden sm:inline-block text-[11px] bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 whitespace-nowrap shrink-0">
                 ESC ile kapat
               </span>
               <button
                 onClick={onClose}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors"
+                className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white p-1 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
               >
                 ✕
               </button>
@@ -269,7 +269,7 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Araç veya özellik ara (örn. 'İmza', 'Filigran', 'Excel', 'Netleştir', 'Word')..."
-              className="w-full bg-slate-900 border border-slate-700 rounded-xl pl-10 pr-4 py-2 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
+              className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl pl-10 pr-4 py-2 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
             />
           </div>
 
@@ -285,7 +285,7 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
                   className={`px-3 py-1 rounded-lg font-medium whitespace-nowrap transition-colors ${
                     selectedCategory === cat
                       ? 'bg-blue-600 text-white shadow-sm'
-                      : 'bg-slate-800/80 text-slate-400 hover:bg-slate-800 hover:text-white'
+                      : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {label}
@@ -296,15 +296,15 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
         </div>
 
         {/* Tools Grid */}
-        <div className="p-6 overflow-y-auto space-y-6 flex-1">
+        <div className="p-6 overflow-y-auto space-y-6 flex-1 bg-white dark:bg-slate-900">
           {filteredTools.length === 0 ? (
-            <div className="p-12 text-center text-slate-400 text-sm">
+            <div className="p-12 text-center text-slate-500 dark:text-slate-400 text-sm">
               Aranan terime uygun araç bulunamadı.
             </div>
           ) : (
             categories.map((category) => (
               <div key={category} className="space-y-3">
-                <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   {category}
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -319,23 +319,23 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
                             onSelectTool(tool.id);
                             onClose();
                           }}
-                          className="flex items-start gap-3.5 p-3.5 bg-slate-950/60 hover:bg-blue-950/20 border border-slate-800 hover:border-blue-500/50 rounded-xl text-left transition-all group"
+                          className="flex items-start gap-3.5 p-3.5 bg-slate-50/80 dark:bg-slate-950/60 hover:bg-blue-50/70 dark:hover:bg-blue-950/20 border border-slate-200 dark:border-slate-800 hover:border-blue-400 dark:hover:border-blue-500/50 rounded-xl text-left transition-all group"
                         >
-                          <div className="p-2.5 rounded-lg bg-slate-800/80 group-hover:bg-blue-600/20 text-slate-300 group-hover:text-blue-400 transition-colors flex-shrink-0">
+                          <div className="p-2.5 rounded-lg bg-white dark:bg-slate-800/80 border border-slate-200/80 dark:border-transparent group-hover:bg-blue-100 dark:group-hover:bg-blue-600/20 text-slate-600 dark:text-slate-300 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors flex-shrink-0">
                             <Icon size={18} />
                           </div>
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between gap-2 mb-1">
-                              <span className="text-sm font-medium text-white group-hover:text-blue-300 transition-colors truncate">
+                              <span className="text-sm font-medium text-slate-900 dark:text-white group-hover:text-blue-700 dark:group-hover:text-blue-300 transition-colors truncate">
                                 {tool.title}
                               </span>
                               {tool.badge && (
-                                <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono">
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300/70 dark:border-slate-700 font-mono whitespace-nowrap shrink-0">
                                   {tool.badge}
                                 </span>
                               )}
                             </div>
-                            <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                            <p className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2 leading-relaxed">
                               {tool.description}
                             </p>
                           </div>
@@ -349,9 +349,9 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between px-6 py-3 border-t border-slate-800 bg-slate-950/90 text-xs text-slate-400">
+        <div className="flex items-center justify-between px-6 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/90 text-xs text-slate-600 dark:text-slate-400">
           <span>Tüm işlemler %100 yerel ve gizli çalışır (Sıfır Bulut Sızıntısı)</span>
-          <span className="font-mono text-slate-500">10 / 10 Paket Aktif</span>
+          <span className="font-mono text-slate-500 whitespace-nowrap shrink-0">10 / 10 Paket Aktif</span>
         </div>
       </div>
     </div>

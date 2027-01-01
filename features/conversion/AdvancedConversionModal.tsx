@@ -31,6 +31,16 @@ interface AdvancedConversionModalProps {
   onOpenConvertedPdf?: (newPdfBytes: Uint8Array, newFileName: string) => void;
 }
 
+const CONVERSION_TABS: { id: ConversionTabId; label: string; accent: 'indigo' | 'emerald' | 'blue' }[] = [
+  { id: 'pdf-to-docx', label: 'PDF → Word', accent: 'indigo' },
+  { id: 'docx-to-pdf', label: 'Word → PDF', accent: 'indigo' },
+  { id: 'xlsx-to-pdf', label: 'Excel / CSV → PDF', accent: 'emerald' },
+  { id: 'pdf-to-xlsx', label: 'PDF → Excel', accent: 'blue' },
+  { id: 'pdf-to-img', label: 'PDF → Görsel', accent: 'blue' },
+  { id: 'img-to-pdf', label: 'Görsel → PDF', accent: 'blue' },
+  { id: 'pdf-to-pptx', label: 'PDF → Sunum', accent: 'blue' },
+];
+
 export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = ({
   isOpen,
   onClose,
@@ -105,7 +115,6 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
     URL.revokeObjectURL(url);
   };
 
-
   const handlePdfToDocx = async () => {
     if (!effectivePdfBytes) {
       setError('Lütfen dönüştürülecek bir PDF belgesi seçin.');
@@ -132,10 +141,15 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   };
 
   const handleDocxUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setDocxFile(e.target.files[0]);
-      setError(null);
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (/\.doc$/i.test(f.name)) {
+      setDocxFile(null);
+      setError('Eski ikili Word (.doc) formatı doğrudan desteklenmiyor. Lütfen dosyayı .docx olarak kaydedip yeniden deneyin.');
+      return;
     }
+    setDocxFile(f);
+    setError(null);
   };
 
   const handleDocxToPdf = async (openInWorkspace = false) => {
@@ -255,15 +269,20 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
   };
 
   const handleExcelUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setExcelFile(e.target.files[0]);
-      setError(null);
+    const f = e.target.files?.[0];
+    if (!f) return;
+    if (/\.xls$/i.test(f.name)) {
+      setExcelFile(null);
+      setError('Eski ikili Excel (.xls) formatı doğrudan desteklenmiyor. Lütfen dosyayı .xlsx veya .csv olarak kaydedip yeniden deneyin.');
+      return;
     }
+    setExcelFile(f);
+    setError(null);
   };
 
   const handleExcelToPdf = async (openInWorkspace = false) => {
     if (!excelFile) {
-      setError('Lütfen bir Excel (.xlsx, .xls) veya CSV dosyası seçin.');
+      setError('Lütfen bir Excel (.xlsx) veya CSV dosyası seçin.');
       return;
     }
     try {
@@ -314,119 +333,91 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
     }
   };
 
+  const getTabActiveClasses = (accent: 'indigo' | 'emerald' | 'blue') => {
+    if (accent === 'emerald') {
+      return 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-500/40 shadow-sm';
+    }
+    if (accent === 'blue') {
+      return 'bg-blue-50 dark:bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-300 dark:border-blue-500/40 shadow-sm';
+    }
+    return 'bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-500/40 shadow-sm';
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div className="bg-slate-900 border border-slate-700 w-full max-w-2xl rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden text-slate-100 animate-in fade-in zoom-in-95 duration-200">
+    <div
+      className="fixed inset-0 z-[10050] flex items-center justify-center bg-slate-900/50 dark:bg-black/70 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Gelişmiş Belge & Format Dönüştürücü"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 w-full max-w-2xl rounded-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-hidden text-slate-900 dark:text-slate-100 animate-in fade-in zoom-in-95 duration-200"
+      >
         {/* Header */}
-        <div className="p-5 border-b border-slate-800 flex justify-between items-center bg-slate-950/50">
+        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center bg-slate-50/90 dark:bg-slate-950/60 shrink-0">
           <div>
-            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
               <span>Gelişmiş Belge &amp; Format Dönüştürücü</span>
-              <span className="text-[11px] bg-blue-500/20 text-blue-300 font-semibold px-2 py-0.5 rounded-full border border-blue-500/30">
+              <span className="text-[11px] bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 font-semibold px-2 py-0.5 rounded-full border border-blue-200 dark:border-blue-500/30">
                 ECMA-376 &amp; Vektör
               </span>
             </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              İki yönlü dönüşüm: Excel, PowerPoint, Görsel ZIP ve Vektör Tablolar
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              İki yönlü dönüşüm: Word, Excel, PowerPoint, Görsel ZIP ve Vektör Tablolar
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-800 transition-colors"
+            aria-label="Dönüştürücüyü kapat"
+            className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white p-2 rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
           >
             ✕
           </button>
         </div>
 
-                {/* Tab Navigation */}
-        <div className="flex border-b border-slate-800 px-6 pt-3 bg-slate-950/30 gap-1 overflow-x-auto">
-          <button
-            onClick={() => setActiveTab('pdf-to-docx')}
-            className={`pb-3 px-3 text-xs md:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'pdf-to-docx'
-                ? 'border-indigo-500 text-indigo-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            📝 PDF → Word (.docx)
-          </button>
-          <button
-            onClick={() => setActiveTab('docx-to-pdf')}
-            className={`pb-3 px-3 text-xs md:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'docx-to-pdf'
-                ? 'border-indigo-500 text-indigo-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            📄 Word (.docx) → PDF
-          </button>
-          <button
-            onClick={() => setActiveTab('xlsx-to-pdf')}
-            className={`pb-3 px-3 text-xs md:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'xlsx-to-pdf'
-                ? 'border-emerald-500 text-emerald-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            📊 Excel / CSV → PDF
-          </button>
-          <button
-            onClick={() => setActiveTab('pdf-to-xlsx')}
-            className={`pb-3 px-3 text-xs md:text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'pdf-to-xlsx'
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            PDF → Excel (.xlsx)
-          </button>
-          <button
-            onClick={() => setActiveTab('pdf-to-img')}
-            className={`pb-3 px-3 text-xs md:text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'pdf-to-img'
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            PDF → Görsel (ZIP)
-          </button>
-          <button
-            onClick={() => setActiveTab('img-to-pdf')}
-            className={`pb-3 px-3 text-xs md:text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'img-to-pdf'
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            Görseller → PDF
-          </button>
-          <button
-            onClick={() => setActiveTab('pdf-to-pptx')}
-            className={`pb-3 px-3 text-xs md:text-sm font-medium border-b-2 whitespace-nowrap transition-colors ${
-              activeTab === 'pdf-to-pptx'
-                ? 'border-blue-500 text-blue-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            PDF → PowerPoint
-          </button>
+        {/* Wrapped Tab Navigation — zero horizontal scrollbar */}
+        <div className="flex flex-wrap gap-1.5 border-b border-slate-200 dark:border-slate-800 px-5 py-3 bg-slate-50/60 dark:bg-slate-950/30 shrink-0">
+          {CONVERSION_TABS.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setError(null);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap transition-colors ${
+                  isActive
+                    ? getTabActiveClasses(tab.accent)
+                    : 'bg-white dark:bg-slate-800/60 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700/70 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
 
         {/* Tab Content */}
-        <div className="p-6 overflow-y-auto space-y-4 flex-1">
+        <div className="p-6 overflow-y-auto space-y-4 flex-1 min-h-0">
           {error && (
-            <div className="p-3 bg-red-900/30 border border-red-700/50 rounded-lg text-red-300 text-xs">
+            <div className="p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-700/50 rounded-lg text-red-700 dark:text-red-300 text-xs">
               {error}
             </div>
           )}
 
           {!pdfBytes && ['pdf-to-docx', 'pdf-to-xlsx', 'pdf-to-img', 'pdf-to-pptx'].includes(activeTab) && (
-            <div className="p-3.5 bg-slate-950/80 border border-dashed border-indigo-500/60 rounded-xl flex items-center justify-between gap-3">
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-950/80 border border-dashed border-indigo-400 dark:border-indigo-500/60 rounded-xl flex items-center justify-between gap-3">
               <div className="text-xs">
-                <div className="font-semibold text-white">
+                <div className="font-semibold text-slate-900 dark:text-white">
                   {localPdfName ? `Seçili PDF: ${localPdfName}` : 'Dönüştürülecek PDF dosyasını seçin'}
                 </div>
-                <div className="text-slate-400 mt-0.5">
+                <div className="text-slate-500 dark:text-slate-400 mt-0.5">
                   {localPdfName
                     ? `${Math.round((localPdfBytes?.byteLength || 0) / 1024)} KB hazır — aşağıdan dönüştürmeyi başlatabilirsiniz.`
                     : 'Açık çalışma alanı yok; bilgisayarınızdan doğrudan bir PDF seçerek dönüştürebilirsiniz.'}
@@ -444,29 +435,30 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
             </div>
           )}
 
-                    {/* TAB: PDF to DOCX */}
+          {/* TAB: PDF to DOCX */}
           {activeTab === 'pdf-to-docx' && (
             <div className="space-y-4">
-              <div className="p-4 bg-indigo-950/30 border border-indigo-800/40 rounded-xl space-y-2 text-xs text-indigo-300">
-                <p className="font-semibold text-sm text-indigo-200 flex items-center gap-2">
-                  <span>PDF&apos;i Düzenlenebilir Microsoft Word (.docx) Dosyasına Dönüştürün</span>
+              <div className="p-4 bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/40 rounded-xl space-y-2 text-xs">
+                <p className="font-semibold text-sm text-indigo-900 dark:text-indigo-200">
+                  PDF&apos;i Düzenlenebilir Microsoft Word (.docx) Dosyasına Dönüştürün
                 </p>
-                <p className="text-slate-300">
+                <p className="text-slate-700 dark:text-slate-300">
                   Belgedeki tüm sayfaları, başlık hiyerarşisini (H1/H2), paragrafları, madde işaretlerini ve tabloları tarayıp standart OpenXML (.docx) belgesine dönüştürür.
                 </p>
               </div>
 
-              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 text-xs text-slate-400 space-y-2">
-                <p className="text-slate-200 font-medium">💡 Özellikler &amp; Uyumluluk:</p>
-                <ul className="space-y-1 list-disc list-inside text-slate-300">
+              <div className="p-4 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-2">
+                <p className="text-slate-900 dark:text-slate-200 font-medium">Özellikler &amp; Uyumluluk:</p>
+                <ul className="space-y-1 list-disc list-inside text-slate-700 dark:text-slate-300">
                   <li>Başlık, paragraf ve madde imleri otomatik ayrıştırılır.</li>
                   <li>Türkçe karakterler (ç, ğ, ı, ö, ş, ü, İ) eksiksiz korunur.</li>
-                  <li>Sayfa sonları ve çok sütunlu tablolar Word hücrelerine dönüştürülür.</li>
+                  <li>Sayfa sonları ve çok sütunlu tablolar koordinat hizalı Word hücrelerine dönüştürülür.</li>
                   <li>%100 yerel işlenir; belgeniz cihazınızdan dışarı çıkmaz.</li>
                 </ul>
               </div>
 
               <button
+                type="button"
                 disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToDocx}
                 className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all shadow-lg shadow-indigo-600/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
@@ -479,27 +471,27 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {/* TAB: DOCX to PDF */}
           {activeTab === 'docx-to-pdf' && (
             <div className="space-y-4">
-              <div className="p-4 bg-indigo-950/30 border border-indigo-800/40 rounded-xl space-y-2 text-xs text-indigo-300">
-                <p className="font-semibold text-sm text-indigo-200 flex items-center gap-2">
-                  <span>Word (.docx) Belgelerini Vektörel PDF&apos;e Dönüştürün</span>
+              <div className="p-4 bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/40 rounded-xl space-y-2 text-xs">
+                <p className="font-semibold text-sm text-indigo-900 dark:text-indigo-200">
+                  Word (.docx) Belgelerini Vektörel PDF&apos;e Dönüştürün
                 </p>
-                <p className="text-slate-300">
-                  .docx dosyanızı doğrudan tarayıcınızda okuyarak standart kenar boşluklu, A4 boyutlu ve profesyonel vektörel PDF üretir.
+                <p className="text-slate-700 dark:text-slate-300">
+                  .docx dosyanızı doğrudan tarayıcınızda okuyarak standart kenar boşluklu, A4 boyutlu ve kalın/italik stilleri koruyan vektörel PDF üretir.
                 </p>
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mb-1.5">
                   Word Belgesi Seçin (.docx)
                 </label>
                 <input
                   type="file"
                   accept=".docx"
                   onChange={handleDocxUpload}
-                  className="w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer bg-slate-950 border border-slate-700 rounded-xl p-2"
+                  className="w-full text-xs text-slate-600 dark:text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2"
                 />
                 {docxFile && (
-                  <p className="text-xs text-indigo-400 mt-1.5 font-medium">
+                  <p className="text-xs text-indigo-600 dark:text-indigo-400 mt-1.5 font-medium">
                     ✓ Seçildi: {docxFile.name} ({(docxFile.size / 1024).toFixed(1)} KB)
                   </p>
                 )}
@@ -507,6 +499,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
 
               <div className="flex gap-3 pt-2">
                 <button
+                  type="button"
                   disabled={loading || !docxFile}
                   onClick={() => handleDocxToPdf(false)}
                   className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all shadow-lg shadow-indigo-600/20 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
@@ -515,9 +508,10 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 </button>
                 {onOpenConvertedPdf && (
                   <button
+                    type="button"
                     disabled={loading || !docxFile}
                     onClick={() => handleDocxToPdf(true)}
-                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition-all border border-slate-700 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-xs transition-all border border-slate-300 dark:border-slate-700 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     Atölyede Aç &amp; Düzenle
                   </button>
@@ -529,41 +523,41 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {/* TAB: Excel / CSV to PDF */}
           {activeTab === 'xlsx-to-pdf' && (
             <div className="space-y-4">
-              <div className="p-4 bg-emerald-950/30 border border-emerald-800/40 rounded-xl space-y-2 text-xs text-emerald-300">
-                <p className="font-semibold text-sm text-emerald-200 flex items-center gap-2">
-                  <span>Excel ve CSV Tablolarını Kusursuz PDF&apos;e Dönüştürün</span>
+              <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/40 rounded-xl space-y-2 text-xs">
+                <p className="font-semibold text-sm text-emerald-900 dark:text-emerald-200">
+                  Excel ve CSV Tablolarını Kusursuz PDF&apos;e Dönüştürün
                 </p>
-                <p className="text-slate-300">
-                  .xlsx, .xls ve .csv elektronik tablolarınızı okuyarak otomatik sütun genişlikleri, sayfa numaraları, zebra satırları ve tekrarlanan başlıklarla sayfalanmış A4 PDF üretir.
+                <p className="text-slate-700 dark:text-slate-300">
+                  .xlsx ve .csv elektronik tablolarınızı okuyarak otomatik sütun genişlikleri, sayfa numaraları, zebra satırları ve tekrarlanan başlıklarla sayfalanmış A4 PDF üretir.
                 </p>
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1.5">
-                  Excel veya CSV Dosyası Seçin (.xlsx, .xls, .csv)
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mb-1.5">
+                  Excel veya CSV Dosyası Seçin (.xlsx, .csv)
                 </label>
                 <input
                   type="file"
-                  accept=".xlsx,.xls,.csv,.tsv"
+                  accept=".xlsx,.csv,.tsv"
                   onChange={handleExcelUpload}
-                  className="w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-600 file:text-white hover:file:bg-emerald-500 cursor-pointer bg-slate-950 border border-slate-700 rounded-xl p-2"
+                  className="w-full text-xs text-slate-600 dark:text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-emerald-600 file:text-white hover:file:bg-emerald-500 cursor-pointer bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2"
                 />
                 {excelFile && (
-                  <p className="text-xs text-emerald-400 mt-1.5 font-medium">
+                  <p className="text-xs text-emerald-600 dark:text-emerald-400 mt-1.5 font-medium">
                     ✓ Seçildi: {excelFile.name} ({(excelFile.size / 1024).toFixed(1)} KB)
                   </p>
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Sayfa Yönü (Oryantasyon)
                   </label>
                   <select
                     value={excelOrientation}
                     onChange={(e: any) => setExcelOrientation(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
                     <option value="auto">Otomatik (Genişliğe Göre)</option>
                     <option value="landscape">Yatay / Landscape (Geniş Tablolar İçin)</option>
@@ -572,13 +566,13 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 </div>
 
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Tablo Teması &amp; Başlık
                   </label>
                   <select
                     value={excelTheme}
                     onChange={(e: any) => setExcelTheme(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-emerald-500"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
                     <option value="slate">Modern Slate (Koyu Başlık &amp; Zebra)</option>
                     <option value="corporate">Kurumsal Lacivert (Resmi Rapor)</option>
@@ -587,13 +581,13 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 pt-1 text-xs text-slate-300">
+              <div className="flex items-center gap-2 pt-1 text-xs text-slate-700 dark:text-slate-300">
                 <input
                   type="checkbox"
                   id="excelRowNums"
                   checked={excelShowRowNumbers}
                   onChange={(e) => setExcelShowRowNumbers(e.target.checked)}
-                  className="rounded accent-emerald-500 cursor-pointer"
+                  className="rounded accent-emerald-600 cursor-pointer"
                 />
                 <label htmlFor="excelRowNums" className="cursor-pointer">
                   Satır numaralarını göster (# 1, 2, 3...)
@@ -602,6 +596,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
 
               <div className="flex gap-3 pt-2">
                 <button
+                  type="button"
                   disabled={loading || !excelFile}
                   onClick={() => handleExcelToPdf(false)}
                   className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition-all shadow-lg shadow-emerald-600/20 disabled:opacity-50 flex items-center justify-center gap-2"
@@ -611,9 +606,10 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
 
                 {onOpenConvertedPdf && (
                   <button
+                    type="button"
                     disabled={loading || !excelFile}
                     onClick={() => handleExcelToPdf(true)}
-                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs border border-slate-700 transition-all disabled:opacity-50 flex items-center justify-center gap-2"
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-xs border border-slate-300 dark:border-slate-700 transition-all disabled:opacity-50 flex items-center justify-center gap-2"
                   >
                     Atölyede Aç &amp; İmzala
                   </button>
@@ -625,28 +621,28 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {/* TAB: PDF to Images */}
           {activeTab === 'pdf-to-img' && (
             <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Görüntü Formatı
                   </label>
                   <select
                     value={imgFormat}
                     onChange={(e: any) => setImgFormat(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-blue-500"
                   >
                     <option value="png">PNG (Kayıpsız &amp; Şeffaf)</option>
                     <option value="jpeg">JPG (Kompakt Dosya Boyutu)</option>
                   </select>
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Çözünürlük (DPI)
                   </label>
                   <select
                     value={imgDpi}
                     onChange={(e: any) => setImgDpi(Number(e.target.value))}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-blue-500"
                   >
                     <option value={72}>72 DPI (Hızlı &amp; Küçük)</option>
                     <option value={150}>150 DPI (Standart Kalite)</option>
@@ -654,10 +650,11 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                   </select>
                 </div>
               </div>
-              <p className="text-xs text-slate-400 bg-slate-950/60 p-3 rounded-lg border border-slate-800">
+              <p className="text-xs text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-950/60 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
                 Tüm sayfalar bağımsız yüksek çözünürlüklü görsel dosyalarına dönüştürülerek tek bir .zip arşivi olarak indirilir.
               </p>
               <button
+                type="button"
                 disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToImg}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
@@ -671,7 +668,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {activeTab === 'img-to-pdf' && (
             <div className="space-y-4">
               <div>
-                <label className="text-xs font-medium text-slate-300 block mb-1">
+                <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                   Görselleri Seçin (Birden Fazla Seçilebilir)
                 </label>
                 <input
@@ -679,17 +676,17 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                   multiple
                   accept="image/png,image/jpeg,image/webp"
                   onChange={handleImageUpload}
-                  className="w-full text-xs text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-600 file:text-white hover:file:bg-blue-500 cursor-pointer bg-slate-950 border border-slate-700 rounded-xl p-2"
+                  className="w-full text-xs text-slate-600 dark:text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-600 file:text-white hover:file:bg-blue-500 cursor-pointer bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2"
                 />
               </div>
 
               {selectedImages.length > 0 && (
-                <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 max-h-32 overflow-y-auto space-y-1">
-                  <div className="text-xs font-semibold text-slate-300 mb-1">
+                <div className="bg-slate-50 dark:bg-slate-950 p-3 rounded-xl border border-slate-200 dark:border-slate-800 max-h-32 overflow-y-auto space-y-1">
+                  <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Seçilen Görseller ({selectedImages.length}):
                   </div>
                   {selectedImages.map((img, i) => (
-                    <div key={i} className="text-xs text-slate-400 flex justify-between">
+                    <div key={i} className="text-xs text-slate-600 dark:text-slate-400 flex justify-between">
                       <span>{i + 1}. {img.name}</span>
                       <span className="uppercase text-[10px] text-slate-500">{img.type}</span>
                     </div>
@@ -697,15 +694,15 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                 </div>
               )}
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Sayfa Boyutu
                   </label>
                   <select
                     value={imgPdfSize}
                     onChange={(e: any) => setImgPdfSize(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200"
                   >
                     <option value="A4">Standart A4</option>
                     <option value="Letter">Letter</option>
@@ -713,13 +710,13 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                   </select>
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Yönlendirme
                   </label>
                   <select
                     value={imgPdfOrientation}
                     onChange={(e: any) => setImgPdfOrientation(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200"
+                    className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200"
                   >
                     <option value="auto">Otomatik</option>
                     <option value="portrait">Dikey (Portrait)</option>
@@ -727,7 +724,7 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                   </select>
                 </div>
                 <div>
-                  <label className="text-xs font-medium text-slate-300 block mb-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                     Kenar Boşluğu ({imgPdfMargin}pt)
                   </label>
                   <input
@@ -736,12 +733,13 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
                     max="50"
                     value={imgPdfMargin}
                     onChange={(e) => setImgPdfMargin(Number(e.target.value))}
-                    className="w-full accent-blue-500 mt-2"
+                    className="w-full accent-blue-600 mt-2"
                   />
                 </div>
               </div>
 
               <button
+                type="button"
                 disabled={loading || selectedImages.length === 0}
                 onClick={handleImgToPdf}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
@@ -755,22 +753,24 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {activeTab === 'pdf-to-xlsx' && (
             <div className="space-y-4">
               <div>
-                <label className="text-xs font-medium text-slate-300 block mb-1">
+                <label className="text-xs font-medium text-slate-700 dark:text-slate-300 block mb-1">
                   Excel Çalışma Sayfası Adı
                 </label>
                 <input
                   type="text"
                   value={sheetName}
                   onChange={(e) => setSheetName(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                  maxLength={31}
+                  className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg p-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-blue-500"
                   placeholder="Veriler"
                 />
               </div>
-              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 text-xs text-slate-400 space-y-1.5">
-                <p>📊 <strong className="text-slate-300">Akıllı Hücre Ayrıştırma:</strong> Belgedeki satırlar ve koordinat hizalamaları taranarak standart ECMA-376 OpenXML (.xlsx) tablosuna dönüştürülür.</p>
-                <p>💡 Sayfa sonları otomatik olarak [Sayfa X] ayırıcıları ile Excel satırlarına yansıtılır.</p>
+              <div className="p-4 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+                <p><strong className="text-slate-900 dark:text-slate-200">Akıllı Hücre Ayrıştırma:</strong> Belgedeki satırlar ve X koordinat sütun hizalamaları taranarak standart ECMA-376 OpenXML (.xlsx) tablosuna dönüştürülür.</p>
+                <p>Başında sıfır olan telefon/kod alanları metin olarak korunur; sayfa sonları otomatik ayrılır.</p>
               </div>
               <button
+                type="button"
                 disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToExcel}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"
@@ -783,11 +783,12 @@ export const AdvancedConversionModal: React.FC<AdvancedConversionModalProps> = (
           {/* TAB: PDF to PPTX */}
           {activeTab === 'pdf-to-pptx' && (
             <div className="space-y-4">
-              <div className="p-4 bg-slate-950/60 rounded-xl border border-slate-800 text-xs text-slate-400 space-y-1.5">
-                <p>📽️ <strong className="text-slate-300">ECMA-376 PowerPoint (.pptx):</strong> Her bir PDF sayfası ayrı bir 16:9 geniş ekran slayta yerleştirilir.</p>
-                <p>🎨 Başlık ve gövde metinleri düzenlenebilir OpenXML şekilleri olarak aktarılır.</p>
+              <div className="p-4 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-1.5">
+                <p><strong className="text-slate-900 dark:text-slate-200">ECMA-376 PowerPoint (.pptx):</strong> Her bir PDF sayfası 16:9 geniş ekran slaytlara yerleştirilir; uzun sayfalar kesilmeden devam slaytlarına bölünür.</p>
+                <p>Başlık ve gövde metinleri düzenlenebilir OpenXML şekilleri olarak aktarılır.</p>
               </div>
               <button
+                type="button"
                 disabled={loading || !effectivePdfBytes}
                 onClick={handlePdfToPptx}
                 className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs transition-all shadow-lg shadow-blue-600/20 disabled:opacity-50"

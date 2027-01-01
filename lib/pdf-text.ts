@@ -514,23 +514,24 @@ export async function applyPdfTextReplacements(
                 removed = Boolean(m.EPDFText_RedactInQuads(page, quadPtr, 1, true, false));
               }
 
-              // Stage 2: Slight tolerance expansion (±1.5pt) for tight/clipped glyph quads + Rect API fallback
+              // Stage 2: Slight tolerance expansion (±0.75pt horizontal / ±1.0pt vertical) so clipped glyphs
+              // are caught without eating adjacent punctuation (like colons) outside the target box
               if (!removed) {
                 const expandedQuad = [
-                  qMinX - 1.5, qMaxY + 1.5,
-                  qMaxX + 1.5, qMaxY + 1.5,
-                  qMinX - 1.5, qMinY - 1.5,
-                  qMaxX + 1.5, qMinY - 1.5
+                  qMinX - 0.75, qMaxY + 1.0,
+                  qMaxX + 0.75, qMaxY + 1.0,
+                  qMinX - 0.75, qMinY - 1.0,
+                  qMaxX + 0.75, qMinY - 1.0
                 ];
                 expandedQuad.forEach((value, j) => heap.setValue(quadPtr + j * 4, value, "float"));
                 removed = Boolean(m.EPDFText_RedactInQuads(page, quadPtr, 1, true, false));
               }
               if (!removed && (m as any).EPDFText_RedactInRect) {
                 // FS_RECTF layout in PDFium: left, top, right, bottom
-                heap.setValue(rectPtr, qMinX - 1.5, "float");
-                heap.setValue(rectPtr + 4, qMaxY + 1.5, "float");
-                heap.setValue(rectPtr + 8, qMaxX + 1.5, "float");
-                heap.setValue(rectPtr + 12, qMinY - 1.5, "float");
+                heap.setValue(rectPtr, qMinX - 0.75, "float");
+                heap.setValue(rectPtr + 4, qMaxY + 1.0, "float");
+                heap.setValue(rectPtr + 8, qMaxX + 0.75, "float");
+                heap.setValue(rectPtr + 12, qMinY - 1.0, "float");
                 removed = Boolean((m as any).EPDFText_RedactInRect(page, rectPtr, true, false));
               }
 
@@ -1370,6 +1371,40 @@ export type RemovePdfImagesResult = Uint8Array & {
  * Matches strictly using pixel dimensions, matrix, CropBox/MediaBox bounds, and sequence order.
  * Strictly guarantees that duplicate XObject placements on the same or other pages are not wiped out.
  */
+function multiplyPdfMatrices(m1: number[], m2: number[]): number[] {
+  return [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+}
+
+function transformPdfBounds(
+  b: { left: number; bottom: number; right: number; top: number },
+  mat: number[] | null
+): { left: number; bottom: number; right: number; top: number } {
+  if (!mat || mat.length !== 6) return b;
+  const corners = [
+    [b.left, b.bottom],
+    [b.right, b.bottom],
+    [b.left, b.top],
+    [b.right, b.top],
+  ];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const [x, y] of corners) {
+    const tx = mat[0] * x + mat[2] * y + mat[4];
+    const ty = mat[1] * x + mat[3] * y + mat[5];
+    if (tx < minX) minX = tx;
+    if (tx > maxX) maxX = tx;
+    if (ty < minY) minY = ty;
+    if (ty > maxY) maxY = ty;
+  }
+  return { left: minX, bottom: minY, right: maxX, top: maxY };
+}
+
 export async function removePdfImages(
   bytes: Uint8Array,
   removals: ImageRemoval[]
@@ -1432,15 +1467,18 @@ export async function removePdfImages(
           if (type === 3) {
             // FPDF_PAGEOBJ_IMAGE
             m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-            const left = heap.getValue(boundsPtr, "float");
-            const bottom = heap.getValue(boundsPtr + 4, "float");
-            const right = heap.getValue(boundsPtr + 8, "float");
-            const top = heap.getValue(boundsPtr + 12, "float");
+            const rawBounds = {
+              left: heap.getValue(boundsPtr, "float"),
+              bottom: heap.getValue(boundsPtr + 4, "float"),
+              right: heap.getValue(boundsPtr + 8, "float"),
+              top: heap.getValue(boundsPtr + 12, "float"),
+            };
+            const transformedBounds = transformPdfBounds(rawBounds, parentMatrix);
 
             let matrix: number[] | null = null;
             if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
               const rawMat = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
-              matrix = parentMatrix ? multiplyMatrix(parentMatrix, rawMat) : rawMat;
+              matrix = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
             }
 
             let pW = 0;
@@ -1453,7 +1491,7 @@ export async function removePdfImages(
             candidates.push({
               obj,
               parentForm,
-              bounds: { left, bottom, right, top },
+              bounds: transformedBounds,
               matrix,
               pixelWidth: pW,
               pixelHeight: pH,
@@ -1593,15 +1631,15 @@ export async function removePdfImages(
           }
 
           if (bestCand && bestScore >= 120) {
-            removedObjs.add(bestCand.obj);
-            totalRemovedCount++;
-            if (bestCand.parentForm && m.FPDFFormObj_RemoveObject) {
-              m.FPDFFormObj_RemoveObject(bestCand.parentForm, bestCand.obj);
-            } else {
-              m.FPDFPage_RemoveObject(page, bestCand.obj);
+            const removedOk = bestCand.parentForm && m.FPDFFormObj_RemoveObject
+              ? Boolean(m.FPDFFormObj_RemoveObject(bestCand.parentForm, bestCand.obj))
+              : Boolean(m.FPDFPage_RemoveObject(page, bestCand.obj));
+            if (removedOk) {
+              removedObjs.add(bestCand.obj);
+              totalRemovedCount++;
+              m.FPDFPageObj_Destroy(bestCand.obj);
+              pageHasChanges = true;
             }
-            m.FPDFPageObj_Destroy(bestCand.obj);
-            pageHasChanges = true;
           }
         }
 
@@ -1678,7 +1716,7 @@ export async function canRemovePdfImage(bytes: Uint8Array, removal: ImageRemoval
       const candidates: Cand[] = [];
       let seq = 0;
 
-      const scan = (obj: number) => {
+      const scan = (obj: number, parentMatrix: number[] | null) => {
         if (!obj) return;
         const type = m.FPDFPageObj_GetType(obj);
         if (type === 3) {
@@ -1689,35 +1727,44 @@ export async function canRemovePdfImage(bytes: Uint8Array, removal: ImageRemoval
             pH = heap.getValue(hPtr, "i32");
           }
           m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-          const left = heap.getValue(boundsPtr, "float");
-          const bottom = heap.getValue(boundsPtr + 4, "float");
-          const right = heap.getValue(boundsPtr + 8, "float");
-          const top = heap.getValue(boundsPtr + 12, "float");
+          const rawBounds = {
+            left: heap.getValue(boundsPtr, "float"),
+            bottom: heap.getValue(boundsPtr + 4, "float"),
+            right: heap.getValue(boundsPtr + 8, "float"),
+            top: heap.getValue(boundsPtr + 12, "float"),
+          };
+          const bounds = transformPdfBounds(rawBounds, parentMatrix);
 
           let matrix: number[] | null = null;
           if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
-            matrix = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            const rawMat = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            matrix = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
           }
 
           candidates.push({
             obj,
-            bounds: { left, bottom, right, top },
+            bounds,
             matrix,
             pixelWidth: pW,
             pixelHeight: pH,
             index: seq++
           });
         } else if (type === 5 && m.FPDFFormObj_CountObjects) {
+          let formMat = parentMatrix;
+          if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
+            const rawMat = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            formMat = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
+          }
           const count = m.FPDFFormObj_CountObjects(obj);
           for (let j = 0; j < count; j++) {
-            scan(m.FPDFFormObj_GetObject(obj, j));
+            scan(m.FPDFFormObj_GetObject(obj, j), formMat);
           }
         }
       };
 
       const count = m.FPDFPage_CountObjects(page);
       for (let i = 0; i < count; i++) {
-        scan(m.FPDFPage_GetObject(page, i));
+        scan(m.FPDFPage_GetObject(page, i), null);
       }
       m.FPDF_ClosePage(page);
 
@@ -1895,19 +1942,22 @@ export async function extractPdfImageBitmap(
       const candidates: Cand[] = [];
       let seq = 0;
 
-      const scan = (obj: number) => {
+      const scan = (obj: number, parentMatrix: number[] | null) => {
         if (!obj) return;
         const type = m.FPDFPageObj_GetType(obj);
         if (type === 3) {
           m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-          const left = heap.getValue(boundsPtr, "float");
-          const bottom = heap.getValue(boundsPtr + 4, "float");
-          const right = heap.getValue(boundsPtr + 8, "float");
-          const top = heap.getValue(boundsPtr + 12, "float");
+          const rawBounds = {
+            left: heap.getValue(boundsPtr, "float"),
+            bottom: heap.getValue(boundsPtr + 4, "float"),
+            right: heap.getValue(boundsPtr + 8, "float"),
+            top: heap.getValue(boundsPtr + 12, "float"),
+          };
+          const bounds = transformPdfBounds(rawBounds, parentMatrix);
 
           let matrix: number[] | null = null;
           if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
-            matrix = [
+            const rawMat = [
               heap.getValue(matrixPtr, "float"),
               heap.getValue(matrixPtr + 4, "float"),
               heap.getValue(matrixPtr + 8, "float"),
@@ -1915,25 +1965,38 @@ export async function extractPdfImageBitmap(
               heap.getValue(matrixPtr + 16, "float"),
               heap.getValue(matrixPtr + 20, "float")
             ];
+            matrix = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
           }
 
           candidates.push({
             obj,
-            bounds: { left, bottom, right, top },
+            bounds,
             matrix,
             index: seq++
           });
         } else if (type === 5 && m.FPDFFormObj_CountObjects) {
+          let formMat = parentMatrix;
+          if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
+            const rawMat = [
+              heap.getValue(matrixPtr, "float"),
+              heap.getValue(matrixPtr + 4, "float"),
+              heap.getValue(matrixPtr + 8, "float"),
+              heap.getValue(matrixPtr + 12, "float"),
+              heap.getValue(matrixPtr + 16, "float"),
+              heap.getValue(matrixPtr + 20, "float")
+            ];
+            formMat = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
+          }
           const count = m.FPDFFormObj_CountObjects(obj);
           for (let j = 0; j < count; j++) {
-            scan(m.FPDFFormObj_GetObject(obj, j));
+            scan(m.FPDFFormObj_GetObject(obj, j), formMat);
           }
         }
       };
 
       const count = m.FPDFPage_CountObjects(page);
       for (let i = 0; i < count; i++) {
-        scan(m.FPDFPage_GetObject(page, i));
+        scan(m.FPDFPage_GetObject(page, i), null);
       }
 
       let targetCand: Cand | null = null;
@@ -2101,7 +2164,7 @@ export async function updatePdfImageBitmap(
       const candidates: Cand[] = [];
       let seq = 0;
 
-      const scan = (obj: number) => {
+      const scan = (obj: number, parentMatrix: number[] | null) => {
         if (!obj) return;
         const type = m.FPDFPageObj_GetType(obj);
         if (type === 3) { // Image
@@ -2112,35 +2175,44 @@ export async function updatePdfImageBitmap(
             pH = heap.getValue(hPtr, "i32");
           }
           m.FPDFPageObj_GetBounds(obj, boundsPtr, boundsPtr + 4, boundsPtr + 8, boundsPtr + 12);
-          const left = heap.getValue(boundsPtr, "float");
-          const bottom = heap.getValue(boundsPtr + 4, "float");
-          const right = heap.getValue(boundsPtr + 8, "float");
-          const top = heap.getValue(boundsPtr + 12, "float");
+          const rawBounds = {
+            left: heap.getValue(boundsPtr, "float"),
+            bottom: heap.getValue(boundsPtr + 4, "float"),
+            right: heap.getValue(boundsPtr + 8, "float"),
+            top: heap.getValue(boundsPtr + 12, "float"),
+          };
+          const bounds = transformPdfBounds(rawBounds, parentMatrix);
 
           let matrix: number[] | null = null;
           if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
-            matrix = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            const rawMat = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            matrix = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
           }
 
           candidates.push({
             obj,
-            bounds: { left, bottom, right, top },
+            bounds,
             matrix,
             pixelWidth: pW,
             pixelHeight: pH,
             index: seq++,
           });
         } else if (type === 5 && m.FPDFFormObj_CountObjects) {
+          let formMat = parentMatrix;
+          if (m.FPDFPageObj_GetMatrix && m.FPDFPageObj_GetMatrix(obj, matrixPtr)) {
+            const rawMat = Array.from(new Float32Array(heap.HEAPU8.buffer, matrixPtr, 6));
+            formMat = parentMatrix ? multiplyPdfMatrices(parentMatrix, rawMat) : rawMat;
+          }
           const count = m.FPDFFormObj_CountObjects(obj);
           for (let j = 0; j < count; j++) {
-            scan(m.FPDFFormObj_GetObject(obj, j));
+            scan(m.FPDFFormObj_GetObject(obj, j), formMat);
           }
         }
       };
 
       const count = m.FPDFPage_CountObjects(page);
       for (let i = 0; i < count; i++) {
-        scan(m.FPDFPage_GetObject(page, i));
+        scan(m.FPDFPage_GetObject(page, i), null);
       }
 
       if (candidates.length === 0) {

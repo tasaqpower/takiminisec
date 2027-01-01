@@ -44,7 +44,7 @@ import { ToolHubModal, type ProfessionalToolId } from "@/features/hub/ToolHubMod
 import { DocumentScannerModal } from "@/features/scanner/DocumentScannerModal";
 import { PdfCompareModal } from "@/features/compare/PdfCompareModal";
 import { BatchProcessingModal } from "@/features/batch/BatchProcessingModal";
-import { ThemeToggle } from "@/components/ThemeToggle";
+import { ThemeToggle, useTheme } from "@/components/ThemeToggle";
 import { FormaAiCopilot } from "@/features/ai-copilot/FormaAiCopilot";
 import { ModeSelectionScreen } from "@/features/video-editor/components/ModeSelectionScreen";
 import { VideoEditorWorkspace } from "@/features/video-editor/components/VideoEditorWorkspace";
@@ -80,6 +80,7 @@ export const specializedTools = [
 export const allTools = [...essentialTools, ...conversionTools, ...specializedTools];
 
 export default function Home() {
+  const { isDark } = useTheme();
   const [activeMode, setActiveMode] = useState<"selection" | "document" | "video">("selection");
   const input = useRef<HTMLInputElement>(null);
   const [category, setCategory] = useState("essential"), [intent, setIntent] = useState("edit"), [dragging, setDragging] = useState(false), [help, setHelp] = useState(false), [loading, setLoading] = useState(false);
@@ -220,6 +221,34 @@ export default function Home() {
   }
 
   function pick(action: string) {
+    // When a PDF document is already open in Workspace, route sidebar/hub tools to the
+    // live workspace bytes instead of opening a standalone modal with pdfBytes={null}!
+    if (workspace) {
+      if (action === "enhancer") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "enhancer" } }));
+        return;
+      }
+      if (action === "convert" || action === "conversion") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "conversion", tab: "pdf-to-docx" } }));
+        return;
+      }
+      if (action === "pdf-to-img") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "conversion", tab: "pdf-to-img" } }));
+        return;
+      }
+      if (action === "img-to-pdf") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "conversion", tab: "img-to-pdf" } }));
+        return;
+      }
+      if (action === "pdf-to-excel") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "conversion", tab: "pdf-to-xlsx" } }));
+        return;
+      }
+      if (action === "compare") {
+        window.dispatchEvent(new CustomEvent("forma:open-workspace-tool", { detail: { tool: "compare" } }));
+        return;
+      }
+    }
     if (action === "enhancer") {
       void showEnhancer();
       return;
@@ -431,7 +460,6 @@ export default function Home() {
           </div>
         </SidebarContent>
         <SidebarFooter className="sidebar-footer">
-          <ThemeToggle showLabel className="w-full justify-start mb-2" />
           <button onClick={() => setHelp(true)}>
             <BookOpen size={17} /> Kısa kullanım rehberi <ArrowUpRight size={15} />
           </button>
@@ -595,14 +623,16 @@ export default function Home() {
               <div className="section-heading">
                 <div>
                   <h2>
-                    {category === "conversions" ? "Dönüşümler" : "Önemli Araçlar"}
+                    {category === "conversions" ? "Dönüşümler" : category === "specialized" ? "Uzman Araçlar" : "Önemli Araçlar"}
                     <span>
-                      {category === "conversions" ? conversionTools.length : essentialTools.length}
+                      {category === "conversions" ? conversionTools.length : category === "specialized" ? specializedTools.length : essentialTools.length}
                     </span>
                   </h2>
                   <p>
                     {category === "conversions"
                       ? "Word, Excel, Görsel ve PDF arasında yüksek kaliteli çift yönlü dönüşümler."
+                      : category === "specialized"
+                      ? "Kaşe, KVKK sansür, filigran kaldırma, OCR, belge tarama ve karşılaştırma."
                       : "Günlük işlerinde en çok ihtiyaç duyduğun kritik belge araçları."}
                   </p>
                 </div>
@@ -611,18 +641,19 @@ export default function Home() {
                     <TabsList className="category-tabs">
                       <TabsTrigger value="essential">Önemli Araçlar</TabsTrigger>
                       <TabsTrigger value="conversions">Dönüşümler</TabsTrigger>
+                      <TabsTrigger value="specialized">Uzman Araçlar</TabsTrigger>
                     </TabsList>
                   </Tabs>
                 </div>
               </div>
               <div className="tool-grid">
-                {(category === "conversions" ? conversionTools : essentialTools)
+                {(category === "conversions" ? conversionTools : category === "specialized" ? specializedTools : essentialTools)
                   .map(t => (
                     <button className="tool-card" key={t.id} onClick={() => pick(t.id)}>
                       <div className="tool-card-top">
                         <span className={`tool-icon ${t.color}`}><t.icon size={23} /></span>
                         <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                          {"isNew" in t && t.isNew && (
+                          {"isNew" in t && Boolean((t as { isNew?: boolean }).isNew) && (
                             <span style={{ fontSize: "10px", fontWeight: 700, background: "#ede9fe", color: "#6d28d9", padding: "2px 6px", borderRadius: "6px" }}>
                               Yeni
                             </span>
@@ -775,7 +806,7 @@ export default function Home() {
         />
       )}
 
-      <Toaster position="bottom-right" richColors closeButton duration={1000} />
+      <Toaster theme={isDark ? "dark" : "light"} position="bottom-right" richColors closeButton duration={1000} />
     </SidebarProvider>
   );
 }

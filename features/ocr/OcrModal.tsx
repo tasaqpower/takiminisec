@@ -9,8 +9,6 @@ import {
   Download,
   Loader2,
   CheckCircle2,
-  Sliders,
-  X,
   FileCode,
   MousePointer2
 } from "lucide-react";
@@ -23,8 +21,153 @@ import {
   exportTxtFromOcr,
   type OcrPageResult
 } from "./ocrEngine";
-import { applyImageFilters, type FilterOptions } from "./imageFilters";
 import { download } from "@/lib/documents";
+
+const DEFAULT_OCR_CONTRAST = 1.4;
+
+function buildEditedOcrResults(
+  baseResults: OcrPageResult[],
+  editedText: string
+): { results: OcrPageResult[]; structureDiverged: boolean } {
+  const originalCombined = baseResults.map((r) => r.fullText).join("\n\n");
+  if (editedText === originalCombined) {
+    return { results: baseResults, structureDiverged: false };
+  }
+
+  let structureDiverged = false;
+  const pageChunks = baseResults.length === 1 ? [editedText] : editedText.split(/\n\n+/);
+  const perPageChunksMatch = pageChunks.length === baseResults.length;
+  if (!perPageChunksMatch) {
+    structureDiverged = true;
+  }
+
+  const redistributeWords = (
+    text: string,
+    bbox: { x: number; y: number; width: number; height: number }
+  ) => {
+    const tokens = text.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return [];
+    const totalChars =
+      tokens.reduce((sum, t) => sum + t.length, 0) + Math.max(0, tokens.length - 1);
+    let cursor = 0;
+    return tokens.map((tok) => {
+      const startFrac = cursor / Math.max(1, totalChars);
+      const widthFrac = tok.length / Math.max(1, totalChars);
+      cursor += tok.length + 1;
+      return {
+        text: tok,
+        bbox: {
+          x: Math.round(bbox.x + startFrac * Math.max(1, bbox.width)),
+          y: bbox.y,
+          width: Math.max(1, Math.round(widthFrac * Math.max(1, bbox.width))),
+          height: Math.max(1, bbox.height)
+        },
+        confidence: 100
+      };
+    });
+  };
+
+  const cloned = baseResults.map((page, pIdx) => {
+    const chunk = perPageChunksMatch ? (pageChunks[pIdx] ?? "") : pIdx === 0 ? editedText : "";
+    const editedLines = chunk.split(/\r?\n/);
+
+    if (editedLines.length === page.lines.length) {
+      const updatedLines = page.lines.map((line, lIdx) => {
+        const nextText = editedLines[lIdx];
+        if (nextText === line.text) return line;
+        const nextTokens = nextText.trim().split(/\s+/).filter(Boolean);
+        const updatedWords =
+          nextTokens.length === line.words.length
+            ? line.words.map((w, wi) => ({ ...w, text: nextTokens[wi] }))
+            : redistributeWords(nextText, line.bbox);
+        return {
+          ...line,
+          text: nextText,
+          words: updatedWords,
+          segments: undefined,
+          style: line.style ? { ...line.style, cropDataUrl: "" } : undefined
+        };
+      });
+      return {
+        ...page,
+        lines: updatedLines,
+        fullText: chunk
+      };
+    }
+
+    structureDiverged = true;
+    if (!perPageChunksMatch && pIdx > 0) {
+      return {
+        ...page,
+        lines: [],
+        fullText: ""
+      };
+    }
+
+    const nonEmptyLines = editedLines.filter((l) => l.length > 0);
+    const baseX = page.lines[0]?.bbox.x ?? 20;
+    const baseY = page.lines[0]?.bbox.y ?? 20;
+    const lineH = page.lines[0]?.bbox.height ?? 14;
+    const lineW = Math.max(100, page.width - baseX * 2);
+    const stepY =
+      page.lines.length > 1
+        ? Math.max(
+            lineH * 1.2,
+            (page.lines[page.lines.length - 1].bbox.y - baseY) / Math.max(1, page.lines.length - 1)
+          )
+        : lineH * 1.5;
+
+    const updatedLines = nonEmptyLines.map((txt, idx) => {
+      const origLine = page.lines[idx];
+      const bbox = origLine
+        ? { ...origLine.bbox }
+        : { x: baseX, y: Math.round(baseY + idx * stepY), width: lineW, height: lineH };
+      return {
+        text: txt,
+        bbox,
+        words: redistributeWords(txt, bbox),
+        confidence: origLine?.confidence ?? 100,
+        style: origLine?.style ? { ...origLine.style, cropDataUrl: "" } : undefined
+      };
+    });
+
+    return {
+      ...page,
+      lines: updatedLines,
+      fullText: chunk
+    };
+  });
+
+  return { results: cloned, structureDiverged };
+}
+
+function drawWrappedCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  lineHeight: number
+): number {
+  const words = text.split(" ");
+  let line = "";
+  let curY = y;
+  for (let i = 0; i < words.length; i++) {
+    const testLine = line ? `${line} ${words[i]}` : words[i];
+    if (ctx.measureText(testLine).width > maxWidth && line) {
+      ctx.fillText(line, x, curY, maxWidth);
+      line = words[i];
+      curY += lineHeight;
+    } else {
+      line = testLine;
+    }
+  }
+  if (line) {
+    ctx.fillText(line, x, curY, maxWidth);
+    curY += lineHeight;
+  }
+  return curY;
+}
 
 interface OcrModalProps {
   open: boolean;
@@ -49,12 +192,17 @@ export function OcrModal({
 }: OcrModalProps) {
   const [mode, setMode] = useState<"current" | "all">("current");
   const [cleaningEnabled, setCleaningEnabled] = useState(true);
-  const [contrast, setContrast] = useState(1.4);
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusMsg, setStatusMsg] = useState("");
   const [results, setResults] = useState<OcrPageResult[] | null>(null);
   const [editableText, setEditableText] = useState("");
+  const [previewCanvas, setPreviewCanvas] = useState<HTMLCanvasElement | null>(null);
+
+  const editedMeta = React.useMemo(() => {
+    if (!results) return null;
+    return buildEditedOcrResults(results, editableText);
+  }, [results, editableText]);
 
   const lowConfidenceWords = React.useMemo(() => {
     if (!results) return [];
@@ -71,35 +219,67 @@ export function OcrModal({
     return list;
   }, [results]);
 
-  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cancelRequested = useRef(false);
 
-  // Update preview when filters change
+  // Update preview once Radix DialogPortal mounts the canvas node
   useEffect(() => {
-    if (!open || !previewCanvasRef.current) return;
-    const canvas = previewCanvasRef.current;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!open || !previewCanvas) return;
+    const rafId = requestAnimationFrame(() => {
+      const ctx = previewCanvas.getContext("2d");
+      if (!ctx) return;
 
-    ctx.fillStyle = "#f8fafc";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const w = previewCanvas.width;
+      const h = previewCanvas.height;
+      const pad = 10;
+      const innerX = pad;
+      const innerY = pad;
+      const innerW = w - pad * 2;
+      const innerH = h - pad * 2;
 
-    if (cleaningEnabled) {
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(10, 10, canvas.width - 20, canvas.height - 20);
-    } else {
-      ctx.fillStyle = "#fef3c7";
-      ctx.fillRect(10, 10, canvas.width - 20, canvas.height - 20);
-    }
+      ctx.fillStyle = cleaningEnabled ? "#e2e8f0" : "#e7e5e4";
+      ctx.fillRect(0, 0, w, h);
 
-    ctx.fillStyle = "#0f172a";
-    ctx.font = "bold 13px sans-serif";
-    ctx.fillText("Örnek Metin: Türkçe Karakterler (ç, ğ, ı, ö, ş, ü)", 24, 50);
-    ctx.font = "11px sans-serif";
-    ctx.fillStyle = "#475569";
-    ctx.fillText("Arka plan temizleme filtresi sararma ve tarama gölgelerini silerek", 24, 80);
-    ctx.fillText("karakter sınırlarını netleştirir ve doğruluğu artırır.", 24, 100);
-  }, [open, cleaningEnabled, contrast]);
+      if (cleaningEnabled) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(innerX, innerY, innerW, innerH);
+      } else {
+        const grad = ctx.createLinearGradient(innerX, innerY, innerX + innerW, innerY + innerH);
+        grad.addColorStop(0, "#fef3c7");
+        grad.addColorStop(0.6, "#fde68a");
+        grad.addColorStop(1, "#e7d8b1");
+        ctx.fillStyle = grad;
+        ctx.fillRect(innerX, innerY, innerW, innerH);
+      }
+
+      const textX = innerX + 12;
+      const maxTextW = innerW - 24;
+
+      ctx.textBaseline = "top";
+      ctx.fillStyle = cleaningEnabled ? "#0f172a" : "#44403c";
+      ctx.font = "bold 12px sans-serif";
+      const nextY = drawWrappedCanvasText(
+        ctx,
+        "Örnek Metin: Türkçe (ç, ğ, ı, ö, ş, ü)",
+        textX,
+        innerY + 14,
+        maxTextW,
+        16
+      );
+
+      ctx.font = "11px sans-serif";
+      ctx.fillStyle = cleaningEnabled ? "#334155" : "#57534e";
+      drawWrappedCanvasText(
+        ctx,
+        "Arka plan temizleme sararma ve tarama gölgelerini azaltarak karakter sınırlarını netleştirir.",
+        textX,
+        nextY + 6,
+        maxTextW,
+        15
+      );
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [open, previewCanvas, cleaningEnabled]);
 
   const handleStartOcr = async () => {
     if (!pdfBytes) {
@@ -154,7 +334,7 @@ export function OcrModal({
           {
             grayscale: cleaningEnabled,
             binarize: cleaningEnabled,
-            contrast
+            contrast: DEFAULT_OCR_CONTRAST
           },
           (pct, status) => {
             if (!cancelRequested.current) {
@@ -190,9 +370,14 @@ export function OcrModal({
       return;
     }
     try {
-      const bytes = await exportSearchablePdf(pdfBytes, results);
+      const effective = editedMeta?.results ?? results;
+      const bytes = await exportSearchablePdf(pdfBytes, effective);
       download(new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" }), `${fileName.replace(/\.pdf$/i, "")}_aranabilir.pdf`);
-      toast.success("Arama yapılabilir PDF indirildi.");
+      toast.success(
+        editedMeta?.structureDiverged
+          ? "Arama yapılabilir PDF indirildi (satır yapısı değiştiği için metin konumları yaklaşık yerleştirildi)."
+          : "Arama yapılabilir PDF indirildi."
+      );
     } catch (e) {
       console.error(e);
       toast.error("PDF oluşturulamadı.");
@@ -202,7 +387,8 @@ export function OcrModal({
   const handleDownloadDocx = async () => {
     if (!results) return;
     try {
-      const blob = await exportDocxFromOcr(results);
+      const effective = editedMeta?.results ?? results;
+      const blob = await exportDocxFromOcr(effective);
       download(blob, `${fileName.replace(/\.pdf$/i, "")}_ocr.docx`);
       toast.success("Word (DOCX) belgesi indirildi.");
     } catch (e) {
@@ -232,18 +418,18 @@ export function OcrModal({
       return;
     }
     if (onApplyOcr) {
-      onApplyOcr(results);
+      onApplyOcr(editedMeta?.results ?? results);
     }
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl bg-white rounded-xl shadow-2xl p-6 border border-slate-100 max-h-[90vh] overflow-y-auto">
-        <DialogTitle className="text-xl font-semibold text-slate-900 flex items-center gap-2">
-          <ScanText className="w-5 h-5 text-indigo-600" />
+      <DialogContent className="sm:max-w-2xl bg-white dark:bg-slate-900 rounded-xl shadow-2xl p-6 border border-slate-100 dark:border-slate-700 text-slate-900 dark:text-slate-100 max-h-[90vh] overflow-y-auto">
+        <DialogTitle className="text-xl font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+          <ScanText className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
           Yerel OCR — Metin Tanıma
         </DialogTitle>
-        <DialogDescription className="text-sm text-slate-500 mt-1">
+        <DialogDescription className="text-sm text-slate-500 dark:text-slate-400 mt-1">
           Taranmış belgeleri ve resimleri tamamen cihazınızda çalışan yapay zeka ile aranabilir metne dönüştürün.
         </DialogDescription>
 
@@ -251,8 +437,8 @@ export function OcrModal({
           <div className="space-y-6 mt-4">
             {/* Options */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200">
-                <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 block mb-2">
+              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-2">
                   Tanınacak Sayfalar
                 </label>
                 <div className="flex gap-2">
@@ -261,8 +447,8 @@ export function OcrModal({
                     onClick={() => setMode("current")}
                     className={`flex-1 py-2 text-xs font-medium rounded-md border transition-all ${
                       mode === "current"
-                        ? "bg-indigo-50 border-indigo-500 text-indigo-700 shadow-sm"
-                        : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-500 dark:border-indigo-400 text-indigo-700 dark:text-indigo-200 shadow-sm"
+                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                     }`}
                   >
                     Mevcut Sayfa ({currentPage})
@@ -272,8 +458,8 @@ export function OcrModal({
                     onClick={() => setMode("all")}
                     className={`flex-1 py-2 text-xs font-medium rounded-md border transition-all ${
                       mode === "all"
-                        ? "bg-indigo-50 border-indigo-500 text-indigo-700 shadow-sm"
-                        : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        ? "bg-indigo-50 dark:bg-indigo-500/20 border-indigo-500 dark:border-indigo-400 text-indigo-700 dark:text-indigo-200 shadow-sm"
+                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                     }`}
                   >
                     Tüm Belge ({totalPages} Sayfa)
@@ -281,52 +467,52 @@ export function OcrModal({
                 </div>
 
                 <div className="mt-4">
-                  <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 block mb-1">
+                  <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
                     Dil Desteği
                   </label>
-                  <div className="text-xs text-slate-700 font-medium bg-white px-3 py-2 rounded border border-slate-200">
+                  <div className="text-xs text-slate-700 dark:text-slate-200 font-medium bg-white dark:bg-slate-900 px-3 py-2 rounded border border-slate-200 dark:border-slate-700">
                     🇹🇷 Türkçe + 🇬🇧 English (Tam Destek)
                   </div>
                 </div>
               </div>
 
               {/* Background Clean preview */}
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 flex flex-col">
+              <div className="p-4 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 flex flex-col">
                 <div className="flex items-center justify-between mb-2">
-                  <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+                  <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" />
                     Arka Plan Temizleme
                   </label>
                   <input
                     type="checkbox"
                     checked={cleaningEnabled}
                     onChange={e => setCleaningEnabled(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    className="rounded border-slate-300 dark:border-slate-600 text-indigo-600 focus:ring-indigo-500 bg-white dark:bg-slate-900"
                   />
                 </div>
-                <p className="text-xs text-slate-500 mb-3">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
                   Gölgeleri, sararmış arka planı ve tarama noktalarını temizler.
                 </p>
 
-                <div className="border border-slate-200 rounded bg-white overflow-hidden flex-1 flex items-center justify-center p-2">
-                  <canvas ref={previewCanvasRef} width={260} height={130} className="w-full h-auto" />
+                <div className="border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 overflow-hidden flex-1 flex items-center justify-center p-2">
+                  <canvas ref={setPreviewCanvas} width={300} height={116} className="w-full h-auto block rounded-xs" />
                 </div>
               </div>
             </div>
 
             {/* Progress if running */}
             {isRunning && (
-              <div className="p-4 bg-indigo-50/70 border border-indigo-100 rounded-lg space-y-2">
-                <div className="flex items-center justify-between text-xs font-medium text-indigo-900">
+              <div className="p-4 bg-indigo-50/70 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-800 rounded-lg space-y-2">
+                <div className="flex items-center justify-between text-xs font-medium text-indigo-900 dark:text-indigo-200">
                   <span className="flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-600 dark:text-indigo-400" />
                     {statusMsg}
                   </span>
                   <span>%{progress}</span>
                 </div>
-                <div className="w-full h-2 bg-indigo-200/60 rounded-full overflow-hidden">
+                <div className="w-full h-2 bg-indigo-200/60 dark:bg-indigo-900 rounded-full overflow-hidden">
                   <div
-                    className="h-full bg-indigo-600 rounded-full transition-all duration-300"
+                    className="h-full bg-indigo-600 dark:bg-indigo-500 rounded-full transition-all duration-300"
                     style={{ width: `${progress}%` }}
                   />
                 </div>
@@ -338,7 +524,7 @@ export function OcrModal({
               <button
                 type="button"
                 onClick={() => onOpenChange(false)}
-                className="px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 rounded-lg"
+                className="px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
               >
                 Vazgeç
               </button>
@@ -352,7 +538,7 @@ export function OcrModal({
                     setStatusMsg("İşlem iptal edildi.");
                     toast.info("OCR işlemi iptal edildi.");
                   }}
-                  className="px-4 py-2 text-sm font-medium text-rose-600 bg-rose-50 hover:bg-rose-100 rounded-lg"
+                  className="px-4 py-2 text-sm font-medium text-rose-600 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 dark:hover:bg-rose-900/60 rounded-lg"
                 >
                   İptal Et
                 </button>
@@ -372,16 +558,16 @@ export function OcrModal({
           /* Results view */
           <div className="space-y-4 mt-4">
             {/* Results Header & Sayfada Düzenle CTA */}
-            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+            <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
               <div>
-                <div className="flex items-center gap-2 text-emerald-900 text-sm font-bold">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200 text-sm font-bold">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <span>{results.length} sayfa başarıyla tarandı</span>
-                  <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 text-xs font-semibold rounded-full">
+                  <span className="px-2 py-0.5 bg-emerald-100 dark:bg-emerald-900/70 text-emerald-800 dark:text-emerald-200 text-xs font-semibold rounded-full">
                     %{Math.round(results.reduce((a, b) => a + b.averageConfidence, 0) / results.length)} Güven
                   </span>
                 </div>
-                <p className="text-xs text-emerald-700 mt-1">
+                <p className="text-xs text-emerald-700 dark:text-emerald-300/90 mt-1">
                   Metinleri doğrudan PDF sayfası üzerinde tıklayarak, normal bir PDF gibi düzenleyin.
                 </p>
               </div>
@@ -399,20 +585,20 @@ export function OcrModal({
 
             {/* Low-confidence words review chips */}
             {lowConfidenceWords.length > 0 && (
-              <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg space-y-1.5">
-                <div className="flex items-center justify-between text-xs font-semibold text-amber-800">
+              <div className="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-semibold text-amber-800 dark:text-amber-200">
                   <span>Düşük Güvenli Kelimeler ({lowConfidenceWords.length})</span>
-                  <span className="text-[11px] font-normal text-amber-700">Aşağıdaki metin kutusundan doğrudan düzeltebilirsiniz</span>
+                  <span className="text-[11px] font-normal text-amber-700 dark:text-amber-300/90">Aşağıdaki metin kutusundan doğrudan düzeltebilirsiniz</span>
                 </div>
                 <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
                   {lowConfidenceWords.slice(0, 30).map((w, idx) => (
                     <span
                       key={idx}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-100/80 border border-amber-300 rounded text-xs text-amber-900 font-mono"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-100/80 dark:bg-amber-900/50 border border-amber-300 dark:border-amber-700 rounded text-xs text-amber-900 dark:text-amber-100 font-mono"
                       title={`Güven: %${w.confidence}`}
                     >
                       {w.text}
-                      <span className="text-[10px] text-amber-600 font-sans">%{w.confidence}</span>
+                      <span className="text-[10px] text-amber-600 dark:text-amber-300 font-sans">%{w.confidence}</span>
                     </span>
                   ))}
                 </div>
@@ -422,54 +608,49 @@ export function OcrModal({
             {/* Text preview & editor */}
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Tanınan Metin (Düzenlenebilir)
                 </label>
-                <span className="text-[11px] text-slate-400">İhtiyaç halinde metni buradan düzeltebilirsiniz</span>
+                <span className="text-[11px] text-slate-400 dark:text-slate-500">Yaptığınız düzeltmeler tüm çıktılara uygulanır</span>
               </div>
               <textarea
                 rows={8}
                 value={editableText}
                 onChange={(e) => setEditableText(e.target.value)}
-                className="w-full text-xs font-mono p-3 bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:bg-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                className="w-full text-xs font-mono p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
               />
+              {editedMeta?.structureDiverged && (
+                <p className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                  Satır sayısı veya sayfa ayracı orijinal taramadan farklı; DOCX/TXT tam metni korur, PDF metin katmanı ve sayfa yerleşimi yaklaşık hizalanır.
+                </p>
+              )}
             </div>
 
             {/* Export buttons */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => onOpenChange(false)}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
                 >
                   Kapat
                 </button>
                 <button
                   type="button"
                   onClick={() => setResults(null)}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
                 >
                   ← Yeni Tarama
                 </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {onApplyOcr && (
-                  <button
-                    type="button"
-                    onClick={handleApplyToCanvas}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg shadow-sm cursor-pointer"
-                  >
-                    <MousePointer2 className="w-3.5 h-3.5" />
-                    Sayfada Düzenle
-                  </button>
-                )}
                 {onInsertText && (
                   <button
                     type="button"
                     onClick={handleInsertIntoDocument}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded-lg border border-indigo-200 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 rounded-lg border border-indigo-200 dark:border-indigo-700 cursor-pointer"
                   >
                     <FileText className="w-3.5 h-3.5" />
                     Belgeye Ekle
@@ -478,7 +659,7 @@ export function OcrModal({
                 <button
                   type="button"
                   onClick={handleDownloadTxt}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white text-slate-700 hover:bg-slate-50 rounded-lg border border-slate-200 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-lg border border-slate-200 dark:border-slate-700 cursor-pointer"
                 >
                   <FileCode className="w-3.5 h-3.5" />
                   TXT İndir
@@ -486,7 +667,7 @@ export function OcrModal({
                 <button
                   type="button"
                   onClick={handleDownloadDocx}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-50 text-blue-700 hover:bg-blue-100 rounded-lg border border-blue-200 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-200 hover:bg-blue-100 dark:hover:bg-blue-900/60 rounded-lg border border-blue-200 dark:border-blue-700 cursor-pointer"
                 >
                   <FileText className="w-3.5 h-3.5" />
                   DOCX İndir

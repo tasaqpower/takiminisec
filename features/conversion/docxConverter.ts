@@ -1,6 +1,6 @@
-import { Document, Paragraph, TextRun, Packer, HeadingLevel, Table, TableRow, TableCell, WidthType, BorderStyle, AlignmentType } from "docx";
+import { Document, Paragraph, TextRun, Packer, HeadingLevel, Table, TableRow, TableCell, WidthType } from "docx";
 import mammoth from "mammoth";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument, rgb, type PDFFont } from "pdf-lib";
 import { embedUnicodeFontSet, safePdfDrawText } from "../../lib/pdf-unicode-font.ts";
 
 export interface PdfToDocxOptions {
@@ -29,6 +29,108 @@ export function toSafePdfText(str: string): string {
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[^\x20-\xFF]/g, ' ')
     .trim();
+}
+
+function isLegacyOleCompoundBinary(bytes: Uint8Array): boolean {
+  // OLE2 Compound File Binary signature: D0 CF 11 E0 A1 B1 1A E1 (.doc, .xls, .ppt)
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0xd0 &&
+    bytes[1] === 0xcf &&
+    bytes[2] === 0x11 &&
+    bytes[3] === 0xe0 &&
+    bytes[4] === 0xa1 &&
+    bytes[5] === 0xb1 &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0xe1
+  );
+}
+
+function isZipArchive(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07);
+}
+
+/**
+ * Decodes HTML/XML named and numeric character entities (`&#123;`, `&#x1F;`, `&amp;`, etc.)
+ */
+function decodeHtmlEntities(str: string): string {
+  if (!str) return '';
+  return str
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'");
+}
+
+interface InlineRun {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+}
+
+/**
+ * Parses HTML inline markup into independent bold/italic runs using an explicit tag stack
+ * so inline `<strong>` / `<em>` NEVER bleeds style across the entire paragraph.
+ */
+function parseInlineRuns(innerHtml: string, baseBold = false, baseItalic = false): InlineRun[] {
+  const runs: InlineRun[] = [];
+  let boldDepth = baseBold ? 1 : 0;
+  let italicDepth = baseItalic ? 1 : 0;
+
+  const tokenRegex = /(<\/?(?:strong|b|em|i|br)\b[^>]*>|<[^>]+>)/gi;
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  const pushText = (rawChunk: string) => {
+    const decoded = decodeHtmlEntities(rawChunk);
+    if (!decoded) return;
+    const prev = runs[runs.length - 1];
+    const isB = boldDepth > 0;
+    const isI = italicDepth > 0;
+    if (prev && prev.bold === isB && prev.italic === isI) {
+      prev.text += decoded;
+    } else {
+      runs.push({ text: decoded, bold: isB, italic: isI });
+    }
+  };
+
+  while ((m = tokenRegex.exec(innerHtml)) !== null) {
+    if (m.index > lastIndex) {
+      pushText(innerHtml.slice(lastIndex, m.index));
+    }
+    const token = m[0];
+    const lower = token.toLowerCase();
+
+    if (/^<br\b/.test(lower)) {
+      pushText('\n');
+    } else if (/^<(?:strong|b)(?:\s|>|\/)/.test(lower)) {
+      boldDepth++;
+    } else if (/^<\/(?:strong|b)>/.test(lower)) {
+      boldDepth = Math.max(baseBold ? 1 : 0, boldDepth - 1);
+    } else if (/^<(?:em|i)(?:\s|>|\/)/.test(lower)) {
+      italicDepth++;
+    } else if (/^<\/(?:em|i)>/.test(lower)) {
+      italicDepth = Math.max(baseItalic ? 1 : 0, italicDepth - 1);
+    }
+
+    lastIndex = tokenRegex.lastIndex;
+  }
+
+  if (lastIndex < innerHtml.length) {
+    pushText(innerHtml.slice(lastIndex));
+  }
+
+  return runs;
 }
 
 // Polyfill Promise.withResolvers for Node / older engines if needed
@@ -86,6 +188,70 @@ interface TextLine {
 }
 
 /**
+ * Clusters table line items by spatial X-coordinate anchors so columns align accurately
+ * instead of shifting cells when a middle column is empty or split across runs.
+ */
+function buildAlignedTableCells(tableLines: TextLine[]): { anchors: number[]; rows: { items: ExtractedTextItem[]; text: string }[][] } {
+  // First merge closely adjacent items inside each row into cell phrases
+  const rowPhrases = tableLines.map((tl) => {
+    const sorted = [...tl.items].sort((a, b) => a.x - b.x);
+    const phrases: { x: number; endX: number; items: ExtractedTextItem[]; text: string }[] = [];
+    for (const item of sorted) {
+      const last = phrases[phrases.length - 1];
+      if (!last) {
+        phrases.push({ x: item.x, endX: item.x + item.w, items: [item], text: item.str });
+        continue;
+      }
+      const gap = item.x - last.endX;
+      const maxSameCellGap = Math.max(10, Math.min(20, item.fontSize * 1.15));
+      if (gap <= maxSameCellGap) {
+        const needSpace = gap > Math.max(1.2, item.fontSize * 0.14);
+        last.text = needSpace ? `${last.text} ${item.str}` : `${last.text}${item.str}`;
+        last.items.push(item);
+        last.endX = Math.max(last.endX, item.x + item.w);
+      } else {
+        phrases.push({ x: item.x, endX: item.x + item.w, items: [item], text: item.str });
+      }
+    }
+    return phrases;
+  });
+
+  // Collect left-edge X anchors from all rows
+  const allX = rowPhrases.flatMap((rp) => rp.map((p) => p.x)).sort((a, b) => a - b);
+  const anchors: number[] = [];
+  const tol = 22;
+  for (const x of allX) {
+    const idx = anchors.findIndex((a) => Math.abs(a - x) <= tol);
+    if (idx !== -1) {
+      anchors[idx] = (anchors[idx] + x) / 2;
+    } else {
+      anchors.push(x);
+    }
+  }
+  anchors.sort((a, b) => a - b);
+
+  const rows = rowPhrases.map((rp) => {
+    const cols: { items: ExtractedTextItem[]; text: string }[] = anchors.map(() => ({ items: [], text: '' }));
+    for (const phrase of rp) {
+      let best = 0;
+      let bestDist = Infinity;
+      for (let c = 0; c < anchors.length; c++) {
+        const d = Math.abs(phrase.x - anchors[c]);
+        if (d < bestDist) {
+          bestDist = d;
+          best = c;
+        }
+      }
+      cols[best].text = cols[best].text ? `${cols[best].text} ${phrase.text}` : phrase.text;
+      cols[best].items.push(...phrase.items);
+    }
+    return cols;
+  });
+
+  return { anchors, rows };
+}
+
+/**
  * 1. Convert PDF bytes to an editable Microsoft Word (.docx) file
  */
 export async function pdfToDocx(
@@ -132,7 +298,7 @@ export async function pdfToDocx(
       const transform = item.transform || [12, 0, 0, 12, 0, 0];
       const fontSize = Math.round(Math.hypot(transform[0], transform[1])) || Math.round(item.height) || 11;
       const fontName = (item.fontName || "").toLowerCase();
-      const isBold = /bold|black|heavy|semibold|g_d0_f1/i.test(fontName);
+      const isBold = /bold|black|heavy|semibold|\bbd\b/i.test(fontName);
       const isItalic = /italic|oblique/i.test(fontName);
 
       parsedItems.push({
@@ -184,7 +350,6 @@ export async function pdfToDocx(
     while (lineIdx < lines.length) {
       const line = lines[lineIdx];
 
-      // Detect table: consecutive lines with multiple distinct columns separated by substantial X gaps (> 30pt)
       const isTableCandidate = line.items.length >= 2 && line.items.some((item, idx) => {
         if (idx === 0) return false;
         const prev = line.items[idx - 1];
@@ -192,7 +357,6 @@ export async function pdfToDocx(
       });
 
       if (isTableCandidate && options?.detectTables !== false) {
-        // Collect consecutive table rows
         const tableLines: TextLine[] = [];
         while (lineIdx < lines.length) {
           const cand = lines[lineIdx];
@@ -205,29 +369,30 @@ export async function pdfToDocx(
         }
 
         if (tableLines.length >= 2) {
-          // Determine maximum column count
-          const maxCols = Math.max(...tableLines.map(tl => tl.items.length));
+          const { anchors, rows: alignedRows } = buildAlignedTableCells(tableLines);
           const rows: TableRow[] = [];
 
-          for (let r = 0; r < tableLines.length; r++) {
-            const tl = tableLines[r];
+          for (let r = 0; r < alignedRows.length; r++) {
+            const cols = alignedRows[r];
             const isHeader = r === 0;
             const cells: TableCell[] = [];
 
-            for (let c = 0; c < maxCols; c++) {
-              const item = tl.items[c];
-              const cellText = item ? item.str : "";
+            for (let c = 0; c < anchors.length; c++) {
+              const cell = cols[c];
+              const runs = cell.items.length > 0
+                ? cell.items.map((it, idx) => new TextRun({
+                    text: idx < cell.items.length - 1 ? `${it.str} ` : it.str,
+                    bold: isHeader || it.isBold,
+                    italics: it.isItalic,
+                    size: (it.fontSize || 10) * 2
+                  }))
+                : [new TextRun({ text: "", size: 20 })];
+
               cells.push(
                 new TableCell({
                   children: [
                     new Paragraph({
-                      children: [
-                        new TextRun({
-                          text: cellText,
-                          bold: isHeader || (item?.isBold ?? false),
-                          size: (item?.fontSize || 10) * 2
-                        })
-                      ],
+                      children: runs,
                       spacing: { before: 60, after: 60 }
                     })
                   ],
@@ -244,12 +409,10 @@ export async function pdfToDocx(
               width: { size: 100, type: WidthType.PERCENTAGE }
             })
           );
-          // Space after table
           docxElements.push(new Paragraph({ spacing: { after: 120 } }));
           isFirstLineOfPage = false;
           continue;
         } else {
-          // If only 1 line matched, treat as normal paragraph
           lineIdx -= tableLines.length;
         }
       }
@@ -264,23 +427,22 @@ export async function pdfToDocx(
         headingLevel = HeadingLevel.HEADING_3;
       }
 
-      // Check for Bullet or Numbered List
       const trimmed = line.fullText.trim();
       const isBullet = /^[•–\-\*\u2022\u25cf]\s*/.test(trimmed);
 
-      // Build TextRuns for this line
       const runs: TextRun[] = [];
-      for (const item of line.items) {
+      for (let ii = 0; ii < line.items.length; ii++) {
+        const item = line.items[ii];
         let text = item.str;
-        if (isBullet && item === line.items[0]) {
+        if (isBullet && ii === 0) {
           text = text.replace(/^[•–\-\*\u2022\u25cf]\s*/, "");
         }
         if (!text) continue;
 
         runs.push(
           new TextRun({
-            text: text + " ",
-            size: item.fontSize * 2, // docx uses half-points (11pt = 22)
+            text: ii < line.items.length - 1 ? text + " " : text,
+            size: item.fontSize * 2,
             bold: item.isBold || headingLevel !== undefined,
             italics: item.isItalic,
             font: "Calibri"
@@ -320,7 +482,7 @@ export async function pdfToDocx(
         document: {
           run: {
             font: "Calibri",
-            size: 22 // 11 pt
+            size: 22
           }
         }
       }
@@ -330,7 +492,7 @@ export async function pdfToDocx(
         properties: {
           page: {
             margin: {
-              top: 1440, // 1 inch
+              top: 1440,
               bottom: 1440,
               left: 1440,
               right: 1440
@@ -352,11 +514,23 @@ export async function pdfToDocx(
 
 /**
  * 2. Convert Word (.docx) bytes into a vector A4 PDF file with full Turkish Unicode font support
+ *    and per-run inline bold/italic rendering (no style bleed!).
  */
 export async function docxToPdf(
   docxBytes: Uint8Array,
   options?: DocxToPdfOptions
 ): Promise<Uint8Array> {
+  if (isLegacyOleCompoundBinary(docxBytes)) {
+    throw new Error(
+      "Eski ikili Word (.doc) formatı doğrudan desteklenmiyor. Lütfen dosyayı Microsoft Word veya LibreOffice ile .docx olarak kaydedip yeniden deneyin."
+    );
+  }
+  if (!isZipArchive(docxBytes)) {
+    throw new Error(
+      "Geçersiz Word (.docx) dosyası. Lütfen geçerli bir OpenXML .docx belgesi seçin."
+    );
+  }
+
   const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
 
   // Extract HTML from docx using mammoth
@@ -377,13 +551,18 @@ export async function docxToPdf(
     mammothHtml = "<p>Boş Belge</p>";
   }
 
-  // Generate vector PDF from HTML structure using PDFDocument + bundled Turkish TTF fonts
   const pdfDoc = await PDFDocument.create();
   const fonts = await embedUnicodeFontSet(pdfDoc, true);
   const fontRegular = fonts.regular;
   const fontBold = fonts.bold;
   const fontItalic = fonts.italic;
   const encode = (s: string) => safePdfDrawText(s, fonts.isUnicode);
+
+  const pickFont = (bold: boolean, italic: boolean): PDFFont => {
+    if (bold) return fontBold;
+    if (italic) return fontItalic;
+    return fontRegular;
+  };
 
   const PAGE_WIDTH = 595.28;
   const PAGE_HEIGHT = 841.89;
@@ -403,7 +582,6 @@ export async function docxToPdf(
     }
   }
 
-  // Parse HTML elements with regex (works in both Node and Browser without DOM dependencies)
   const blockRegex = /<(h[1-6]|p|li|tr)[^>]*>([\s\S]*?)<\/\1>/gi;
   let match: RegExpExecArray | null;
 
@@ -411,48 +589,68 @@ export async function docxToPdf(
     const tag = match[1].toLowerCase();
     const innerHtml = match[2];
 
-    // Determine block styles
-    let fontSize = 11;
+    let fontSize = options?.fontSize ?? 11;
     let isHeading = false;
     const isBullet = tag === "li";
     const isTableRow = tag === "tr";
-    let activeFont = fontRegular;
     let textColor = rgb(0.12, 0.15, 0.2);
 
     if (tag === "h1") {
       fontSize = 20;
       isHeading = true;
-      activeFont = fontBold;
       textColor = rgb(0.06, 0.09, 0.16);
     } else if (tag === "h2") {
       fontSize = 15;
       isHeading = true;
-      activeFont = fontBold;
       textColor = rgb(0.1, 0.13, 0.2);
     } else if (tag === "h3") {
       fontSize = 13;
       isHeading = true;
-      activeFont = fontBold;
     }
 
     if (isTableRow) {
-      // Handle table row: extract td/th
       const cellRegex = /<(td|th)[^>]*>([\s\S]*?)<\/\1>/gi;
-      const cellTexts: string[] = [];
+      const cellInfos: { text: string; isHeader: boolean }[] = [];
       let cMatch: RegExpExecArray | null;
       while ((cMatch = cellRegex.exec(innerHtml)) !== null) {
-        const cleanCell = cMatch[2].replace(/<[^>]+>/g, "").trim();
-        cellTexts.push(cleanCell);
+        const isTh = cMatch[1].toLowerCase() === "th";
+        const cleanCell = decodeHtmlEntities(cMatch[2].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+        cellInfos.push({ text: cleanCell, isHeader: isTh });
       }
 
-      if (cellTexts.length > 0) {
-        const colWidth = CONTENT_WIDTH / cellTexts.length;
-        const rowHeight = 22;
+      if (cellInfos.length > 0) {
+        const colWidth = CONTENT_WIDTH / cellInfos.length;
+        const cellFontSize = 9;
+        const cellLineHeight = cellFontSize * 1.3;
+        const padX = 5;
+        const padY = 5;
+        const availCellW = Math.max(20, colWidth - padX * 2);
+
+        const wrappedCells = cellInfos.map((info) => {
+          const f = info.isHeader ? fontBold : fontRegular;
+          const words = encode(info.text).split(/\s+/).filter(Boolean);
+          const lines: string[] = [];
+          let cur = "";
+          for (const w of words) {
+            const candidate = cur ? `${cur} ${w}` : w;
+            if (f.widthOfTextAtSize(candidate, cellFontSize) > availCellW && cur) {
+              lines.push(cur);
+              cur = w;
+            } else {
+              cur = candidate;
+            }
+          }
+          if (cur) lines.push(cur);
+          return { lines: lines.length ? lines : [""], isHeader: info.isHeader };
+        });
+
+        const maxLines = Math.max(...wrappedCells.map((wc) => wc.lines.length), 1);
+        const rowHeight = Math.max(22, maxLines * cellLineHeight + padY * 2);
         checkPageBreak(rowHeight + 6);
 
-        // Draw cells
-        for (let i = 0; i < cellTexts.length; i++) {
+        for (let i = 0; i < wrappedCells.length; i++) {
           const cellX = MARGIN_LEFT + i * colWidth;
+          const wc = wrappedCells[i];
           currentPage.drawRectangle({
             x: cellX,
             y: currentY - rowHeight,
@@ -460,77 +658,140 @@ export async function docxToPdf(
             height: rowHeight,
             borderColor: rgb(0.8, 0.85, 0.9),
             borderWidth: 0.5,
-            color: rgb(0.98, 0.99, 1.0)
+            color: wc.isHeader ? rgb(0.93, 0.95, 0.98) : rgb(0.98, 0.99, 1.0)
           });
-          const safeText = encode(cellTexts[i].slice(0, 48));
-          currentPage.drawText(safeText, {
-            x: cellX + 6,
-            y: currentY - 15,
-            size: 9.5,
-            font: fontRegular,
-            color: rgb(0.2, 0.25, 0.3)
-          });
+
+          const f = wc.isHeader ? fontBold : fontRegular;
+          for (let li = 0; li < wc.lines.length; li++) {
+            currentPage.drawText(encode(wc.lines[li]), {
+              x: cellX + padX,
+              y: currentY - padY - cellFontSize - li * cellLineHeight,
+              size: cellFontSize,
+              font: f,
+              color: rgb(0.18, 0.22, 0.28)
+            });
+          }
         }
         currentY -= rowHeight;
       }
       continue;
     }
 
-    // Clean inline formatting tags while capturing raw text
-    const hasBold = /<strong[^>]*>|<b[^>]*>/i.test(innerHtml);
-    const hasItalic = /<em[^>]*>|<i[^>]*>/i.test(innerHtml);
-    if (hasBold && !isHeading) activeFont = fontBold;
-    else if (hasItalic && !isHeading) activeFont = fontItalic;
+    // Parse mixed inline bold/italic runs cleanly without paragraph-wide style bleed
+    const runs = parseInlineRuns(innerHtml, isHeading, false);
+    const hasContent = runs.some((r) => r.text.trim().length > 0);
 
-    const rawText = innerHtml
-      .replace(/<br\s*\/?>/gi, "\n")
-      .replace(/<[^>]+>/g, "")
-      .replace(/&nbsp;/g, " ")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .trim();
-
-    if (!rawText) {
+    if (!hasContent) {
       currentY -= 8;
       continue;
     }
 
-    // Word wrap text within CONTENT_WIDTH preserving native Turkish glyphs
-    const safeRawText = encode(rawText);
-    const prefix = isBullet ? "•  " : "";
-    const linesToDraw: string[] = [];
-    const words = (prefix + safeRawText).split(/\s+/);
-    let currentLine = "";
+    // Tokenize into styled segments preserving whitespace and explicit newlines
+    interface StyledToken {
+      text: string;
+      bold: boolean;
+      italic: boolean;
+      isNewline?: boolean;
+      isSpace?: boolean;
+    }
 
-    for (const word of words) {
-      const testLine = currentLine ? `${currentLine} ${word}` : word;
-      const testWidth = activeFont.widthOfTextAtSize(testLine, fontSize);
-      if (testWidth > CONTENT_WIDTH && currentLine) {
-        linesToDraw.push(currentLine);
-        currentLine = (isBullet ? "   " : "") + word;
-      } else {
-        currentLine = testLine;
+    const tokens: StyledToken[] = [];
+    if (isBullet) {
+      tokens.push({ text: "•  ", bold: false, italic: false });
+    }
+
+    for (const run of runs) {
+      const safeRun = encode(run.text);
+      const parts = safeRun.split(/(\n|\s+)/);
+      for (const part of parts) {
+        if (!part) continue;
+        if (part === "\n") {
+          tokens.push({ text: "\n", bold: run.bold, italic: run.italic, isNewline: true });
+        } else if (/^\s+$/.test(part)) {
+          tokens.push({ text: " ", bold: run.bold, italic: run.italic, isSpace: true });
+        } else {
+          tokens.push({ text: part, bold: run.bold, italic: run.italic });
+        }
       }
     }
-    if (currentLine) linesToDraw.push(currentLine);
 
-    const lineHeight = fontSize * 1.35;
-    const totalBlockHeight = linesToDraw.length * lineHeight + (isHeading ? 14 : 8);
+    // Wrap styled tokens onto lines
+    const wrappedLines: StyledToken[][] = [];
+    let curLine: StyledToken[] = [];
+    let curLineWidth = 0;
 
-    checkPageBreak(totalBlockHeight);
+    for (const tok of tokens) {
+      if (tok.isNewline) {
+        wrappedLines.push(curLine);
+        curLine = [];
+        curLineWidth = 0;
+        if (isBullet) {
+          const indentW = fontRegular.widthOfTextAtSize("   ", fontSize);
+          curLine.push({ text: "   ", bold: false, italic: false, isSpace: true });
+          curLineWidth = indentW;
+        }
+        continue;
+      }
 
+      if (tok.isSpace && curLine.length === 0) continue;
+
+      const f = pickFont(tok.bold, tok.italic);
+      const tokW = f.widthOfTextAtSize(tok.text, fontSize);
+
+      if (!tok.isSpace && curLineWidth + tokW > CONTENT_WIDTH && curLine.length > 0) {
+        // Trim trailing spaces
+        while (curLine.length > 0 && curLine[curLine.length - 1].isSpace) curLine.pop();
+        wrappedLines.push(curLine);
+        curLine = [];
+        curLineWidth = 0;
+        if (isBullet) {
+          const indentW = fontRegular.widthOfTextAtSize("   ", fontSize);
+          curLine.push({ text: "   ", bold: false, italic: false, isSpace: true });
+          curLineWidth = indentW;
+        }
+      }
+
+      curLine.push(tok);
+      curLineWidth += tokW;
+    }
+
+    while (curLine.length > 0 && curLine[curLine.length - 1].isSpace) curLine.pop();
+    if (curLine.length > 0) wrappedLines.push(curLine);
+
+    const lineHeight = fontSize * (options?.lineHeight ?? 1.35);
     if (isHeading) currentY -= 6;
 
-    for (const l of linesToDraw) {
-      currentPage.drawText(encode(l), {
-        x: MARGIN_LEFT,
-        y: currentY - fontSize,
-        size: fontSize,
-        font: activeFont,
-        color: textColor
-      });
+    for (const lineTokens of wrappedLines) {
+      checkPageBreak(lineHeight + 4);
+      let cursorX = MARGIN_LEFT;
+
+      // Coalesce consecutive tokens sharing the same font style for crisp PDF rendering
+      let idx = 0;
+      while (idx < lineTokens.length) {
+        const t = lineTokens[idx];
+        let combined = t.text;
+        let nextIdx = idx + 1;
+        while (
+          nextIdx < lineTokens.length &&
+          lineTokens[nextIdx].bold === t.bold &&
+          lineTokens[nextIdx].italic === t.italic
+        ) {
+          combined += lineTokens[nextIdx].text;
+          nextIdx++;
+        }
+
+        const f = pickFont(t.bold, t.italic);
+        currentPage.drawText(encode(combined), {
+          x: cursorX,
+          y: currentY - fontSize,
+          size: fontSize,
+          font: f,
+          color: textColor
+        });
+        cursorX += f.widthOfTextAtSize(encode(combined), fontSize);
+        idx = nextIdx;
+      }
+
       currentY -= lineHeight;
     }
 

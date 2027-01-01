@@ -103,21 +103,24 @@ export function ImageCropModal({ open, image, onClose, onApply }: ImageCropModal
         const targetRatio =
           preset === "1:1" ? 1 : preset === "4:3" ? 4 / 3 : preset === "16:9" ? 16 / 9 : 3 / 4;
         const normRatio = targetRatio / (naturalSize.w / Math.max(1, naturalSize.h));
+        const isLeft = d.mode === "nw" || d.mode === "sw";
+        const isTop = d.mode === "nw" || d.mode === "ne";
+        const anchorX = isLeft ? s.x + s.w : s.x;
+        const anchorY = isTop ? s.y + s.h : s.y;
+        const maxW = isLeft ? anchorX : 1 - anchorX;
+        const maxH = isTop ? anchorY : 1 - anchorY;
+
+        const clampedMaxW = Math.min(maxW, maxH * normRatio);
+        const minW = Math.min(clampedMaxW, Math.max(minFrac, minFrac * normRatio));
+
+        nw = Math.max(minW, Math.min(clampedMaxW, nw));
         nh = nw / normRatio;
-        if (d.mode === "nw" || d.mode === "ne") {
-          y0 = Math.max(0, y1 - nh);
-          nh = y1 - y0;
-          nw = nh * normRatio;
-        } else {
-          if (y0 + nh > 1) {
-            nh = 1 - y0;
-            nw = nh * normRatio;
-          }
-        }
-        if (x0 + nw > 1) {
-          nw = 1 - x0;
-          nh = nw / normRatio;
-        }
+
+        x0 = isLeft ? anchorX - nw : anchorX;
+        y0 = isTop ? anchorY - nh : anchorY;
+
+        setCrop({ x: x0, y: y0, w: nw, h: nh });
+        return;
       }
 
       setCrop({ x: x0, y: y0, w: Math.max(minFrac, nw), h: Math.max(minFrac, nh) });

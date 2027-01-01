@@ -62,6 +62,23 @@ interface ChatMessage {
   canRollback?: boolean;
 }
 
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*\n]+\*\*|\*[^\s*](?:[^*\n]*[^\s*])?\*)/g);
+  return parts.map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={i} className="font-semibold">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return <em key={i}>{part.slice(1, -1)}</em>;
+    }
+    return part;
+  });
+}
+
 export function FormaAiCopilot({
   pdfBytes,
   fileName,
@@ -981,7 +998,9 @@ export function FormaAiCopilot({
                       : "bg-slate-100 dark:bg-slate-800/90 text-slate-800 dark:text-slate-200 rounded-bl-none border border-slate-200/60 dark:border-slate-700/60 shadow-sm"
                   }`}
                 >
-                  <div className="whitespace-pre-wrap">{msg.text}</div>
+                  <div className="whitespace-pre-wrap">
+                    {msg.sender === "assistant" ? renderInlineMarkdown(msg.text) : msg.text}
+                  </div>
 
                   {/* Pending Action Plan / Preview Card */}
                   {msg.plan && (

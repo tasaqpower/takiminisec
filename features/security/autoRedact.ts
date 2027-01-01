@@ -84,6 +84,65 @@ export function maskEntityValue(type: EntityType, value: string): string {
   }
 }
 
+function approxCharWeight(ch: string): number {
+  if (" .,;:!'|".includes(ch)) return 0.32;
+  if ("ijltfr1I()[]-".includes(ch)) return 0.52;
+  if ("WM@%mw".includes(ch)) return 1.28;
+  if (ch >= "A" && ch <= "Z") return 1.08;
+  if ("ÇĞİÖŞÜ".includes(ch)) return 1.08;
+  if (ch >= "0" && ch <= "9") return 1.0;
+  return 0.92;
+}
+
+function computeSubstringRect(
+  str: string,
+  matchStart: number,
+  matchLen: number,
+  vx: number,
+  itemY: number,
+  itemW: number,
+  itemH: number
+): { x: number; y: number; width: number; height: number } {
+  if (matchStart <= 0 && matchLen >= str.length) {
+    return {
+      x: Math.max(0, vx - 2),
+      y: Math.max(0, itemY - 2),
+      width: itemW + 4,
+      height: itemH + 4,
+    };
+  }
+
+  let totalWeight = 0;
+  let prefixWeight = 0;
+  let matchWeight = 0;
+  const end = matchStart + matchLen;
+  for (let c = 0; c < str.length; c++) {
+    const w = approxCharWeight(str[c]);
+    totalWeight += w;
+    if (c < matchStart) prefixWeight += w;
+    else if (c < end) matchWeight += w;
+  }
+  if (totalWeight <= 0) {
+    return {
+      x: Math.max(0, vx - 2),
+      y: Math.max(0, itemY - 2),
+      width: itemW + 4,
+      height: itemH + 4,
+    };
+  }
+
+  const startX = vx + (prefixWeight / totalWeight) * itemW;
+  const matchW = (matchWeight / totalWeight) * itemW;
+  const hasPrefixBefore = str.slice(0, matchStart).trim().length > 0;
+  const leftPad = hasPrefixBefore ? 0.5 : 2;
+  return {
+    x: Math.max(0, startX - leftPad),
+    y: Math.max(0, itemY - 2),
+    width: Math.max(4, matchW + leftPad + 2.5),
+    height: itemH + 4,
+  };
+}
+
 export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise<DetectedEntity[]> {
   if (typeof (Promise as any).withResolvers === 'undefined') {
     (Promise as any).withResolvers = function () {
@@ -107,109 +166,115 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
     }
   }
 
-  const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice(0) }).promise;
+  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
   const detected: DetectedEntity[] = [];
 
-  for (let p = 1; p <= doc.numPages; p++) {
-    const page = await doc.getPage(p);
-    const viewport = page.getViewport({ scale: 1 });
-    const textContent = await page.getTextContent();
-    const items = textContent.items as any[];
+  try {
+    const doc = await loadingTask.promise;
 
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (!item.str || !item.transform) continue;
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const viewport = page.getViewport({ scale: 1 });
+      const textContent = await page.getTextContent();
+      const items = textContent.items as any[];
 
-      const str = item.str;
-      const [scaleX, , , scaleY, tx, ty] = item.transform;
-      const [vx, vy] = viewport.convertToViewportPoint(tx, ty);
-      const itemW = Math.abs(item.width || item.str.length * Math.abs(scaleX) * 0.6);
-      const itemH = Math.abs(item.height || Math.abs(scaleY));
-      const itemY = vy - itemH;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item.str || !item.transform) continue;
 
-      const rect = {
-        x: Math.max(0, vx - 2),
-        y: Math.max(0, itemY - 2),
-        width: itemW + 4,
-        height: itemH + 4
-      };
+        const str = item.str;
+        const [scaleX, , , scaleY, tx, ty] = item.transform;
+        const [vx, vy] = viewport.convertToViewportPoint(tx, ty);
+        const itemW = Math.abs(item.width || item.str.length * Math.abs(scaleX) * 0.6);
+        const itemH = Math.abs(item.height || Math.abs(scaleY));
+        const itemY = vy - itemH;
 
-      const tcknMatches = str.match(/\b[1-9][0-9]{10}\b/g) || [];
-      for (const m of tcknMatches) {
-        if (validateTckn(m)) {
+        for (const match of str.matchAll(/\b[1-9][0-9]{10}\b/g)) {
+          const m = match[0];
+          if (validateTckn(m)) {
+            const idx = match.index ?? 0;
+            detected.push({
+              id: `tckn_${p}_${i}_${m}`,
+              type: 'tckn',
+              label: 'T.C. Kimlik No',
+              value: m,
+              maskedValue: maskEntityValue('tckn', m),
+              page: p - 1,
+              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              selected: true
+            });
+          }
+        }
+
+        for (const match of str.matchAll(/\bTR[0-9]{2}\s?(?:[0-9]{4}\s?){5}[0-9]{2}\b/gi)) {
+          const m = match[0];
+          if (validateIban(m)) {
+            const idx = match.index ?? 0;
+            detected.push({
+              id: `iban_${p}_${i}_${m}`,
+              type: 'iban',
+              label: 'Banka IBAN',
+              value: m,
+              maskedValue: maskEntityValue('iban', m),
+              page: p - 1,
+              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              selected: true
+            });
+          }
+        }
+
+        for (const match of str.matchAll(/\b(?:\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}|4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|6(?:011|5[0-9]{2})[0-9]{12}|3[47][0-9]{13})\b/g)) {
+          const m = match[0];
+          if (validateCreditCard(m)) {
+            const idx = match.index ?? 0;
+            detected.push({
+              id: `card_${p}_${i}_${m}`,
+              type: 'creditCard',
+              label: 'Kredi / Banka Kartı',
+              value: m,
+              maskedValue: maskEntityValue('creditCard', m),
+              page: p - 1,
+              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              selected: true
+            });
+          }
+        }
+
+        for (const match of str.matchAll(/\b(?:(?:\+?90\s?)|0)?5[0-9]{2}[\s.-]?[0-9]{3}[\s.-]?[0-9]{2}[\s.-]?[0-9]{2}\b/g)) {
+          const m = match[0];
+          const idx = match.index ?? 0;
           detected.push({
-            id: `tckn_${p}_${i}_${m}`,
-            type: 'tckn',
-            label: 'T.C. Kimlik No',
+            id: `phone_${p}_${i}_${m}`,
+            type: 'phone',
+            label: 'Telefon Numarası',
             value: m,
-            maskedValue: maskEntityValue('tckn', m),
+            maskedValue: maskEntityValue('phone', m),
             page: p - 1,
-            rect,
+            rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
             selected: true
           });
         }
-      }
 
-      const ibanMatches = str.match(/\bTR[0-9]{2}\s?(?:[0-9]{4}\s?){5}[0-9]{2}\b/gi) || [];
-      for (const m of ibanMatches) {
-        if (validateIban(m)) {
+        for (const match of str.matchAll(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g)) {
+          const m = match[0];
+          const idx = match.index ?? 0;
           detected.push({
-            id: `iban_${p}_${i}_${m}`,
-            type: 'iban',
-            label: 'Banka IBAN',
+            id: `email_${p}_${i}_${m}`,
+            type: 'email',
+            label: 'E-Posta Adresi',
             value: m,
-            maskedValue: maskEntityValue('iban', m),
+            maskedValue: maskEntityValue('email', m),
             page: p - 1,
-            rect,
+            rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
             selected: true
           });
         }
-      }
-
-      const cardMatches = str.match(/\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|6(?:011|5[0-9]{2})[0-9]{12}|3[47][0-9]{13})\b/g) || [];
-      for (const m of cardMatches) {
-        if (validateCreditCard(m)) {
-          detected.push({
-            id: `card_${p}_${i}_${m}`,
-            type: 'creditCard',
-            label: 'Kredi / Banka Kartı',
-            value: m,
-            maskedValue: maskEntityValue('creditCard', m),
-            page: p - 1,
-            rect,
-            selected: true
-          });
-        }
-      }
-
-      const phoneMatches = str.match(/\b(?:(?:\+?90\s?)|0)?5[0-9]{2}[\s.-]?[0-9]{3}[\s.-]?[0-9]{2}[\s.-]?[0-9]{2}\b/g) || [];
-      for (const m of phoneMatches) {
-        detected.push({
-          id: `phone_${p}_${i}_${m}`,
-          type: 'phone',
-          label: 'Telefon Numarası',
-          value: m,
-          maskedValue: maskEntityValue('phone', m),
-          page: p - 1,
-          rect,
-          selected: true
-        });
-      }
-
-      const emailMatches = str.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g) || [];
-      for (const m of emailMatches) {
-        detected.push({
-          id: `email_${p}_${i}_${m}`,
-          type: 'email',
-          label: 'E-Posta Adresi',
-          value: m,
-          maskedValue: maskEntityValue('email', m),
-          page: p - 1,
-          rect,
-          selected: true
-        });
       }
     }
+  } finally {
+    try {
+      await loadingTask.destroy();
+    } catch {}
   }
 
   const unique: DetectedEntity[] = [];

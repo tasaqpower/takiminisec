@@ -48,6 +48,29 @@ function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array {
 }
 
 /**
+ * Formats a PDF date string (e.g. `D:20261230151016Z` or `D:20261230151016+03'00'`)
+ * into a human-readable Turkish timestamp (`30.12.2026 15:10 UTC`).
+ */
+export function formatPdfSignatureDate(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const m = trimmed.match(
+    /^D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(?:\d{2})?(Z|[+-]\d{2}'?\d{2}'?)?$/i
+  );
+  if (!m) return trimmed;
+  const [, yyyy, mm, dd, hh, min, tzRaw] = m;
+  let tzLabel = 'UTC';
+  if (tzRaw && tzRaw.toUpperCase() !== 'Z') {
+    const cleaned = tzRaw.replace(/'/g, '');
+    const sign = cleaned[0];
+    const tzH = cleaned.slice(1, 3);
+    const tzM = cleaned.slice(3, 5) || '00';
+    tzLabel = `UTC${sign}${tzH}:${tzM}`;
+  }
+  return `${dd}.${mm}.${yyyy} ${hh}:${min} ${tzLabel}`;
+}
+
+/**
  * Generates a cryptographically secure random password using crypto.getRandomValues
  */
 export function generateSecurePassword(length = 16): string {
@@ -193,15 +216,18 @@ export async function signPdf(
 
   const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const now = new Date();
+  const pageCount = Math.max(1, doc.getPageCount());
+  const targetPageIdx = options.visual?.showVisual
+    ? Math.min(Math.max(0, options.visual.pageIndex || 0), pageCount - 1)
+    : 0;
+  const targetPage = doc.getPage(targetPageIdx);
 
   // Draw visual signature box with native Unicode TTF font (Turkish-safe!)
   if (options.visual?.showVisual) {
     const fonts = await embedUnicodeFontSet(doc, true);
-    const pIdx = Math.min(Math.max(0, options.visual.pageIndex || 0), doc.getPageCount() - 1);
-    const page = doc.getPage(pIdx);
     const { x, y, width, height } = options.visual;
 
-    page.drawRectangle({
+    targetPage.drawRectangle({
       x,
       y,
       width,
@@ -211,7 +237,7 @@ export async function signPdf(
       color: rgb(0.96, 0.98, 1.0),
     });
 
-    page.drawText(safePdfDrawText('DİJİTAL İMZA İLE TASDİKLENMİŞTİR', fonts.isUnicode), {
+    targetPage.drawText(safePdfDrawText('DİJİTAL İMZA İLE TASDİKLENMİŞTİR', fonts.isUnicode), {
       x: x + 12,
       y: y + height - 20,
       size: 9.5,
@@ -219,7 +245,7 @@ export async function signPdf(
       color: rgb(0.1, 0.3, 0.7),
     });
 
-    page.drawText(safePdfDrawText(`İmzalayan: ${signerName}`, fonts.isUnicode), {
+    targetPage.drawText(safePdfDrawText(`İmzalayan: ${signerName}`, fonts.isUnicode), {
       x: x + 12,
       y: y + height - 36,
       size: 9,
@@ -228,7 +254,7 @@ export async function signPdf(
     });
 
     if (options.reason) {
-      page.drawText(safePdfDrawText(`Sebep: ${options.reason}`, fonts.isUnicode), {
+      targetPage.drawText(safePdfDrawText(`Sebep: ${options.reason}`, fonts.isUnicode), {
         x: x + 12,
         y: y + height - 50,
         size: 8,
@@ -238,7 +264,7 @@ export async function signPdf(
     }
 
     const dateStr = now.toLocaleDateString('tr-TR') + ' ' + now.toLocaleTimeString('tr-TR');
-    page.drawText(safePdfDrawText(`Tarih: ${dateStr} (ISO 32000)`, fonts.isUnicode), {
+    targetPage.drawText(safePdfDrawText(`Tarih: ${dateStr} (ISO 32000)`, fonts.isUnicode), {
       x: x + 12,
       y: y + 10,
       size: 8,
@@ -247,7 +273,8 @@ export async function signPdf(
     });
   }
 
-  // Signature Dictionary Placeholder (8192 hex chars = 4 KB capacity for larger cert chains)
+  // ISO 32000-1 Signature Value Dictionary (/Type /Sig)
+  // 8192 hex chars = 4 KB capacity for larger cert chains
   const placeholderHexLen = 8192;
   const placeholderHex = '0'.repeat(placeholderHexLen);
 
@@ -261,7 +288,7 @@ export async function signPdf(
   const sigDict = doc.context.obj({
     Type: 'Sig',
     Filter: 'Adobe.PPKLite',
-    Subtype: 'adbe.pkcs7.detached',
+    SubFilter: 'adbe.pkcs7.detached',
     ByteRange: brArr,
     Contents: PDFHexString.of(placeholderHex),
     Reason: pdfUnicodeString(options.reason || 'Doküman Aslı Tasdiki'),
@@ -272,19 +299,53 @@ export async function signPdf(
 
   const sigDictRef = doc.context.register(sigDict);
 
-  // Preserve existing AcroForm fields when attaching digital signature
+  // Separate Signature Field Widget Annotation (/Type /Annot, /Subtype /Widget, /FT /Sig, /T, /V)
   const existingAcroForm = doc.catalog.lookupMaybe(PDFName.of('AcroForm'), PDFDict);
+  const existingFields = existingAcroForm?.lookupMaybe(PDFName.of('Fields'), PDFArray);
+  const sigIndex = (existingFields ? existingFields.size() : 0) + 1;
+  const sigFieldName = `Signature_${sigIndex}_${now.getTime().toString(36)}`;
+
+  const widgetRect = options.visual?.showVisual
+    ? [
+        options.visual.x,
+        options.visual.y,
+        options.visual.x + options.visual.width,
+        options.visual.y + options.visual.height,
+      ]
+    : [0, 0, 0, 0];
+
+  const sigWidget = doc.context.obj({
+    Type: 'Annot',
+    Subtype: 'Widget',
+    FT: 'Sig',
+    T: pdfUnicodeString(sigFieldName),
+    V: sigDictRef,
+    Rect: widgetRect,
+    P: targetPage.ref,
+    F: 132,
+  });
+
+  const sigWidgetRef = doc.context.register(sigWidget);
+
+  // Attach Signature Widget to target page's /Annots array
+  const existingAnnots = targetPage.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+  if (existingAnnots) {
+    existingAnnots.push(sigWidgetRef);
+  } else {
+    targetPage.node.set(PDFName.of('Annots'), doc.context.obj([sigWidgetRef]));
+  }
+
+  // Preserve existing AcroForm fields and register valid /FT /Sig field widget in /AcroForm /Fields
   if (existingAcroForm) {
-    const existingFields = existingAcroForm.lookupMaybe(PDFName.of('Fields'), PDFArray);
     if (existingFields) {
-      existingFields.push(sigDictRef);
+      existingFields.push(sigWidgetRef);
     } else {
-      existingAcroForm.set(PDFName.of('Fields'), doc.context.obj([sigDictRef]));
+      existingAcroForm.set(PDFName.of('Fields'), doc.context.obj([sigWidgetRef]));
     }
     existingAcroForm.set(PDFName.of('SigFlags'), PDFNumber.of(3));
   } else {
     const acroForm = doc.context.obj({
-      Fields: [sigDictRef],
+      Fields: [sigWidgetRef],
       SigFlags: 3,
     });
     doc.catalog.set(PDFName.of('AcroForm'), doc.context.register(acroForm));
@@ -445,11 +506,15 @@ export async function verifyPdfSignatures(
         isTampered = true;
       }
 
-      // Inspect surrounding signature dictionary window (before b1 and after b2)
+      // Inspect surrounding signature dictionary window (isolated to the enclosing << ... >> dict)
+      const beforeChunk = pdfString.slice(Math.max(0, b1 - 1000), b1);
+      const afterChunk = pdfString.slice(b2, Math.min(pdfString.length, b2 + 1000));
+      const dictStart = beforeChunk.lastIndexOf('<<');
+      const dictEnd = afterChunk.indexOf('>>');
       const dictWindow =
-        pdfString.slice(Math.max(0, b1 - 600), b1) +
+        (dictStart !== -1 ? beforeChunk.slice(dictStart) : beforeChunk) +
         ' ' +
-        pdfString.slice(b2, Math.min(pdfString.length, b2 + 600));
+        (dictEnd !== -1 ? afterChunk.slice(0, dictEnd + 2) : afterChunk);
 
       const decodeSigField = (win: string, key: string): string | undefined => {
         const hexRe = new RegExp(`\\/${key}\\s*<([0-9A-Fa-f]+)>`);
@@ -467,7 +532,7 @@ export async function verifyPdfSignatures(
       const parsedName = decodeSigField(dictWindow, 'Name');
       const parsedReason = decodeSigField(dictWindow, 'Reason');
       const parsedLocation = decodeSigField(dictWindow, 'Location');
-      const parsedTime = decodeSigField(dictWindow, 'M');
+      const parsedTime = formatPdfSignatureDate(decodeSigField(dictWindow, 'M'));
 
       results.push({
         isSigned: true,

@@ -1,4 +1,4 @@
-import { PDFDocument, rgb, degrees } from 'pdf-lib';
+import { PDFDocument, PDFPage, rgb, degrees } from 'pdf-lib';
 import { embedUnicodeFont, parseColorToRgbComponents, safePdfDrawText } from '../../lib/pdf-unicode-font.ts';
 import type { PageDecorationConfig, PageNumberFormat, NinePosition } from './decorationTypes';
 
@@ -46,18 +46,107 @@ export function formatPageNumber(num: number, format: PageNumberFormat): string 
   }
 }
 
+interface VisualPageGeometry {
+  visW: number;
+  visH: number;
+  pageRot: number;
+  visualToPdf: (vx: number, vy: number) => { x: number; y: number };
+}
+
+/**
+ * Computes visible page dimensions (respecting CropBox origin/size and inherent `/Rotate`)
+ * and provides an exact visual-bottom-left -> raw PDF user-space point mapper.
+ */
+function getVisualPageGeometry(page: PDFPage): VisualPageGeometry {
+  const mediaBox = page.getMediaBox();
+  const cropBox = page.getCropBox();
+  const boxX = Number.isFinite(cropBox.x) ? cropBox.x : mediaBox.x;
+  const boxY = Number.isFinite(cropBox.y) ? cropBox.y : mediaBox.y;
+  const boxW = cropBox.width > 0 ? cropBox.width : mediaBox.width;
+  const boxH = cropBox.height > 0 ? cropBox.height : mediaBox.height;
+
+  const rawAngle = page.getRotation().angle || 0;
+  const pageRot = (((Math.round(rawAngle / 90) * 90) % 360) + 360) % 360;
+
+  if (pageRot === 90) {
+    return {
+      visW: boxH,
+      visH: boxW,
+      pageRot: 90,
+      visualToPdf: (vx, vy) => ({
+        x: boxX + boxW - vy,
+        y: boxY + vx,
+      }),
+    };
+  }
+  if (pageRot === 180) {
+    return {
+      visW: boxW,
+      visH: boxH,
+      pageRot: 180,
+      visualToPdf: (vx, vy) => ({
+        x: boxX + boxW - vx,
+        y: boxY + boxH - vy,
+      }),
+    };
+  }
+  if (pageRot === 270) {
+    return {
+      visW: boxH,
+      visH: boxW,
+      pageRot: 270,
+      visualToPdf: (vx, vy) => ({
+        x: boxX + vy,
+        y: boxY + boxH - vx,
+      }),
+    };
+  }
+
+  return {
+    visW: boxW,
+    visH: boxH,
+    pageRot: 0,
+    visualToPdf: (vx, vy) => ({
+      x: boxX + vx,
+      y: boxY + vy,
+    }),
+  };
+}
+
+/**
+ * Given a target visual center (cx, cy) for a box of size (w, h) rotated counter-clockwise
+ * by `thetaDeg` in visual coordinates, returns the visual origin (ox, oy) so the rotated box
+ * stays centered at (cx, cy).
+ */
+function centeredRotatedOrigin(
+  cx: number,
+  cy: number,
+  w: number,
+  h: number,
+  thetaDeg: number
+): { ox: number; oy: number } {
+  const rad = (thetaDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return {
+    ox: cx - (w / 2) * cos + (h / 2) * sin,
+    oy: cy - (w / 2) * sin - (h / 2) * cos,
+  };
+}
+
 export async function applyPageDecorations(
   pdfBytes: Uint8Array,
   config: PageDecorationConfig
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-  const { font, isUnicode } = await embedUnicodeFont(pdfDoc, 'regular', true);
+  // Use subset: false so all Turkish/Unicode glyphs remain cleanly encoded across PDF viewers
+  const { font, isUnicode } = await embedUnicodeFont(pdfDoc, 'regular', false);
   const pageCount = pdfDoc.getPageCount();
 
   const now = new Date();
   const dateStr = now.toLocaleDateString('tr-TR');
   const timeStr = now.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
-  const fileNameStr = config.fileName || 'belge.pdf';
+  const fileNameStr = (config.fileName || '').trim() || 'belge.pdf';
 
   // Pre-embed watermark image if configured
   let embeddedImage: any = null;
@@ -75,7 +164,7 @@ export async function applyPageDecorations(
 
   for (let i = 0; i < pageCount; i++) {
     const page = pdfDoc.getPage(i);
-    const { width, height } = page.getSize();
+    const { visW, visH, pageRot, visualToPdf } = getVisualPageGeometry(page);
     const pageNum1Based = i + 1;
 
     // 1. WATERMARK
@@ -88,7 +177,12 @@ export async function applyPageDecorations(
       else if (scope === 'custom' && customPages?.includes(pageNum1Based)) shouldApply = true;
 
       if (shouldApply) {
-        const rot = degrees(config.watermark.rotation || 45);
+        // Nullish coalescing so rotation = 0 renders genuinely horizontal (0°), never falling back to 45°!
+        const userRotDeg =
+          typeof config.watermark.rotation === 'number' && Number.isFinite(config.watermark.rotation)
+            ? config.watermark.rotation
+            : 45;
+        const pdfRot = degrees(pageRot + userRotDeg);
         const wmColor = parseColorToRgbComponents(config.watermark.color || '#94a3b8');
         const opacity = Math.min(1, Math.max(0.01, config.watermark.opacity ?? 0.2));
 
@@ -96,67 +190,75 @@ export async function applyPageDecorations(
           const text = safePdfDrawText(config.watermark.text, isUnicode);
           const fontSize = config.watermark.fontSize || 48;
           const textWidth = font.widthOfTextAtSize(text, fontSize);
+          const capHeight = fontSize * 0.72;
 
           if (config.watermark.tile) {
             const stepX = Math.max(150, textWidth + 60);
             const stepY = 160;
-            for (let ty = 60; ty < height; ty += stepY) {
-              for (let tx = 40; tx < width; tx += stepX) {
+            for (let ty = 60; ty < visH; ty += stepY) {
+              for (let tx = 40; tx < visW; tx += stepX) {
+                const pt = visualToPdf(tx, ty);
                 page.drawText(text, {
-                  x: tx,
-                  y: ty,
+                  x: pt.x,
+                  y: pt.y,
                   size: fontSize,
                   font,
                   color: rgb(wmColor.r, wmColor.g, wmColor.b),
                   opacity,
-                  rotate: rot,
+                  rotate: pdfRot,
                 });
               }
             }
           } else {
-            const posX = (width * (config.watermark.position?.xPercent ?? 50)) / 100 - textWidth / 2;
-            const posY = (height * (config.watermark.position?.yPercent ?? 50)) / 100;
+            const cx = (visW * (config.watermark.position?.xPercent ?? 50)) / 100;
+            const cy = (visH * (config.watermark.position?.yPercent ?? 50)) / 100;
+            const { ox, oy } = centeredRotatedOrigin(cx, cy, textWidth, capHeight, userRotDeg);
+            const pt = visualToPdf(ox, oy);
 
             page.drawText(text, {
-              x: posX,
-              y: posY,
+              x: pt.x,
+              y: pt.y,
               size: fontSize,
               font,
               color: rgb(wmColor.r, wmColor.g, wmColor.b),
               opacity,
-              rotate: rot,
+              rotate: pdfRot,
             });
           }
         } else if (config.watermark.type === 'image' && embeddedImage) {
-          const imgW = embeddedImage.width * ((config.watermark.fontSize || 100) / 100);
-          const imgH = embeddedImage.height * ((config.watermark.fontSize || 100) / 100);
+          const scaleFactor = (config.watermark.fontSize || 100) / 100;
+          const imgW = embeddedImage.width * scaleFactor;
+          const imgH = embeddedImage.height * scaleFactor;
 
           if (config.watermark.tile) {
-            const stepX = imgW + 60;
-            const stepY = imgH + 60;
-            for (let ty = 60; ty < height; ty += stepY) {
-              for (let tx = 40; tx < width; tx += stepX) {
+            const stepX = Math.max(60, imgW + 60);
+            const stepY = Math.max(60, imgH + 60);
+            for (let ty = 60; ty < visH; ty += stepY) {
+              for (let tx = 40; tx < visW; tx += stepX) {
+                const pt = visualToPdf(tx, ty);
                 page.drawImage(embeddedImage, {
-                  x: tx,
-                  y: ty,
+                  x: pt.x,
+                  y: pt.y,
                   width: imgW,
                   height: imgH,
                   opacity,
-                  rotate: rot,
+                  rotate: pdfRot,
                 });
               }
             }
           } else {
-            const posX = (width * (config.watermark.position?.xPercent ?? 50)) / 100 - imgW / 2;
-            const posY = (height * (config.watermark.position?.yPercent ?? 50)) / 100 - imgH / 2;
+            const cx = (visW * (config.watermark.position?.xPercent ?? 50)) / 100;
+            const cy = (visH * (config.watermark.position?.yPercent ?? 50)) / 100;
+            const { ox, oy } = centeredRotatedOrigin(cx, cy, imgW, imgH, userRotDeg);
+            const pt = visualToPdf(ox, oy);
 
             page.drawImage(embeddedImage, {
-              x: posX,
-              y: posY,
+              x: pt.x,
+              y: pt.y,
               width: imgW,
               height: imgH,
               opacity,
-              rotate: rot,
+              rotate: pdfRot,
             });
           }
         }
@@ -171,11 +273,12 @@ export async function applyPageDecorations(
 
       if (!(pn.excludeCover && isCover) && pageNum1Based >= startsAt) {
         const offset = pageNum1Based - startsAt;
-        const currentVal = (pn.startNumber || 1) + offset;
+        const currentVal = (pn.startNumber ?? 1) + offset;
         const formattedNum = formatPageNumber(currentVal, pn.format);
         const rawText = (pn.template || '{n}')
-          .replace(/{n}/g, formattedNum)
-          .replace(/{total}/g, String(pageCount));
+          .replace(/\{n\}/gi, formattedNum)
+          .replace(/\{total\}|\{toplam\}/gi, String(pageCount))
+          .replace(/\{dosya\}|\{filename\}/gi, fileNameStr);
         const text = safePdfDrawText(rawText, isUnicode);
 
         const fontSize = pn.fontSize || 10;
@@ -183,24 +286,26 @@ export async function applyPageDecorations(
         const margin = pn.margin ?? 24;
         const col = parseColorToRgbComponents(pn.color || '#475569');
 
-        let x = margin;
-        let y = margin;
+        let vx = margin;
+        let vy = margin;
 
         const pos: NinePosition = pn.position || 'bottom-center';
-        if (pos.includes('left')) x = margin;
-        else if (pos.includes('center')) x = (width - textWidth) / 2;
-        else if (pos.includes('right')) x = width - margin - textWidth;
+        if (pos.includes('left')) vx = margin;
+        else if (pos.includes('center')) vx = (visW - textWidth) / 2;
+        else if (pos.includes('right')) vx = visW - margin - textWidth;
 
-        if (pos.startsWith('top')) y = height - margin - fontSize;
-        else if (pos.startsWith('middle')) y = (height - fontSize) / 2;
-        else if (pos.startsWith('bottom')) y = margin;
+        if (pos.startsWith('top')) vy = visH - margin - fontSize;
+        else if (pos.startsWith('middle')) vy = (visH - fontSize) / 2;
+        else if (pos.startsWith('bottom')) vy = margin;
 
+        const pt = visualToPdf(vx, vy);
         page.drawText(text, {
-          x,
-          y,
+          x: pt.x,
+          y: pt.y,
           size: fontSize,
           font,
           color: rgb(col.r, col.g, col.b),
+          rotate: degrees(pageRot),
         });
       }
     }
@@ -218,11 +323,11 @@ export async function applyPageDecorations(
         const replaceVars = (template: string) => {
           if (!template) return '';
           const replaced = template
-            .replace(/{tarih}|{date}/g, dateStr)
-            .replace(/{saat}|{time}/g, timeStr)
-            .replace(/{dosya}|{filename}/g, fileNameStr)
-            .replace(/{sayfa}|{page}/g, String(pageNum1Based))
-            .replace(/{toplam}|{total}/g, String(pageCount));
+            .replace(/\{tarih\}|\{date\}/gi, dateStr)
+            .replace(/\{saat\}|\{time\}/gi, timeStr)
+            .replace(/\{dosya\}|\{filename\}/gi, fileNameStr)
+            .replace(/\{sayfa\}|\{page\}/gi, String(pageNum1Based))
+            .replace(/\{toplam\}|\{total\}/gi, String(pageCount));
           return safePdfDrawText(replaced, isUnicode);
         };
 
@@ -230,18 +335,20 @@ export async function applyPageDecorations(
           const t = replaceVars(str);
           if (!t) return;
           const tw = font.widthOfTextAtSize(t, fontSize);
-          let x = margin;
-          if (xPos === 'center') x = (width - tw) / 2;
-          else if (xPos === 'right') x = width - margin - tw;
+          let vx = margin;
+          if (xPos === 'center') vx = (visW - tw) / 2;
+          else if (xPos === 'right') vx = visW - margin - tw;
 
-          const y = isTop ? height - margin - fontSize : margin;
+          const vy = isTop ? visH - margin - fontSize : margin;
+          const pt = visualToPdf(vx, vy);
 
           page.drawText(t, {
-            x,
-            y,
+            x: pt.x,
+            y: pt.y,
             size: fontSize,
             font,
             color: rgb(col.r, col.g, col.b),
+            rotate: degrees(pageRot),
           });
         };
 

@@ -1,3 +1,11 @@
+export interface SplitTextSegment {
+  item: any;
+  matchStartInItem: number;
+  matchEndInItem: number;
+  prefix: string;
+  suffix: string;
+}
+
 export interface SearchMatch {
   id: string;
   pageIndex: number;
@@ -5,6 +13,7 @@ export interface SearchMatch {
   editableTextId?: string;
   editableText?: any;
   splitEditableTexts?: any[];
+  splitSegments?: SplitTextSegment[];
   sourceText: string;
   matchStart: number;
   matchLength: number;
@@ -19,16 +28,103 @@ export interface SearchOptions {
   pageScope?: number[];
 }
 
+const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+const UNICODE_COMBINING_MARK_RE = /\p{M}/u;
+
+function isUnicodeWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && UNICODE_WORD_CHAR_RE.test(ch));
+}
+
+function getCharBefore(text: string, index: number): string | undefined {
+  if (index <= 0) return undefined;
+  let pos = index - 1;
+  // Walk past trailing combining marks so base letter is inspected
+  while (pos > 0 && UNICODE_COMBINING_MARK_RE.test(text[pos])) {
+    pos--;
+  }
+  const code = text.charCodeAt(pos);
+  if (code >= 0xdc00 && code <= 0xdfff && pos > 0) {
+    const hi = text.charCodeAt(pos - 1);
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      return text.slice(pos - 1, pos + 1);
+    }
+  }
+  return text[pos];
+}
+
+function getCharAt(text: string, index: number): string | undefined {
+  if (index < 0 || index >= text.length) return undefined;
+  // If index points at a combining mark, it's attached to the previous letter (still inside word!)
+  if (UNICODE_COMBINING_MARK_RE.test(text[index])) {
+    return "a"; // treat attached combining mark as word-continuing
+  }
+  const cp = text.codePointAt(index);
+  if (cp === undefined) return undefined;
+  return String.fromCodePoint(cp);
+}
+
+/**
+ * Builds a Turkish-aware case-folded string alongside a UTF-16 offset map back to the original string.
+ * Guarantees I->ı, İ->i, NFD I\u0307->i, Ş/ş, Ğ/ğ, Ü/ü, Ö/ö, Ç/ç never skew substring offsets.
+ */
+function buildTurkishNormalizedMap(
+  text: string,
+  caseSensitive: boolean
+): { norm: string; map: number[] } {
+  if (caseSensitive) {
+    const map = new Array<number>(text.length + 1);
+    for (let i = 0; i <= text.length; i++) map[i] = i;
+    return { norm: text, map };
+  }
+
+  let norm = "";
+  const map: number[] = [];
+
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    // Handle decomposed dotted I/i (I + U+0307 or i + U+0307) as a single 'i'
+    if ((ch === "I" || ch === "i") && text[i + 1] === "\u0307") {
+      map.push(i);
+      norm += "i";
+      i += 2;
+      continue;
+    }
+
+    const cp = text.codePointAt(i)!;
+    const charLen = cp > 0xffff ? 2 : 1;
+    const slice = text.slice(i, i + charLen);
+
+    let folded: string;
+    if (slice === "\u0130") {
+      folded = "i"; // Turkish dotted capital İ -> i (never i\u0307)
+    } else if (slice === "I") {
+      folded = "\u0131"; // Turkish dotless capital I -> ı
+    } else {
+      folded = slice.toLocaleLowerCase("tr-TR");
+    }
+
+    for (let k = 0; k < folded.length; k++) {
+      map.push(i);
+    }
+    norm += folded;
+    i += charLen;
+  }
+
+  map.push(text.length);
+  return { norm, map };
+}
+
 /**
  * Normalizes text for Turkish-aware case-insensitive comparison
  */
 export function normalizeTurkish(text: string, caseSensitive: boolean): string {
   if (caseSensitive) return text;
-  return text.toLocaleLowerCase("tr-TR");
+  return buildTurkishNormalizedMap(text, false).norm;
 }
 
 /**
- * Finds all occurrences of query in a given text
+ * Finds all occurrences of query in a given text with proper Turkish case-folding
+ * and Unicode word-character boundary checks (/[\p{L}\p{N}_]/u).
  */
 export function findInString(
   text: string,
@@ -39,34 +135,143 @@ export function findInString(
 
   const matches: { start: number; length: number; matched: string }[] = [];
   const normalizedQuery = normalizeTurkish(query, options.caseSensitive);
-  const normalizedText = normalizeTurkish(text, options.caseSensitive);
+  if (!normalizedQuery) return [];
 
-  if (options.wholeWord) {
-    const escaped = normalizedQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const pattern = new RegExp(`(?<=^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, "gu");
+  const { norm: normalizedText, map } = buildTurkishNormalizedMap(text, options.caseSensitive);
 
-    let m: RegExpExecArray | null;
-    while ((m = pattern.exec(normalizedText)) !== null) {
-      matches.push({
-        start: m.index,
-        length: m[0].length,
-        matched: text.substring(m.index, m.index + m[0].length)
-      });
+  let searchPos = 0;
+  while ((searchPos = normalizedText.indexOf(normalizedQuery, searchPos)) !== -1) {
+    const normEnd = searchPos + normalizedQuery.length;
+    const origStart = map[searchPos];
+    const origEnd = map[normEnd] ?? text.length;
+    const origLength = origEnd - origStart;
+
+    if (options.wholeWord) {
+      const charBefore = getCharBefore(text, origStart);
+      const charAfter = getCharAt(text, origEnd);
+      if (isUnicodeWordChar(charBefore) || isUnicodeWordChar(charAfter)) {
+        searchPos += 1;
+        continue;
+      }
     }
-    return matches;
-  }
 
-  let index = 0;
-  while ((index = normalizedText.indexOf(normalizedQuery, index)) !== -1) {
     matches.push({
-      start: index,
-      length: query.length,
-      matched: text.substring(index, index + query.length)
+      start: origStart,
+      length: origLength,
+      matched: text.substring(origStart, origEnd)
     });
-    index += Math.max(1, query.length);
+
+    searchPos = normEnd > searchPos ? normEnd : searchPos + 1;
   }
 
   return matches;
+}
+
+function estimateSubBounds(item: any, startIdx: number, endIdx: number): { x: number; y: number; w: number; h: number } {
+  const totalLen = Math.max(1, (item.text || "").length);
+  const w = item.w || 100;
+  const h = item.h || 20;
+  const rStart = Math.max(0, Math.min(1, startIdx / totalLen));
+  const rEnd = Math.max(rStart, Math.min(1, endIdx / totalLen));
+  return {
+    x: (item.x || 0) + w * rStart,
+    y: item.y || 0,
+    w: Math.max(4, w * (rEnd - rStart)),
+    h
+  };
+}
+
+interface PositionedRunItem {
+  item: any;
+  startInRun: number;
+  endInRun: number;
+  joinerBefore: string;
+}
+
+/**
+ * Groups items on a page into contiguous visual runs on the same baseline,
+ * never gluing distant table columns across wide horizontal gaps.
+ */
+function buildVisualRuns(items: any[]): { text: string; entries: PositionedRunItem[] }[] {
+  if (items.length === 0) return [];
+
+  // Cluster items into visual lines by Y proximity
+  const sortedByY = [...items].sort((a, b) => (a.y || 0) - (b.y || 0));
+  const lines: any[][] = [];
+
+  for (const item of sortedByY) {
+    const itemY = item.y || 0;
+    const itemH = item.h || item.size || 12;
+    const threshold = Math.max(4, Math.min(8, itemH * 0.45));
+    let placed = false;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const refY = lines[i][0].y || 0;
+      if (Math.abs(itemY - refY) <= threshold) {
+        lines[i].push(item);
+        placed = true;
+        break;
+      }
+      if (itemY - refY > threshold * 2) break;
+    }
+    if (!placed) {
+      lines.push([item]);
+    }
+  }
+
+  const runs: { text: string; entries: PositionedRunItem[] }[] = [];
+
+  for (const line of lines) {
+    line.sort((a, b) => (a.x || 0) - (b.x || 0));
+
+    let curEntries: PositionedRunItem[] = [];
+    let curText = "";
+
+    for (const item of line) {
+      const text = String(item.text || "");
+      if (!text) continue;
+
+      if (curEntries.length === 0) {
+        curEntries.push({ item, startInRun: 0, endInRun: text.length, joinerBefore: "" });
+        curText = text;
+        continue;
+      }
+
+      const prev = curEntries[curEntries.length - 1].item;
+      const fontSize = Math.max(8, prev.size || item.size || prev.h || 12);
+      const prevEndX = (prev.x || 0) + (prev.w || 0);
+      const gap = (item.x || 0) - prevEndX;
+
+      // Wide horizontal gap -> separate table column / distinct field, do NOT merge into one run
+      const maxSpaceGap = Math.max(14, fontSize * 1.35);
+      const maxKerningGap = Math.max(1.8, fontSize * 0.16);
+
+      if (gap < -fontSize * 0.6 || gap > maxSpaceGap) {
+        runs.push({ text: curText, entries: curEntries });
+        curEntries = [{ item, startInRun: 0, endInRun: text.length, joinerBefore: "" }];
+        curText = text;
+        continue;
+      }
+
+      const prevEndsSpace = /\s$/.test(curText);
+      const nextStartsSpace = /^\s/.test(text);
+      const joiner = gap <= maxKerningGap || prevEndsSpace || nextStartsSpace ? "" : " ";
+
+      const startInRun = curText.length + joiner.length;
+      curText += joiner + text;
+      curEntries.push({
+        item,
+        startInRun,
+        endInRun: curText.length,
+        joinerBefore: joiner
+      });
+    }
+
+    if (curEntries.length > 0) {
+      runs.push({ text: curText, entries: curEntries });
+    }
+  }
+
+  return runs;
 }
 
 /**
@@ -109,96 +314,111 @@ export function searchInDocument(
     }
   }
 
-  // 2. Search in original PDF text items
+  // 2. Group original PDF text items by page and search via visual runs so:
+  //    - Single-item matches still respect cross-chunk whole-word boundaries (e.g. "Öğrenci"+"lik")
+  //    - Split-item matches obey Turkish case-folding + Unicode whole-word boundaries
+  //    - Split-item matches record EXACT matchStart/matchLength and minimal overlapping items
+  //      so adjacent tokens (e.g. "AKTİF" / "Öğrencilik") are NEVER corrupted!
   const pageGroups = new Map<number, any[]>();
   for (const item of originalTexts) {
     if (!item.text) continue;
     if (targetPages && !targetPages.has(item.page)) continue;
-
     if (!pageGroups.has(item.page)) pageGroups.set(item.page, []);
     pageGroups.get(item.page)!.push(item);
-
-    const hits = findInString(item.text, query, options);
-    for (let i = 0; i < hits.length; i++) {
-      const hit = hits[i];
-      results.push({
-        id: `match_orig_${item.id}_${hit.start}_${i}`,
-        pageIndex: item.page,
-        editableTextId: item.id,
-        editableText: item,
-        sourceText: item.text,
-        matchStart: hit.start,
-        matchLength: hit.length,
-        matchedSubstring: hit.matched,
-        bounds: {
-          x: item.x,
-          y: item.y,
-          w: item.w || 100,
-          h: item.h || 20
-        }
-      });
-    }
   }
 
-  // 3. Search split text items across adjacent chunks on the same page
-  const normQuery = normalizeTurkish(query.trim(), options.caseSensitive);
   for (const [pageIdx, items] of pageGroups.entries()) {
-    const sorted = [...items].sort((a, b) => {
-      const dy = (a.y || 0) - (b.y || 0);
-      if (Math.abs(dy) > 4) return dy;
-      return (a.x || 0) - (b.x || 0);
-    });
+    const runs = buildVisualRuns(items);
 
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const a = sorted[i];
-      const b = sorted[i + 1];
-      if (Math.abs((a.y || 0) - (b.y || 0)) <= 6 && (b.x || 0) >= (a.x || 0) - 2) {
-        const combined = `${a.text}${b.text}`;
-        const combinedWithSpace = `${a.text} ${b.text}`;
+    for (const run of runs) {
+      const hits = findInString(run.text, query, options);
+      for (let hIdx = 0; hIdx < hits.length; hIdx++) {
+        const hit = hits[hIdx];
+        const hitStart = hit.start;
+        const hitEnd = hit.start + hit.length;
 
-        const isMatchNoSpace = options.caseSensitive
-          ? combined.includes(query)
-          : normalizeTurkish(combined, false).includes(normQuery);
+        const overlapping = run.entries.filter(
+          (entry) => entry.endInRun > hitStart && entry.startInRun < hitEnd
+        );
+        if (overlapping.length === 0) continue;
 
-        const isMatchSpace = options.caseSensitive
-          ? combinedWithSpace.includes(query)
-          : normalizeTurkish(combinedWithSpace, false).includes(normQuery);
+        if (overlapping.length === 1) {
+          const entry = overlapping[0];
+          const item = entry.item;
+          const localStart = Math.max(0, hitStart - entry.startInRun);
+          const localEnd = Math.min(item.text.length, hitEnd - entry.startInRun);
+          const localLen = localEnd - localStart;
+          if (localLen <= 0) continue;
 
-        if (isMatchNoSpace || isMatchSpace) {
-          const alreadyMatched = results.some(
-            (r) => r.pageIndex === pageIdx && (r.editableTextId === a.id || r.editableTextId === b.id)
+          results.push({
+            id: `match_orig_${item.id}_${localStart}_${hIdx}`,
+            pageIndex: pageIdx,
+            editableTextId: item.id,
+            editableText: item,
+            sourceText: item.text,
+            matchStart: localStart,
+            matchLength: localLen,
+            matchedSubstring: item.text.substring(localStart, localEnd),
+            bounds: estimateSubBounds(item, localStart, localEnd)
+          });
+        } else {
+          // Genuine split match spanning 2+ contiguous items:
+          // Build exact sourceText over ONLY the overlapping items and exact matchStart/matchLength inside it.
+          const baseOffset = overlapping[0].startInRun;
+          const sliceEnd = overlapping[overlapping.length - 1].endInRun;
+          const sliceSourceText = run.text.substring(baseOffset, sliceEnd);
+          const localStart = hitStart - baseOffset;
+          const localLen = hit.length;
+
+          const splitSegments: SplitTextSegment[] = overlapping.map((entry) => {
+            const mStart = Math.max(0, hitStart - entry.startInRun);
+            const mEnd = Math.min(entry.item.text.length, hitEnd - entry.startInRun);
+            return {
+              item: entry.item,
+              matchStartInItem: mStart,
+              matchEndInItem: mEnd,
+              prefix: entry.item.text.slice(0, mStart),
+              suffix: entry.item.text.slice(mEnd)
+            };
+          });
+
+          // Tight highlight bounding box around ONLY the matched portion across the overlapping items
+          const segBounds = splitSegments.map((seg) =>
+            estimateSubBounds(seg.item, seg.matchStartInItem, seg.matchEndInItem)
           );
-          if (!alreadyMatched) {
-            const minX = Math.min(a.x, b.x);
-            const minY = Math.min(a.y, b.y);
-            const maxX = Math.max(a.x + (a.w || 50), b.x + (b.w || 50));
-            const maxH = Math.max(a.h || 16, b.h || 16);
+          const minX = Math.min(...segBounds.map((b) => b.x));
+          const minY = Math.min(...segBounds.map((b) => b.y));
+          const maxX = Math.max(...segBounds.map((b) => b.x + b.w));
+          const maxH = Math.max(...segBounds.map((b) => b.h));
 
-            results.push({
-              id: `match_split_${a.id}_${b.id}`,
-              pageIndex: pageIdx,
-              splitEditableTexts: [a, b],
-              sourceText: isMatchNoSpace ? combined : combinedWithSpace,
-              matchStart: 0,
-              matchLength: query.length,
-              matchedSubstring: isMatchNoSpace ? combined : combinedWithSpace,
-              bounds: {
-                x: minX,
-                y: minY,
-                w: maxX - minX,
-                h: maxH
-              }
-            });
-          }
+          const idPart = overlapping.map((e) => e.item.id).join("_");
+          results.push({
+            id: `match_split_${idPart}_${localStart}_${hIdx}`,
+            pageIndex: pageIdx,
+            splitEditableTexts: overlapping.map((e) => e.item),
+            splitSegments,
+            sourceText: sliceSourceText,
+            matchStart: localStart,
+            matchLength: localLen,
+            matchedSubstring: sliceSourceText.substring(localStart, localStart + localLen),
+            bounds: {
+              x: minX,
+              y: minY,
+              w: Math.max(6, maxX - minX),
+              h: maxH
+            }
+          });
         }
       }
     }
   }
 
-  // Sort matches by page then vertical position
+  // Sort matches by page, then vertical position, then horizontal position
   results.sort((a, b) => {
     if (a.pageIndex !== b.pageIndex) return a.pageIndex - b.pageIndex;
-    return (a.bounds?.y || 0) - (b.bounds?.y || 0);
+    const dy = (a.bounds?.y || 0) - (b.bounds?.y || 0);
+    if (Math.abs(dy) > 4) return dy;
+    return (a.bounds?.x || 0) - (b.bounds?.x || 0);
   });
 
   return results;

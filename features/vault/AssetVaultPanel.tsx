@@ -193,7 +193,13 @@ export function AssetVaultPanel({
                 </button>
               </div>
               {asset.dataUrl ? (
-                <div className="h-12 w-full rounded bg-slate-100 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-700/60 flex items-center justify-center overflow-hidden p-1">
+                <div
+                  className={`h-12 w-full rounded flex items-center justify-center overflow-hidden p-1 ${
+                    asset.kind === "signature"
+                      ? "bg-white border border-slate-200 dark:border-slate-600"
+                      : "bg-slate-100 dark:bg-slate-900/80 border border-slate-200/70 dark:border-slate-700/60"
+                  }`}
+                >
                   <img
                     src={asset.dataUrl}
                     alt={asset.name}

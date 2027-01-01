@@ -235,7 +235,7 @@ export async function createBatchZip(items: BatchFileItem[]): Promise<Uint8Array
  */
 export function generateBatchCsvReport(items: BatchFileItem[], opName: string): string {
   const rows = [
-    ['Dosya Adi', 'Boyut (Bayt)', 'Islem', 'Durum', 'Sure (ms)', 'Cikti Adi', 'Hata'],
+    ['Dosya Adı', 'Boyut (Bayt)', 'İşlem', 'Durum', 'Süre (ms)', 'Çıktı Adı', 'Hata'],
   ];
 
   for (const item of items) {
@@ -250,5 +250,5 @@ export function generateBatchCsvReport(items: BatchFileItem[], opName: string): 
     ]);
   }
 
-  return rows.map((r) => r.join(',')).join('\n');
+  return '\uFEFF' + rows.map((r) => r.join(',')).join('\n');
 }

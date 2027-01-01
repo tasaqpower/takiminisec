@@ -73,6 +73,174 @@ function computeFontMatchQuality(
   return isExact ? "aynı font korundu" : "yaklaşık eşleşme";
 }
 
+function buildSplitReplacement(
+  match: SearchMatch,
+  replacement: string,
+  allowApproximateFont: boolean,
+  suffixKey: string
+): { newMarks: any[]; newRemovals: any[]; blockedByFont?: boolean } {
+  const items = match.splitEditableTexts || [];
+  if (items.length === 0) return { newMarks: [], newRemovals: [] };
+
+  const first = items[0];
+  const last = items[items.length - 1];
+  const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
+  const segments = match.splitSegments;
+
+  const firstSeg = segments?.[0];
+  const lastSeg = segments?.[segments.length - 1];
+  const hasPrefix = Boolean(firstSeg && firstSeg.prefix.length > 0);
+  const hasSuffix = Boolean(lastSeg && lastSeg.suffix.length > 0);
+
+  // Try surgical substring removal on split endpoints when non-OCR so adjacent prefix/suffix
+  // tokens (e.g. "Öğrencilik" beside "AKTİF") remain 100% untouched in the original vector PDF!
+  if (!isOcr && firstSeg && lastSeg && segments && segments.length === items.length && (hasPrefix || hasSuffix)) {
+    const firstMatchLen = firstSeg.matchEndInItem - firstSeg.matchStartInItem;
+    const lastMatchLen = lastSeg.matchEndInItem - lastSeg.matchStartInItem;
+    const firstMetrics = calculateSubstringGlyphMetricsSync(
+      first,
+      firstSeg.matchStartInItem,
+      Math.max(1, firstMatchLen),
+      replacement
+    );
+    const lastMetrics = calculateSubstringGlyphMetricsSync(
+      last,
+      lastSeg.matchStartInItem,
+      Math.max(1, lastMatchLen),
+      replacement
+    );
+    const spanStartX = firstMetrics.startX;
+    const spanEndX = lastMetrics.startX + lastMetrics.width;
+    const spanWidth = Math.max(4, spanEndX - spanStartX);
+
+    const fitsBeforeSuffix =
+      !hasSuffix ||
+      doesReplacementFitInWidth(
+        replacement,
+        firstMetrics.fontFamily,
+        firstMetrics.isBold,
+        firstMetrics.fontSize,
+        spanWidth,
+        firstMetrics.scaleX
+      );
+
+    if (fitsBeforeSuffix) {
+      const fq = computeFontMatchQuality(firstMetrics.originalFontName, firstMetrics.fontFamily, replacement, false);
+      if (!allowApproximateFont && fq === "yaklaşık eşleşme") {
+        return { newMarks: [], newRemovals: [], blockedByFont: true };
+      }
+
+      const removals: any[] = [];
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        const et = seg.item;
+        const isPartial = seg.matchStartInItem > 0 || seg.matchEndInItem < et.text.length;
+        if (isPartial) {
+          const m = i === 0 ? firstMetrics : i === segments.length - 1 ? lastMetrics : calculateSubstringGlyphMetricsSync(et, seg.matchStartInItem, Math.max(1, seg.matchEndInItem - seg.matchStartInItem), replacement);
+          removals.push({
+            id: `${et.id}-sub-${seg.matchStartInItem}-${seg.matchEndInItem}-${suffixKey}`,
+            page: et.page,
+            quad: m.targetQuad
+          });
+        } else {
+          removals.push({ id: et.id, page: et.page, quad: et.quad });
+        }
+      }
+
+      const mSize = Math.round(firstMetrics.fontSize * 100) / 100;
+      const newMark = {
+        id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind: "text",
+        page: first.page,
+        x: spanStartX,
+        y: firstMetrics.startY,
+        w: spanWidth,
+        originalX: spanStartX,
+        originalY: firstMetrics.startY,
+        originalSize: mSize,
+        originalWidth: spanWidth,
+        scaleX: firstMetrics.scaleX ?? (first.scaleX ?? 1),
+        text: replacement,
+        originalText: match.matchedSubstring,
+        size: mSize,
+        font: firstMetrics.fontFamily,
+        color: firstMetrics.color,
+        bold: firstMetrics.isBold,
+        italic: firstMetrics.isItalic,
+        angle: first.angle || 0,
+        originalFontName: firstMetrics.originalFontName,
+        fontMatchQuality: fq,
+        sourceId: removals[0]?.id || first.id
+      };
+
+      return { newMarks: [newMark], newRemovals: removals };
+    }
+  }
+
+  // Fallback (or full-items match): preserve unmatched prefix/suffix text via replaceMatchInText
+  // so adjacent text is NEVER dropped or corrupted!
+  const replacedFullText = replaceMatchInText(
+    match.sourceText,
+    match.matchStart,
+    match.matchLength,
+    replacement
+  );
+  const isItemBold = Boolean(
+    first.bold ||
+      first.originalFontName?.toLowerCase().includes("bold") ||
+      first.fontName?.toLowerCase().includes("bold")
+  );
+  const isItemItalic = Boolean(
+    first.italic ||
+      first.originalFontName?.toLowerCase().includes("italic") ||
+      first.originalFontName?.toLowerCase().includes("oblique")
+  );
+  const fontVal = classifyPdfFontFamily(first.originalFontName || first.fontName || first.fontFamily);
+  const fontMatchQuality = computeFontMatchQuality(
+    first.originalFontName || first.fontName,
+    fontVal,
+    replacedFullText,
+    isOcr
+  );
+  if (!allowApproximateFont && fontMatchQuality === "yaklaşık eşleşme") {
+    return { newMarks: [], newRemovals: [], blockedByFont: true };
+  }
+
+  const minX = Math.min(...items.map((et: any) => et.x ?? 0));
+  const minY = Math.min(...items.map((et: any) => et.y ?? 0));
+  const maxX = Math.max(...items.map((et: any) => (et.x ?? 0) + (et.w ?? 50)));
+  const fullW = Math.max(10, maxX - minX);
+  const mSize = Math.round((first.size || 12) * 100) / 100;
+
+  const removals = items.map((et: any) => ({ id: et.id, page: et.page, quad: et.quad }));
+  const newMark = {
+    id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: "text",
+    page: first.page,
+    x: minX,
+    y: minY,
+    w: fullW,
+    originalX: minX,
+    originalY: minY,
+    originalSize: mSize,
+    originalWidth: fullW,
+    scaleX: first.scaleX ?? 1,
+    text: replacedFullText,
+    originalText: match.sourceText,
+    size: mSize,
+    font: fontVal,
+    color: first.color || "#000000",
+    bold: isItemBold,
+    italic: isItemItalic,
+    angle: first.angle || 0,
+    originalFontName: first.originalFontName || first.fontName,
+    fontMatchQuality,
+    sourceId: first.id
+  };
+
+  return { newMarks: [newMark], newRemovals: removals };
+}
+
 export function FindReplaceBar({
   open,
   onClose,
@@ -342,46 +510,23 @@ export function FindReplaceBar({
       return;
     }
 
-    // Case C: Split text across multiple items
+    // Case C: Split text across multiple items (preserves adjacent prefix/suffix intact!)
     if (currentMatch.splitEditableTexts && currentMatch.splitEditableTexts.length > 0) {
-      const items = currentMatch.splitEditableTexts;
-      const first = items[0];
-      const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
-      const removals = items.map((et: any) => ({ id: et.id, page: et.page, quad: et.quad }));
-      const isItemBold = Boolean(first.bold || first.originalFontName?.toLowerCase().includes("bold") || first.fontName?.toLowerCase().includes("bold"));
-      const isItemItalic = Boolean(first.italic || first.originalFontName?.toLowerCase().includes("italic") || first.originalFontName?.toLowerCase().includes("oblique"));
-      const fontVal = classifyPdfFontFamily(first.originalFontName || first.fontName || first.fontFamily);
-      const fontMatchQuality = computeFontMatchQuality(first.originalFontName || first.fontName, fontVal, replacement, isOcr);
-
-      const newMark = {
-        id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        kind: "text",
-        page: first.page,
-        x: currentMatch.bounds?.x ?? first.x,
-        y: currentMatch.bounds?.y ?? first.y,
-        w: currentMatch.bounds?.w ?? first.w,
-        originalX: currentMatch.bounds?.x ?? first.x,
-        originalY: currentMatch.bounds?.y ?? first.y,
-        originalSize: Math.round((first.size || 12) * 100) / 100,
-        originalWidth: currentMatch.bounds?.w ?? first.w,
-        scaleX: first.scaleX ?? 1,
-        text: replacement,
-        originalText: currentMatch.sourceText,
-        size: Math.round((first.size || 12) * 100) / 100,
-        font: fontVal,
-        color: first.color || "#000000",
-        bold: isItemBold,
-        italic: isItemItalic,
-        angle: first.angle || 0,
-        originalFontName: first.originalFontName || first.fontName,
-        fontMatchQuality,
-        sourceId: first.id
-      };
+      const splitRes = buildSplitReplacement(
+        currentMatch,
+        replacement,
+        allowApproximateFont,
+        Date.now().toString(36)
+      );
+      if (splitRes.blockedByFont) {
+        toast.warning("Bu satırın özel yazı tipi yeni karakterler için yaklaşık font gerektirir. Devam etmek için alttaki onay kutusunu işaretleyin.");
+        return;
+      }
 
       if (onReplace) {
-        onReplace({ updatedMarks: marks, newMarks: [newMark], newRemovals: removals });
+        onReplace({ updatedMarks: marks, newMarks: splitRes.newMarks, newRemovals: splitRes.newRemovals });
       } else if (onUpdateMarks) {
-        onUpdateMarks([...marks, newMark]);
+        onUpdateMarks([...marks, ...splitRes.newMarks]);
       }
       toast.success("Parçalı PDF metni değiştirildi.");
     }
@@ -596,44 +741,20 @@ export function FindReplaceBar({
       }
     }
 
-    // 3. Process split text matches
+    // 3. Process split text matches (preserve adjacent text and avoid conflicting removals on shared items)
+    const handledSplitItemIds = new Set<string>();
     for (const sm of splitMatches) {
-      if (!sm.splitEditableTexts) continue;
-      for (const et of sm.splitEditableTexts) {
-        newRemovals.push({ id: et.id, page: et.page, quad: et.quad });
-      }
-      const first = sm.splitEditableTexts[0];
-      const isOcr = Boolean((first as any).isOcr || first.id.startsWith("ocr-"));
-      const isItemBold = Boolean(first.bold || first.originalFontName?.toLowerCase().includes("bold") || first.fontName?.toLowerCase().includes("bold"));
-      const isItemItalic = Boolean(first.italic || first.originalFontName?.toLowerCase().includes("italic") || first.originalFontName?.toLowerCase().includes("oblique"));
-      const fontVal = classifyPdfFontFamily(first.originalFontName || first.fontName || first.fontFamily);
-      const fontMatchQuality = computeFontMatchQuality(first.originalFontName || first.fontName, fontVal, replacement, isOcr);
-      const mSize = Math.round((first.size || 12) * 100) / 100;
+      if (!sm.splitEditableTexts || sm.splitEditableTexts.length === 0) continue;
+      if (sm.splitEditableTexts.some((et: any) => handledSplitItemIds.has(et.id))) continue;
 
-      newMarks.push({
-        id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        kind: "text",
-        page: first.page,
-        x: sm.bounds?.x ?? first.x,
-        y: sm.bounds?.y ?? first.y,
-        w: sm.bounds?.w ?? first.w,
-        originalX: sm.bounds?.x ?? first.x,
-        originalY: sm.bounds?.y ?? first.y,
-        originalSize: mSize,
-        originalWidth: sm.bounds?.w ?? first.w,
-        scaleX: first.scaleX ?? 1,
-        text: replacement,
-        originalText: sm.sourceText,
-        size: mSize,
-        font: fontVal,
-        color: first.color || "#000000",
-        bold: isItemBold,
-        italic: isItemItalic,
-        angle: first.angle || 0,
-        originalFontName: first.originalFontName || first.fontName,
-        fontMatchQuality,
-        sourceId: first.id
-      });
+      const splitRes = buildSplitReplacement(sm, replacement, allowApproximateFont, `all-${count}`);
+      if (splitRes.blockedByFont) continue;
+
+      for (const et of sm.splitEditableTexts) {
+        handledSplitItemIds.add(et.id);
+      }
+      newRemovals.push(...splitRes.newRemovals);
+      newMarks.push(...splitRes.newMarks);
       count++;
     }
 
@@ -686,10 +807,10 @@ export function FindReplaceBar({
             }}
             className="w-full pl-7 pr-16 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-xs text-slate-900 dark:text-slate-100 focus:bg-white dark:focus:bg-slate-950 focus:outline-none focus:ring-1 focus:ring-indigo-500"
           />
-          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 top-2" />
+          <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-400 absolute left-2 top-2" />
 
           {query && (
-            <span className="absolute right-2 top-2 text-[10px] font-medium text-slate-400">
+            <span className="absolute right-2 top-2 text-[10px] font-medium text-slate-500 dark:text-slate-300 tabular-nums">
               {matches.length > 0 ? `${currentIndex + 1}/${matches.length}` : "0/0"}
             </span>
           )}
@@ -699,8 +820,11 @@ export function FindReplaceBar({
         <button
           type="button"
           onClick={() => setCaseSensitive(!caseSensitive)}
+          aria-pressed={caseSensitive}
           className={`px-1.5 py-1 font-bold rounded text-[11px] transition-colors ${
-            caseSensitive ? "bg-indigo-100 text-indigo-700" : "text-slate-400 hover:bg-slate-100"
+            caseSensitive
+              ? "bg-indigo-100 dark:bg-indigo-900/70 text-indigo-700 dark:text-indigo-200 ring-1 ring-indigo-300/60 dark:ring-indigo-500/40"
+              : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
           }`}
           title="Büyük/Küçük Harfe Duyarlı"
         >
@@ -711,8 +835,11 @@ export function FindReplaceBar({
         <button
           type="button"
           onClick={() => setWholeWord(!wholeWord)}
+          aria-pressed={wholeWord}
           className={`px-1.5 py-1 font-semibold rounded text-[11px] transition-colors ${
-            wholeWord ? "bg-indigo-100 text-indigo-700" : "text-slate-400 hover:bg-slate-100"
+            wholeWord
+              ? "bg-indigo-100 dark:bg-indigo-900/70 text-indigo-700 dark:text-indigo-200 ring-1 ring-indigo-300/60 dark:ring-indigo-500/40"
+              : "text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
           }`}
           title="Tam Kelime Eşleştir"
         >
@@ -724,7 +851,7 @@ export function FindReplaceBar({
           type="button"
           disabled={matches.length === 0}
           onClick={handlePrev}
-          className="p-1 text-slate-600 hover:bg-slate-100 rounded disabled:opacity-30"
+          className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded disabled:opacity-30"
           title="Önceki (Shift+Enter)"
         >
           <ChevronUp className="w-3.5 h-3.5" />
@@ -733,7 +860,7 @@ export function FindReplaceBar({
           type="button"
           disabled={matches.length === 0}
           onClick={handleNext}
-          className="p-1 text-slate-600 hover:bg-slate-100 rounded disabled:opacity-30"
+          className="p-1 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded disabled:opacity-30"
           title="Sonraki (Enter)"
         >
           <ChevronDown className="w-3.5 h-3.5" />
@@ -743,7 +870,7 @@ export function FindReplaceBar({
         <button
           type="button"
           onClick={onClose}
-          className="p-1 text-slate-400 hover:text-slate-600 hover:bg-slate-100 rounded ml-0.5"
+          className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded ml-0.5"
           title="Kapat (Esc)"
         >
           <X className="w-3.5 h-3.5" />
@@ -752,7 +879,7 @@ export function FindReplaceBar({
 
       {/* Scope Selector */}
       <div className="flex items-center gap-1 mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px]">
-        <span className="text-slate-400 mr-1">Kapsam:</span>
+        <span className="text-slate-500 dark:text-slate-400 mr-1">Kapsam:</span>
         <button
           type="button"
           onClick={() => setScope("all")}

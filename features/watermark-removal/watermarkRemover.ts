@@ -133,6 +133,7 @@ export async function removeWatermarks(
   }
 
   const selectedSet = new Set(options.candidateIds);
+  const isBlockedLogo = (c: WatermarkCandidate) => Boolean(c.isLogoOrHeader && !options.allowLogoRemoval);
   const candidateResults: CandidateRemovalResult[] = [];
 
   // 1a. Surgical Object-Level Watermark Removal via PDFium
@@ -140,7 +141,7 @@ export async function removeWatermarks(
   // or redacting any adjacent or overlapping legitimate contract text!
   // ONLY targets selected candidate texts. WATERMARK_KEYWORDS is strictly NOT used during removal!
   const candidateItems = allCandidates
-    .filter(c => selectedSet.has(c.id) && c.type === "text" && c.text)
+    .filter(c => selectedSet.has(c.id) && !isBlockedLogo(c) && c.type === "text" && c.text)
     .map(c => ({ id: c.id, text: c.text as string }));
   const candidateTexts = candidateItems.map(c => c.text);
 
@@ -193,7 +194,7 @@ export async function removeWatermarks(
   //    to removePdfImages, and will NEVER receive an opaque rectangle cover.
   const pixelCleanCandidates = allCandidates
     .filter(c => {
-      if (!selectedSet.has(c.id) || c.type !== "image") return false;
+      if (!selectedSet.has(c.id) || isBlockedLogo(c) || c.type !== "image") return false;
       const isObjectRemove = options.imageStrategy === "object_remove" || c.strategy === "object_remove";
       const isManualCover = c.strategy === "manual_cover";
       return !isObjectRemove && !isManualCover;
@@ -311,7 +312,7 @@ export async function removeWatermarks(
   const imageRemovals: ImageRemoval[] = [];
 
   for (const cand of allCandidates) {
-    if (!selectedSet.has(cand.id)) continue;
+    if (!selectedSet.has(cand.id) || isBlockedLogo(cand)) continue;
 
     if (cand.type === "text" && cand.textRemovals) {
       for (const rem of cand.textRemovals) {
@@ -428,8 +429,14 @@ export async function removeWatermarks(
         const pageTexts = await editablePageText(page);
         for (const box of options.manualBoxes) {
           for (const item of pageTexts) {
-            const cx = item.x + item.w / 2;
-            const cy = item.y + item.h / 2;
+            const q = item.quad;
+            if (!Array.isArray(q) || q.length < 8) continue;
+            const minX = Math.min(q[0], q[2], q[4], q[6]);
+            const maxX = Math.max(q[0], q[2], q[4], q[6]);
+            const minY = Math.min(q[1], q[3], q[5], q[7]);
+            const maxY = Math.max(q[1], q[3], q[5], q[7]);
+            const cx = (minX + maxX) / 2;
+            const cy = (minY + maxY) / 2;
             if (cx >= box.x && cx <= box.x + box.w && cy >= box.y && cy <= box.y + box.h) {
               textRemovals.push({
                 id: item.id,
@@ -500,7 +507,7 @@ export async function removeWatermarks(
       currentBytes = await removePdfText(currentBytes, uniqueRemovals);
       removedTextCount = uniqueRemovals.length;
       for (const cand of allCandidates) {
-        if (selectedSet.has(cand.id) && cand.type === "text" && cand.textRemovals && cand.textRemovals.length > 0) {
+        if (selectedSet.has(cand.id) && !isBlockedLogo(cand) && cand.type === "text" && cand.textRemovals && cand.textRemovals.length > 0) {
           const hadMatch = cand.textRemovals.some(r => targetPages.has(r.page));
           if (hadMatch) {
             candidateResults.push({
@@ -572,6 +579,7 @@ export async function removeWatermarks(
         for (const cand of allCandidates) {
           if (
             selectedSet.has(cand.id) &&
+            !isBlockedLogo(cand) &&
             cand.type === "image" &&
             !cleanedImageCandidateIds.has(cand.id)
           ) {
@@ -586,6 +594,7 @@ export async function removeWatermarks(
         for (const cand of allCandidates) {
           if (
             selectedSet.has(cand.id) &&
+            !isBlockedLogo(cand) &&
             cand.type === "image" &&
             !cleanedImageCandidateIds.has(cand.id) &&
             (cand.strategy === "object_remove" || options.imageStrategy === "object_remove")
@@ -618,6 +627,7 @@ export async function removeWatermarks(
 
       const count = annots.size();
       const kept = [];
+      let pageAnnotsChanged = false;
       for (let j = 0; j < count; j++) {
         const annotRef = annots.get(j);
         const annotObj = pdfLibDoc.context.lookup(annotRef) as any;
@@ -633,7 +643,7 @@ export async function removeWatermarks(
         // STRICT: Only remove annotations tied to a confirmed, selected candidate ID or exact customText match!
         // NEVER use substring checks like includes("kopya") or includes("iptal") which wipe legitimate stamps!
         const selectedAnnotMatch = allCandidates.some(c => {
-          if (!selectedSet.has(c.id) || c.type !== "annotation") return false;
+          if (!selectedSet.has(c.id) || isBlockedLogo(c) || c.type !== "annotation") return false;
           const cNorm = normalizeTurkish(c.text || "").trim().toLowerCase();
           return Boolean(cNorm && (normContents === cNorm || normName === cNorm));
         });
@@ -645,8 +655,9 @@ export async function removeWatermarks(
         if (isWatermarkAnnot) {
           removedAnnotationCount++;
           annotsChanged = true;
+          pageAnnotsChanged = true;
           for (const c of allCandidates) {
-            if (selectedSet.has(c.id) && c.type === "annotation") {
+            if (selectedSet.has(c.id) && !isBlockedLogo(c) && c.type === "annotation") {
               const cNorm = normalizeTurkish(c.text || "").trim().toLowerCase();
               if (cNorm && (normContents === cNorm || normName === cNorm)) {
                 candidateResults.push({
@@ -662,8 +673,8 @@ export async function removeWatermarks(
         }
       }
 
-      if (annotsChanged) {
-        page.node.set(page.node.context.obj("Annots"), page.node.context.obj(kept));
+      if (pageAnnotsChanged) {
+        page.node.set(PDFName.of("Annots"), page.node.context.obj(kept));
       }
     }
 
@@ -686,7 +697,7 @@ export async function removeWatermarks(
 
     // 6a. Detected candidate bounds - Strictly reject opaque covers for automated candidates or pages with vector text
     for (const cand of allCandidates) {
-      if (!selectedSet.has(cand.id)) continue;
+      if (!selectedSet.has(cand.id) || isBlockedLogo(cand)) continue;
       const isAlreadyCleaned = cleanedImageCandidateIds.has(cand.id) || candidateResults.some(r => r.candidateId === cand.id && r.status === "removed");
       if (isAlreadyCleaned) continue;
 

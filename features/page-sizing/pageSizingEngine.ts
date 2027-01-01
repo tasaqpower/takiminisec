@@ -1,4 +1,4 @@
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, degrees } from 'pdf-lib';
 import type {
   PageCropOptions,
   PageCropMargins,
@@ -15,6 +15,12 @@ export const STANDARD_SIZES: Record<Exclude<PageStandardSize, 'Custom'>, [number
   Legal: [612.0, 1008.0],
 };
 
+function normalizeQuarterRotation(angle?: number): 0 | 90 | 180 | 270 {
+  const norm = (((Math.round((angle || 0) / 90) * 90) % 360) + 360) % 360;
+  if (norm === 90 || norm === 180 || norm === 270) return norm;
+  return 0;
+}
+
 function shouldApplyToPage(pageIndex: number, scope: PageSizingScope, selectedPages?: number[]): boolean {
   const pNum = pageIndex + 1;
   if (scope === 'all') return true;
@@ -27,7 +33,9 @@ function shouldApplyToPage(pageIndex: number, scope: PageSizingScope, selectedPa
 }
 
 /**
- * Crop PDF pages by setting standard /CropBox dictionary boundaries relative to existing MediaBox/CropBox
+ * Crop PDF pages by setting standard `/CropBox` dictionary boundaries relative to existing
+ * MediaBox/CropBox, accurately mapping visual `{ top, bottom, left, right }` margins across
+ * rotated pages (`0°`, `90°`, `180°`, `270°`) while preserving page rotation.
  */
 export async function cropPdfPages(
   pdfBytes: Uint8Array,
@@ -35,22 +43,56 @@ export async function cropPdfPages(
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pageCount = pdfDoc.getPageCount();
-  const { top, bottom, left, right } = options.margins;
+  const top = Math.max(0, options.margins.top || 0);
+  const bottom = Math.max(0, options.margins.bottom || 0);
+  const left = Math.max(0, options.margins.left || 0);
+  const right = Math.max(0, options.margins.right || 0);
 
   for (let i = 0; i < pageCount; i++) {
     if (!shouldApplyToPage(i, options.scope, options.selectedPages)) continue;
 
     const page = pdfDoc.getPage(i);
+    const mediaBox = page.getMediaBox();
     const existing = page.getCropBox();
-    const baseX = existing.x || 0;
-    const baseY = existing.y || 0;
-    const baseW = existing.width || page.getSize().width;
-    const baseH = existing.height || page.getSize().height;
+    const baseX = Number.isFinite(existing.x) ? existing.x : mediaBox.x;
+    const baseY = Number.isFinite(existing.y) ? existing.y : mediaBox.y;
+    const baseW = existing.width > 0 ? existing.width : mediaBox.width;
+    const baseH = existing.height > 0 ? existing.height : mediaBox.height;
 
-    const newX = baseX + Math.max(0, left);
-    const newY = baseY + Math.max(0, bottom);
-    const newW = Math.max(24, baseW - Math.max(0, left) - Math.max(0, right));
-    const newH = Math.max(24, baseH - Math.max(0, top) - Math.max(0, bottom));
+    const rot = normalizeQuarterRotation(page.getRotation().angle);
+    let pdfLeft = left;
+    let pdfRight = right;
+    let pdfTop = top;
+    let pdfBottom = bottom;
+
+    if (rot === 90) {
+      pdfLeft = top;
+      pdfRight = bottom;
+      pdfTop = right;
+      pdfBottom = left;
+    } else if (rot === 180) {
+      pdfLeft = right;
+      pdfRight = left;
+      pdfTop = bottom;
+      pdfBottom = top;
+    } else if (rot === 270) {
+      pdfLeft = bottom;
+      pdfRight = top;
+      pdfTop = left;
+      pdfBottom = right;
+    }
+
+    const maxCropX = Math.max(0, baseW - 24);
+    const maxCropY = Math.max(0, baseH - 24);
+    const clampedLeft = Math.min(pdfLeft, maxCropX);
+    const clampedRight = Math.min(pdfRight, Math.max(0, maxCropX - clampedLeft));
+    const clampedBottom = Math.min(pdfBottom, maxCropY);
+    const clampedTop = Math.min(pdfTop, Math.max(0, maxCropY - clampedBottom));
+
+    const newX = baseX + clampedLeft;
+    const newY = baseY + clampedBottom;
+    const newW = Math.max(24, baseW - clampedLeft - clampedRight);
+    const newH = Math.max(24, baseH - clampedTop - clampedBottom);
 
     page.setCropBox(newX, newY, newW, newH);
   }
@@ -147,7 +189,8 @@ export async function detectWhiteMargins(
 
 /**
  * Resize PDF pages to target dimensions (A3, A4, A5, Letter, Legal, Custom)
- * preserving vectors and metadata cleanly.
+ * preserving vectors, CropBox, metadata, AND each page's inherent `/Rotate` orientation
+ * without distorting content or losing landscape/portrait orientation.
  */
 export async function resizePdfPages(
   pdfBytes: Uint8Array,
@@ -175,9 +218,7 @@ export async function resizePdfPages(
     [targetW, targetH] = [targetH, targetW];
   }
 
-  const margin = options.margin || 0;
-  const availW = Math.max(10, targetW - margin * 2);
-  const availH = Math.max(10, targetH - margin * 2);
+  const margin = Math.max(0, options.margin || 0);
 
   for (let i = 0; i < pageCount; i++) {
     const shouldResize = shouldApplyToPage(i, options.scope, options.selectedPages);
@@ -189,16 +230,43 @@ export async function resizePdfPages(
     }
 
     const srcPage = srcDoc.getPage(i);
-    const { width: origW, height: origH } = srcPage.getSize();
-    const embeddedPage = await outDoc.embedPage(srcPage);
-    const outPage = outDoc.addPage([targetW, targetH]);
+    const srcRot = normalizeQuarterRotation(srcPage.getRotation().angle);
+    const isQuarterTurn = srcRot === 90 || srcRot === 270;
+
+    // Respect source CropBox if present so previously cropped margins don't reappear
+    const mediaBox = srcPage.getMediaBox();
+    const cropBox = srcPage.getCropBox();
+    const boxX = Number.isFinite(cropBox.x) ? cropBox.x : mediaBox.x;
+    const boxY = Number.isFinite(cropBox.y) ? cropBox.y : mediaBox.y;
+    const origW = cropBox.width > 0 ? cropBox.width : mediaBox.width;
+    const origH = cropBox.height > 0 ? cropBox.height : mediaBox.height;
+
+    const embeddedPage = await outDoc.embedPage(srcPage, {
+      left: boxX,
+      bottom: boxY,
+      right: boxX + origW,
+      top: boxY + origH,
+    });
+
+    // Preserve `/Rotate` while matching raw MediaBox to requested visual `[targetW, targetH]`:
+    // For 90°/270° rotated pages, swap raw box dimensions so viewer displays exact `[targetW, targetH]`
+    // AND the embedded content stream renders upright without distortion.
+    const rawTargetW = isQuarterTurn ? targetH : targetW;
+    const rawTargetH = isQuarterTurn ? targetW : targetH;
+    const availW = Math.max(10, rawTargetW - margin * 2);
+    const availH = Math.max(10, rawTargetH - margin * 2);
+
+    const outPage = outDoc.addPage([rawTargetW, rawTargetH]);
+    if (srcRot !== 0) {
+      outPage.setRotation(degrees(srcRot));
+    }
 
     let scale = 1;
     if (options.scalingMode === 'fit-proportional') {
       scale = Math.min(availW / origW, availH / origH);
     } else if (options.scalingMode === 'center') {
       scale = 1;
-    } else if (options.scalingMode === 'extend-page') {
+    } else if (options.scalingMode === 'extend-page' || options.scalingMode === 'add-margins') {
       scale = Math.min(1, Math.min(availW / origW, availH / origH));
     }
 

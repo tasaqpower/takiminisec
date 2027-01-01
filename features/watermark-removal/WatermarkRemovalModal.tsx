@@ -562,7 +562,7 @@ export function WatermarkRemovalModal({
   };
 
   // Export brush canvas mask to a PNG data URL with smart dark-text preservation
-  const exportBrushMaskDataUrl = (): string | undefined => {
+  const exportBrushMaskDataUrl = (fillColor?: { r: number; g: number; b: number }): string | undefined => {
     const bCanvas = brushCanvasRef.current;
     const pCanvas = previewCanvasRef.current;
     if (!bCanvas || !hasBrushStrokes) return undefined;
@@ -585,6 +585,11 @@ export function WatermarkRemovalModal({
     const pData = pImgData ? pImgData.data : null;
     const outData = outImgData.data;
 
+    const eff = fillColor ?? getEffectiveFillColor();
+    const fillR = Math.max(0, Math.min(255, Math.round(eff.r * 255)));
+    const fillG = Math.max(0, Math.min(255, Math.round(eff.g * 255)));
+    const fillB = Math.max(0, Math.min(255, Math.round(eff.b * 255)));
+
     const totalPixels = bCanvas.width * bCanvas.height;
     for (let i = 0; i < totalPixels; i++) {
       const idx = i * 4;
@@ -603,9 +608,9 @@ export function WatermarkRemovalModal({
           }
         }
 
-        outData[idx] = 255;
-        outData[idx + 1] = 255;
-        outData[idx + 2] = 255;
+        outData[idx] = fillR;
+        outData[idx + 1] = fillG;
+        outData[idx + 2] = fillB;
         outData[idx + 3] = 255;
       } else {
         outData[idx + 3] = 0;
@@ -622,10 +627,14 @@ export function WatermarkRemovalModal({
     }
     if (paperColorMode === "custom") {
       const hex = customColorHex.replace("#", "");
-      const r = parseInt(hex.substring(0, 2), 16) / 255 || 1;
-      const g = parseInt(hex.substring(2, 4), 16) / 255 || 1;
-      const b = parseInt(hex.substring(4, 6), 16) / 255 || 1;
-      return { r, g, b };
+      const rawR = parseInt(hex.substring(0, 2), 16);
+      const rawG = parseInt(hex.substring(2, 4), 16);
+      const rawB = parseInt(hex.substring(4, 6), 16);
+      return {
+        r: Number.isNaN(rawR) ? 1 : rawR / 255,
+        g: Number.isNaN(rawG) ? 1 : rawG / 255,
+        b: Number.isNaN(rawB) ? 1 : rawB / 255
+      };
     }
     return {
       r: detectedPaperColor.r,
@@ -788,7 +797,8 @@ export function WatermarkRemovalModal({
     const hasCustomText = customText.trim().length > 0;
     const hasSelectedCandidates = selectedIds.size > 0;
     const hasBoxes = manualBoxes.length > 0;
-    const brushMask = exportBrushMaskDataUrl();
+    const eff = getEffectiveFillColor();
+    const brushMask = exportBrushMaskDataUrl(eff);
     const hasBrush = !!brushMask;
 
     if (!hasCustomText && !hasSelectedCandidates && !hasBoxes && !hasBrush) {
@@ -800,8 +810,6 @@ export function WatermarkRemovalModal({
     const toastId = toast.loading("Filigranlar çevre yazılara zarar verilmeden cerrahi olarak siliniyor...");
 
     try {
-      const eff = getEffectiveFillColor();
-
       // Convert manual boxes to PDF coordinates if present
       let pdfBoxes: WatermarkBox[] | undefined = undefined;
       if (hasBoxes && previewPageSize && previewCanvasRef.current) {
@@ -1283,9 +1291,7 @@ export function WatermarkRemovalModal({
                     style={{
                       position: "absolute",
                       left: hoveredTextItem.x * (canvasDims.width / previewPageSize.width),
-                      top:
-                        canvasDims.height -
-                        (hoveredTextItem.y + hoveredTextItem.h) * (canvasDims.height / previewPageSize.height),
+                      top: hoveredTextItem.y * (canvasDims.height / previewPageSize.height),
                       width: hoveredTextItem.w * (canvasDims.width / previewPageSize.width),
                       height: hoveredTextItem.h * (canvasDims.height / previewPageSize.height)
                     }}

@@ -16,6 +16,16 @@ export interface StampConfig {
   borderWidth: number;
 }
 
+export interface StampRenderOptions {
+  /**
+   * When false (default), produces clean unrotated (0°) full-opacity (1.0) SVG/PNG artwork
+   * so canvas overlay (`workspace.tsx`) and PDF export (`lib/documents.ts`) apply
+   * `mark.angle` and `mark.opacity` exactly ONCE without double rotation or squared opacity.
+   * Set `bakeTransform: true` ONLY for standalone raster downloads where no external transform is applied.
+   */
+  bakeTransform?: boolean;
+}
+
 export const STAMP_PRESETS: { id: string; label: string; status: string; defaultColor: string }[] = [
   { id: 'asli-gibidir', label: 'ASLI GİBİDİR', status: 'ASLI GİBİDİR', defaultColor: '#dc2626' },
   { id: 'onaylandi', label: 'ONAYLANDI', status: 'ONAYLANDI', defaultColor: '#1d4ed8' },
@@ -63,10 +73,13 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
-export function renderStampSvg(config: StampConfig): string {
+export function renderStampSvg(config: StampConfig, options?: StampRenderOptions): string {
   const color = config.color || '#dc2626';
-  const opacity = Math.max(0.3, Math.min(1, config.opacity || 0.92));
-  const angle = config.angle || 0;
+  const rawOpacity = Math.max(0.3, Math.min(1, config.opacity ?? 0.92));
+  const rawAngle = Number.isFinite(config.angle) ? config.angle : 0;
+  const bakeTransform = options?.bakeTransform === true;
+  const appliedOpacity = bakeTransform ? rawOpacity : 1;
+  const appliedAngle = bakeTransform ? rawAngle : 0;
   const grunge = config.grunge || 'authentic';
 
   const filterDef = grunge !== 'none'
@@ -85,6 +98,8 @@ export function renderStampSvg(config: StampConfig): string {
     const rOuter = 144;
     const rInner = 136;
     const bw = config.borderWidth || 3.5;
+    const transformAttr = appliedAngle !== 0 ? `transform="rotate(${appliedAngle} ${cx} ${cy})"` : '';
+    const opacityAttr = appliedOpacity < 1 ? `opacity="${appliedOpacity}"` : '';
 
     const companyName = escapeXml(config.companyName.toLocaleUpperCase('tr-TR'));
     const subtitle = escapeXml(config.subtitle.toLocaleUpperCase('tr-TR'));
@@ -97,7 +112,7 @@ export function renderStampSvg(config: StampConfig): string {
         <path id="top-arc" d="M 40 ${cy} A 120 120 0 1 1 ${size - 40} ${cy}" fill="none"/>
         <path id="bot-arc" d="M ${size - 40} ${cy} A 120 120 0 0 1 40 ${cy}" fill="none"/>
       </defs>
-      <g transform="rotate(${angle} ${cx} ${cy})" opacity="${opacity}" ${filterAttr} stroke="${color}" fill="${color}">
+      <g ${transformAttr} ${opacityAttr} ${filterAttr} stroke="${color}" fill="${color}">
         <circle cx="${cx}" cy="${cy}" r="${rOuter}" fill="none" stroke="${color}" stroke-width="${bw}"/>
         <circle cx="${cx}" cy="${cy}" r="${rInner}" fill="none" stroke="${color}" stroke-width="1.5"/>
 
@@ -132,6 +147,13 @@ export function renderStampSvg(config: StampConfig): string {
   const cx = w / 2;
   const cy = h / 2;
   const bw = config.borderWidth || 3.5;
+  const pad = appliedAngle !== 0 ? Math.ceil(Math.abs(Math.sin((appliedAngle * Math.PI) / 180)) * (w / 2)) : 0;
+  const vbX = -pad;
+  const vbY = -pad;
+  const vbW = w + pad * 2;
+  const vbH = h + pad * 2;
+  const transformAttr = appliedAngle !== 0 ? `transform="rotate(${appliedAngle} ${cx} ${cy})"` : '';
+  const opacityAttr = appliedOpacity < 1 ? `opacity="${appliedOpacity}"` : '';
 
   const companyName = escapeXml(config.companyName.toLocaleUpperCase('tr-TR'));
   const statusText = escapeXml(config.statusText.toLocaleUpperCase('tr-TR'));
@@ -139,11 +161,11 @@ export function renderStampSvg(config: StampConfig): string {
   const signerName = escapeXml(config.signerName || 'Yetkili Onay');
   const date = escapeXml(config.date);
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}">
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" width="${w}" height="${h}">
     <defs>
       ${filterDef}
     </defs>
-    <g transform="rotate(${angle} ${cx} ${cy})" opacity="${opacity}" ${filterAttr} stroke="${color}" fill="${color}">
+    <g ${transformAttr} ${opacityAttr} ${filterAttr} stroke="${color}" fill="${color}">
       <rect x="8" y="8" width="${w - 16}" height="${h - 16}" rx="6" fill="none" stroke="${color}" stroke-width="${bw}"/>
       <rect x="15" y="15" width="${w - 30}" height="${h - 30}" rx="3" fill="none" stroke="${color}" stroke-width="1.5"/>
 

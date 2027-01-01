@@ -1,5 +1,6 @@
 import {
   PDFDocument,
+  PDFPage,
   PDFName,
   PDFArray,
   PDFDict,
@@ -19,6 +20,66 @@ import type {
   TocHeadingCandidate,
   LinkType,
 } from './navigationTypes';
+
+/**
+ * Safely appends an annotation reference to a page's `/Annots` array,
+ * properly resolving indirect `PDFRef` arrays instead of overwriting them.
+ */
+function appendPageAnnotation(pdfDoc: PDFDocument, page: PDFPage, annotRef: any): void {
+  const existingAnnots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+  if (existingAnnots) {
+    existingAnnots.push(annotRef);
+  } else {
+    page.node.set(PDFName.of('Annots'), pdfDoc.context.obj([annotRef]));
+  }
+}
+
+/**
+ * Converts a rectangle `[vx1, vy1, vx2, vy2]` in visual bottom-left page coordinates
+ * (relative to the visible CropBox & page `/Rotate`) into raw PDF user-space `/Rect` coordinates.
+ */
+function visualRectToPdfRect(
+  page: PDFPage,
+  rect: [number, number, number, number]
+): [number, number, number, number] {
+  const mediaBox = page.getMediaBox();
+  const cropBox = page.getCropBox();
+  const boxX = Number.isFinite(cropBox.x) ? cropBox.x : mediaBox.x;
+  const boxY = Number.isFinite(cropBox.y) ? cropBox.y : mediaBox.y;
+  const boxW = cropBox.width > 0 ? cropBox.width : mediaBox.width;
+  const boxH = cropBox.height > 0 ? cropBox.height : mediaBox.height;
+
+  const rawAngle = page.getRotation().angle || 0;
+  const pageRot = (((Math.round(rawAngle / 90) * 90) % 360) + 360) % 360;
+
+  const vxMin = Math.min(rect[0], rect[2]);
+  const vxMax = Math.max(rect[0], rect[2]);
+  const vyMin = Math.min(rect[1], rect[3]);
+  const vyMax = Math.max(rect[1], rect[3]);
+
+  const toPdf = (vx: number, vy: number): [number, number] => {
+    if (pageRot === 90) {
+      return [boxX + boxW - vy, boxY + vx];
+    }
+    if (pageRot === 180) {
+      return [boxX + boxW - vx, boxY + boxH - vy];
+    }
+    if (pageRot === 270) {
+      return [boxX + vy, boxY + boxH - vx];
+    }
+    return [boxX + vx, boxY + vy];
+  };
+
+  const [x1, y1] = toPdf(vxMin, vyMin);
+  const [x2, y2] = toPdf(vxMax, vyMax);
+
+  return [
+    Math.min(x1, x2),
+    Math.min(y1, y2),
+    Math.max(x1, x2),
+    Math.max(y1, y2),
+  ];
+}
 
 /**
  * Validate and sanitize link targets
@@ -234,7 +295,10 @@ export async function writeBookmarksToPdf(
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
   const pageCount = pdfDoc.getPageCount();
 
-  if (!bookmarks.length) return pdfBytes;
+  if (!bookmarks.length) {
+    pdfDoc.catalog.delete(PDFName.of('Outlines'));
+    return await pdfDoc.save();
+  }
 
   const outlinesDict = pdfDoc.context.obj({
     Type: 'Outlines',
@@ -308,7 +372,7 @@ export async function generateTocPage(
   title: string = 'İÇİNDEKİLER'
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-  const fonts = await embedUnicodeFontSet(pdfDoc, true);
+  const fonts = await embedUnicodeFontSet(pdfDoc, false);
   const fontBold = fonts.bold;
   const fontRegular = fonts.regular;
 
@@ -390,13 +454,7 @@ export async function generateTocPage(
         Dest: [targetRef, PDFName.of('Fit')],
       });
       const linkRef = pdfDoc.context.register(linkDict);
-
-      const annots = tocPage.node.get(PDFName.of('Annots'));
-      if (annots instanceof PDFArray) {
-        annots.push(linkRef);
-      } else {
-        tocPage.node.set(PDFName.of('Annots'), pdfDoc.context.obj([linkRef]));
-      }
+      appendPageAnnotation(pdfDoc, tocPage, linkRef);
     }
 
     curY -= h.level === 1 ? 24 : 18;
@@ -407,6 +465,7 @@ export async function generateTocPage(
 
 /**
  * Add Link Annotations (external HTTPS, mailto, internal page GoTo)
+ * with CropBox + page-rotation coordinate mapping and safe indirect `/Annots` resolution.
  */
 export async function addLinksToPdf(
   pdfBytes: Uint8Array,
@@ -425,7 +484,7 @@ export async function addLinksToPdf(
     }
 
     const page = pdfDoc.getPage(link.pageIndex);
-    const [minX, minY, maxX, maxY] = link.rect;
+    const pdfRect = visualRectToPdfRect(page, link.rect);
 
     let actionDict: any;
     if (link.type === 'external' || link.type === 'email') {
@@ -447,19 +506,13 @@ export async function addLinksToPdf(
       const linkDict = pdfDoc.context.obj({
         Type: 'Annot',
         Subtype: 'Link',
-        Rect: [minX, minY, maxX, maxY],
+        Rect: pdfRect,
         Border: [0, 0, 1],
         C: [0.1, 0.4, 0.9],
         A: actionDict,
       });
       const linkRef = pdfDoc.context.register(linkDict);
-
-      const annots = page.node.get(PDFName.of('Annots'));
-      if (annots instanceof PDFArray) {
-        annots.push(linkRef);
-      } else {
-        page.node.set(PDFName.of('Annots'), pdfDoc.context.obj([linkRef]));
-      }
+      appendPageAnnotation(pdfDoc, page, linkRef);
     }
   }
 

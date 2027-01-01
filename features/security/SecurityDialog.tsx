@@ -240,33 +240,33 @@ export function SecurityDialog({
 
         <Tabs value={activeTab} onValueChange={setActiveTab} className="mt-4">
           <TabsList className="grid grid-cols-4 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg">
-            <TabsTrigger value="kvkk" className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:shadow-sm">
+            <TabsTrigger value="kvkk" className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-indigo-700 dark:data-[state=active]:text-indigo-300 data-[state=active]:shadow-sm">
               KVKK &amp; Sansür
             </TabsTrigger>
-            <TabsTrigger value="metadata" className="text-xs font-medium">
+            <TabsTrigger value="metadata" className="text-xs font-medium text-slate-600 dark:text-slate-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white data-[state=active]:shadow-sm">
               Metadata Temizleyici
             </TabsTrigger>
-            <TabsTrigger value="encrypt" className="text-xs font-medium">
+            <TabsTrigger value="encrypt" className="text-xs font-medium text-slate-600 dark:text-slate-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white data-[state=active]:shadow-sm">
               Parola Koruması
             </TabsTrigger>
-            <TabsTrigger value="unlock" className="text-xs font-medium">
+            <TabsTrigger value="unlock" className="text-xs font-medium text-slate-600 dark:text-slate-300 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white data-[state=active]:shadow-sm">
               Kilit Açma
             </TabsTrigger>
           </TabsList>
 
           {/* TAB: KVKK & Auto-Redaction */}
           <TabsContent value="kvkk" className="space-y-4 pt-3">
-            <div className="p-4 bg-indigo-50/70 border border-indigo-100 rounded-xl space-y-2 text-xs text-indigo-950">
+            <div className="p-4 bg-indigo-50/70 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-800/70 rounded-xl space-y-2 text-xs text-indigo-950 dark:text-indigo-100">
               <div className="flex items-center justify-between">
-                <span className="font-bold flex items-center gap-1.5 text-sm text-indigo-900">
-                  <EyeOff className="w-4 h-4 text-indigo-600" />
+                <span className="font-bold flex items-center gap-1.5 text-sm text-indigo-900 dark:text-indigo-100">
+                  <EyeOff className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                   1-Tıkla Otomatik KVKK &amp; PII Sansürleme
                 </span>
-                <span className="text-[10px] bg-indigo-200/60 text-indigo-800 font-semibold px-2 py-0.5 rounded-full">
+                <span className="text-[10px] bg-indigo-200/60 dark:bg-indigo-900/80 text-indigo-800 dark:text-indigo-200 font-semibold px-2 py-0.5 rounded-full">
                   Kalıcı Silme
                 </span>
               </div>
-              <p className="text-slate-600 text-xs">
+              <p className="text-slate-600 dark:text-slate-300 text-xs">
                 Belge içerisindeki T.C. Kimlik Numaralarını (11 haneli algoritma doğrulamalı), TR IBAN hesaplarını, kredi kartlarını, GSM numaralarını ve e-postaları tarar ve tek tıkla geri getirilemez şekilde maskeler.
               </p>
             </div>
@@ -296,15 +296,15 @@ export function SecurityDialog({
                   <button
                     type="button"
                     onClick={() => handleToggleAllEntities(true)}
-                    className="text-indigo-600 hover:underline font-medium"
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
                   >
                     Tümünü Seç
                   </button>
-                  <span className="text-slate-300">•</span>
+                  <span className="text-slate-300 dark:text-slate-600">•</span>
                   <button
                     type="button"
                     onClick={() => handleToggleAllEntities(false)}
-                    className="text-slate-500 hover:underline"
+                    className="text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:underline font-medium"
                   >
                     Temizle
                   </button>
@@ -316,18 +316,18 @@ export function SecurityDialog({
             {hasScanned && (
               <div className="space-y-3">
                 {detectedEntities.length === 0 ? (
-                  <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-center space-y-1">
-                    <CheckCircle2 className="w-6 h-6 text-emerald-600 mx-auto" />
-                    <p className="text-xs font-bold text-emerald-900">Hassas Veri Tespit Edilmedi</p>
-                    <p className="text-[11px] text-emerald-700">
+                  <div className="p-4 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 rounded-xl text-center space-y-1">
+                    <CheckCircle2 className="w-6 h-6 text-emerald-600 dark:text-emerald-400 mx-auto" />
+                    <p className="text-xs font-bold text-emerald-900 dark:text-emerald-200">Hassas Veri Tespit Edilmedi</p>
+                    <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
                       Belgede TCKN, IBAN, kredi kartı veya telefon bilgisine rastlanmadı. Belgeniz temiz görünüyor.
                     </p>
                   </div>
                 ) : (
                   <>
-                    <div className="border border-slate-200 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
+                    <div className="border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 rounded-xl overflow-hidden max-h-60 overflow-y-auto">
                       <table className="w-full text-left text-xs border-collapse">
-                        <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200 sticky top-0">
+                        <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold border-b border-slate-200 dark:border-slate-700 sticky top-0">
                           <tr>
                             <th className="p-2.5 w-8 text-center">✓</th>
                             <th className="p-2.5">Hassas Veri Türü</th>
@@ -335,13 +335,15 @@ export function SecurityDialog({
                             <th className="p-2.5 w-20 text-center">Sayfa</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100">
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                           {detectedEntities.map(ent => (
                             <tr
                               key={ent.id}
                               onClick={() => handleToggleEntity(ent.id)}
                               className={`cursor-pointer transition-colors ${
-                                ent.selected ? "bg-indigo-50/50" : "hover:bg-slate-50"
+                                ent.selected
+                                  ? "bg-indigo-50/60 dark:bg-indigo-950/40"
+                                  : "hover:bg-slate-50 dark:hover:bg-slate-800/60"
                               }`}
                             >
                               <td className="p-2.5 text-center">
@@ -352,16 +354,16 @@ export function SecurityDialog({
                                   className="accent-indigo-600 rounded cursor-pointer"
                                 />
                               </td>
-                              <td className="p-2.5 font-medium text-slate-800 flex items-center gap-1.5">
+                              <td className="p-2.5 font-medium text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
                                 <span className={`w-2 h-2 rounded-full ${
                                   ent.type === 'tckn' ? 'bg-red-500' : ent.type === 'iban' ? 'bg-blue-500' : 'bg-amber-500'
                                 }`} />
                                 <span>{ent.label}</span>
                               </td>
-                              <td className="p-2.5 font-mono text-slate-600 text-[11px]">
+                              <td className="p-2.5 font-mono text-slate-600 dark:text-slate-300 text-[11px]">
                                 {ent.maskedValue}
                               </td>
-                              <td className="p-2.5 text-center text-slate-500 text-[11px]">
+                              <td className="p-2.5 text-center text-slate-500 dark:text-slate-400 text-[11px]">
                                 Sayfa {ent.page + 1}
                               </td>
                             </tr>
@@ -371,7 +373,7 @@ export function SecurityDialog({
                     </div>
 
                     <div className="flex items-center justify-between pt-2">
-                      <span className="text-xs text-slate-500">
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
                         {selectedCount} / {detectedEntities.length} öğe seçili
                       </span>
                       <button
@@ -401,40 +403,40 @@ export function SecurityDialog({
 
           {/* TAB: Metadata Sanitizer */}
           <TabsContent value="metadata" className="space-y-4 pt-3">
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               PDF belgeleri yazar adı, bilgisayar adı, oluşturulma tarihi, XMP akışları ve komut dosyaları gibi gizli üstveriler barındırabilir.
             </p>
 
-            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs">
-              <div className="flex justify-between py-1 border-b border-slate-200/60">
-                <span className="text-slate-500 font-medium">Yazar (Author):</span>
-                <span className="text-slate-800 font-semibold">{metadata?.author || "— (Boş)"}</span>
+            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-lg space-y-2 text-xs">
+              <div className="flex justify-between py-1 border-b border-slate-200/60 dark:border-slate-700/70">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">Yazar (Author):</span>
+                <span className="text-slate-800 dark:text-slate-100 font-semibold">{metadata?.author || "— (Boş)"}</span>
               </div>
-              <div className="flex justify-between py-1 border-b border-slate-200/60">
-                <span className="text-slate-500 font-medium">Başlık (Title):</span>
-                <span className="text-slate-800 font-semibold">{metadata?.title || "— (Boş)"}</span>
+              <div className="flex justify-between py-1 border-b border-slate-200/60 dark:border-slate-700/70">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">Başlık (Title):</span>
+                <span className="text-slate-800 dark:text-slate-100 font-semibold">{metadata?.title || "— (Boş)"}</span>
               </div>
-              <div className="flex justify-between py-1 border-b border-slate-200/60">
-                <span className="text-slate-500 font-medium">XMP Metadata:</span>
-                <span className="text-slate-800 font-semibold">{metadata?.hasXmp ? "Mevcut (Gizli üstveri var)" : "Yok"}</span>
+              <div className="flex justify-between py-1 border-b border-slate-200/60 dark:border-slate-700/70">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">XMP Metadata:</span>
+                <span className="text-slate-800 dark:text-slate-100 font-semibold">{metadata?.hasXmp ? "Mevcut (Gizli üstveri var)" : "Yok"}</span>
               </div>
-              <div className="flex justify-between py-1 border-b border-slate-200/60">
-                <span className="text-slate-500 font-medium">JavaScript / Eylemler:</span>
-                <span className="text-slate-800 font-semibold">{metadata?.hasJavaScript ? "Mevcut" : "Yok"}</span>
+              <div className="flex justify-between py-1 border-b border-slate-200/60 dark:border-slate-700/70">
+                <span className="text-slate-500 dark:text-slate-400 font-medium">JavaScript / Eylemler:</span>
+                <span className="text-slate-800 dark:text-slate-100 font-semibold">{metadata?.hasJavaScript ? "Mevcut" : "Yok"}</span>
               </div>
               <div className="flex justify-between py-1">
-                <span className="text-slate-500 font-medium">Gömülü Dosyalar:</span>
-                <span className="text-slate-800 font-semibold">{metadata?.hasEmbeddedFiles ? "Mevcut" : "Yok"}</span>
+                <span className="text-slate-500 dark:text-slate-400 font-medium">Gömülü Dosyalar:</span>
+                <span className="text-slate-800 dark:text-slate-100 font-semibold">{metadata?.hasEmbeddedFiles ? "Mevcut" : "Yok"}</span>
               </div>
             </div>
 
-            <div className="space-y-2 text-xs text-slate-700">
+            <div className="space-y-2 text-xs text-slate-700 dark:text-slate-200">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={clearTitle}
                   onChange={(e) => setClearTitle(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 Başlık, Konu ve Anahtar Kelimeleri Sıfırla
               </label>
@@ -443,7 +445,7 @@ export function SecurityDialog({
                   type="checkbox"
                   checked={clearAuthor}
                   onChange={(e) => setClearAuthor(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 Yazar ve Oluşturucu Program Bilgilerini Temizle
               </label>
@@ -452,7 +454,7 @@ export function SecurityDialog({
                   type="checkbox"
                   checked={clearDates}
                   onChange={(e) => setClearDates(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 Oluşturma ve Değiştirilme Zaman Damgalarını Kaldır
               </label>
@@ -461,7 +463,7 @@ export function SecurityDialog({
                   type="checkbox"
                   checked={clearXmp}
                   onChange={(e) => setClearXmp(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 Genişletilmiş XMP Meta Veri Akışını Sil
               </label>
@@ -470,7 +472,7 @@ export function SecurityDialog({
                   type="checkbox"
                   checked={clearJs}
                   onChange={(e) => setClearJs(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 Gömülü JavaScript ve Otomatik Eylemleri Kaldır
               </label>
@@ -479,7 +481,7 @@ export function SecurityDialog({
                   type="checkbox"
                   checked={clearEmbeddedFiles}
                   onChange={(e) => setClearEmbeddedFiles(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                 />
                 İliştirilmiş Gömülü Dosyaları Temizle
               </label>
@@ -489,7 +491,7 @@ export function SecurityDialog({
               <button
                 type="button"
                 onClick={handleClearMetadata}
-                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
+                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 Seçili Üstverileri Kalıcı Olarak Temizle
@@ -499,13 +501,13 @@ export function SecurityDialog({
 
           {/* TAB: Encryption */}
           <TabsContent value="encrypt" className="space-y-4 pt-3">
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Belgenizi standart ISO 32000 AES-256 standardı ile şifreleyin. Adobe Acrobat, Google Chrome ve tüm standart PDF okuyucular tarafından desteklenir.
             </p>
 
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                   Açılış Parolası
                 </label>
                 <input
@@ -513,12 +515,12 @@ export function SecurityDialog({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="En az 4 karakter girin"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                   Parolayı Doğrula
                 </label>
                 <input
@@ -526,17 +528,17 @@ export function SecurityDialog({
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Parolayı tekrar girin"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
-              <div className="space-y-2 pt-1 text-xs text-slate-600">
+              <div className="space-y-2 pt-1 text-xs text-slate-700 dark:text-slate-200">
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={allowPrinting}
                     onChange={(e) => setAllowPrinting(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                   />
                   Yazdırmaya izin ver
                 </label>
@@ -545,7 +547,7 @@ export function SecurityDialog({
                     type="checkbox"
                     checked={allowCopying}
                     onChange={(e) => setAllowCopying(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    className="rounded border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 accent-indigo-600 focus:ring-indigo-500"
                   />
                   Metin ve içerik kopyalamaya izin ver
                 </label>
@@ -564,13 +566,13 @@ export function SecurityDialog({
 
           {/* TAB: Unlock */}
           <TabsContent value="unlock" className="space-y-4 pt-3">
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Parolasını bildiğiniz şifreli bir PDF belgesinin parolasını kaldırarak standart şifresiz bir PDF olarak kaydedin.
             </p>
 
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-200 mb-1">
                   Mevcut Belge Parolası
                 </label>
                 <input
@@ -578,7 +580,7 @@ export function SecurityDialog({
                   value={unlockPassword}
                   onChange={(e) => setUnlockPassword(e.target.value)}
                   placeholder="Belge parolasını girin"
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 

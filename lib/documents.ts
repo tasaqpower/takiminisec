@@ -4,6 +4,9 @@ import {
   PDFDict,
   PDFArray,
   PDFStream,
+  PDFRawStream,
+  PDFString,
+  PDFHexString,
   decodePDFRawStream,
   degrees,
   rgb,
@@ -398,6 +401,115 @@ export async function mergePdf(files:File[]){const out=await PDFDocument.create(
 function col(hex: string) {
   return parseColorToRgb(hex, { r: 0, g: 0, b: 0 });
 }
+function copyDocumentMetadataAndCompliance(src: PDFDocument, out: PDFDocument): void {
+  try {
+    const title = src.getTitle();
+    if (title) out.setTitle(title);
+    const author = src.getAuthor();
+    if (author) out.setAuthor(author);
+    const subject = src.getSubject();
+    if (subject) out.setSubject(subject);
+    const creator = src.getCreator();
+    if (creator) out.setCreator(creator);
+    const producer = src.getProducer();
+    if (producer) out.setProducer(producer);
+    const creationDate = src.getCreationDate();
+    if (creationDate) out.setCreationDate(creationDate);
+    const modDate = src.getModificationDate();
+    if (modDate) out.setModificationDate(modDate);
+
+    // Preserve raw /Keywords string verbatim so comma-separated keywords never get collapsed into spaces
+    const srcInfo = src.context.lookupMaybe(src.context.trailerInfo.Info, PDFDict);
+    const rawKeywords = srcInfo?.get(PDFName.of("Keywords"));
+    if (rawKeywords instanceof PDFString || rawKeywords instanceof PDFHexString) {
+      const decodedKw = rawKeywords.decodeText();
+      if (decodedKw) {
+        const outInfoRef = out.context.trailerInfo.Info;
+        let outInfo = out.context.lookupMaybe(outInfoRef, PDFDict);
+        if (!outInfo) {
+          outInfo = out.context.obj({});
+          out.context.trailerInfo.Info = out.context.register(outInfo);
+        }
+        outInfo.set(PDFName.of("Keywords"), PDFHexString.fromText(decodedKw));
+      }
+    }
+
+    // Preserve Catalog /Lang, /MarkInfo, /ViewerPreferences
+    const srcLang = src.catalog.get(PDFName.of("Lang"));
+    if (srcLang instanceof PDFString || srcLang instanceof PDFHexString) {
+      out.catalog.set(PDFName.of("Lang"), PDFString.of(srcLang.decodeText()));
+    }
+
+    const srcMarkInfo = src.catalog.lookupMaybe(PDFName.of("MarkInfo"), PDFDict);
+    if (srcMarkInfo) {
+      const markCopy = out.context.obj({});
+      for (const [k, v] of srcMarkInfo.entries()) {
+        if (k instanceof PDFName && v) {
+          markCopy.set(k, v);
+        }
+      }
+      out.catalog.set(PDFName.of("MarkInfo"), markCopy);
+    }
+
+    // Preserve Catalog /Metadata XMP stream (PDF/A-2b pdfaid:part, conformance, dc:title, etc.)
+    const srcMeta = src.catalog.lookupMaybe(PDFName.of("Metadata"), PDFStream);
+    if (srcMeta) {
+      try {
+        const rawBytes = srcMeta instanceof PDFRawStream
+          ? decodePDFRawStream(srcMeta).decode()
+          : srcMeta.getContents();
+        if (rawBytes && rawBytes.length > 0) {
+          const xmpStream = out.context.stream(rawBytes, {
+            Type: PDFName.of("Metadata"),
+            Subtype: PDFName.of("XML"),
+          });
+          out.catalog.set(PDFName.of("Metadata"), out.context.register(xmpStream));
+        }
+      } catch {}
+    }
+
+    // Preserve Catalog /OutputIntents (including /DestOutputProfile ICC stream for PDF/A-2b)
+    const srcIntents = src.catalog.lookupMaybe(PDFName.of("OutputIntents"), PDFArray);
+    if (srcIntents && srcIntents.size() > 0) {
+      const outIntentsArr = out.context.obj([]);
+      for (let i = 0; i < srcIntents.size(); i++) {
+        const intentDict = src.context.lookupMaybe(srcIntents.get(i), PDFDict);
+        if (!intentDict) continue;
+        const clonedIntent = out.context.obj({});
+        for (const [k, v] of intentDict.entries()) {
+          if (!(k instanceof PDFName) || !v) continue;
+          const keyName = k.decodeText();
+          if (keyName === "DestOutputProfile") {
+            const iccStream = src.context.lookupMaybe(v, PDFStream);
+            if (iccStream) {
+              try {
+                const iccBytes = iccStream instanceof PDFRawStream
+                  ? decodePDFRawStream(iccStream).decode()
+                  : iccStream.getContents();
+                const nVal = iccStream.dict.get(PDFName.of("N"));
+                const newIcc = out.context.flateStream(iccBytes, {
+                  N: nVal || 3,
+                });
+                clonedIntent.set(k, out.context.register(newIcc));
+              } catch {}
+            }
+          } else if (v instanceof PDFString || v instanceof PDFHexString) {
+            clonedIntent.set(k, PDFString.of(v.decodeText()));
+          } else if (v instanceof PDFName) {
+            clonedIntent.set(k, PDFName.of(v.decodeText()));
+          }
+        }
+        outIntentsArr.push(out.context.register(clonedIntent));
+      }
+      if (outIntentsArr.size() > 0) {
+        out.catalog.set(PDFName.of("OutputIntents"), outIntentsArr);
+      }
+    }
+  } catch (err) {
+    console.warn("Could not copy full PDF metadata/compliance entries:", err);
+  }
+}
+
 export async function exportPdf(
   bytes: Uint8Array,
   pages: PageItem[],
@@ -408,6 +520,30 @@ export async function exportPdf(
 ){
   const visibleMarksInput = marks.filter(m => !m.hidden);
   const pageRemovals = removals.filter(r=>!r.id.startsWith("ocr-")&&pages.some(p=>p.index===r.page));
+  const activeNewOrModifiedImages = images.filter(img => !img.deleted && !img.hidden && (!img.isOriginal || img.isModified));
+  const deletedOrModifiedOrigImages = images.filter(img => (img.deleted || img.isModified) && img.isOriginal && img.originalBounds);
+
+  // Lossless passthrough when no visual/structural edits were made:
+  // preserves cryptographic Digital Signatures (/ByteRange + PKCS#7), Document Metadata,
+  // PDF/A-2b OutputIntents/XMP, and WCAG StructTreeRoot 100% bit-for-bit!
+  if (
+    visibleMarksInput.length === 0 &&
+    pageRemovals.length === 0 &&
+    activeNewOrModifiedImages.length === 0 &&
+    deletedOrModifiedOrigImages.length === 0
+  ) {
+    try {
+      const probe = await PDFDocument.load(bytes, { ignoreEncryption: true });
+      const origCount = probe.getPageCount();
+      const unchangedOrderAndRot =
+        pages.length === origCount &&
+        pages.every((p, idx) => p.index === idx && (((p.rotation || 0) % 360) + 360) % 360 === 0);
+      if (unchangedOrderAndRot) {
+        return bytes.slice();
+      }
+    } catch {}
+  }
+
   const replacements: PdfTextReplacement[] = [];
   for (const m of visibleMarksInput) {
     const wasMoved =
@@ -478,7 +614,8 @@ export async function exportPdf(
  if (imageRemovals.length > 0) {
    bytes = await removePdfImages(bytes, imageRemovals);
  }
-  const src=await PDFDocument.load(bytes),out=await PDFDocument.create();out.registerFontkit(fontkit);
+  const src=await PDFDocument.load(bytes, { ignoreEncryption: true }),out=await PDFDocument.create();out.registerFontkit(fontkit);
+  copyDocumentMetadataAndCompliance(src, out);
   const embeddedOrigFontStreams = extractEmbeddedPdfFonts(src);
   const embeddedOrigFontCache = new Map<string, Awaited<ReturnType<typeof out.embedFont>> | null>();
   const fonts=new Map<string,Awaited<ReturnType<typeof out.embedFont>>>();
@@ -987,7 +1124,7 @@ export async function exportPdf(
       }
       if(m.kind==="highlight"){
         const a=point(m.x,m.y),b=point(m.x+m.w,m.y+m.h);
-        const isCoverPatch = Boolean(m.image || m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
+        const isCoverPatch = Boolean(m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-"));
         page.drawRectangle({
           x:Math.min(a[0],b[0]),
           y:Math.min(a[1],b[1]),
@@ -997,7 +1134,7 @@ export async function exportPdf(
           opacity:m.opacity??(isCoverPatch ? 1 : 0.35),
           blendMode: isCoverPatch ? BlendMode.Normal : BlendMode.Multiply
         });
-        if(m.image){
+        if(isCoverPatch && m.image){
           try {
             const b64 = m.image.split(",")[1];
             if (b64) {

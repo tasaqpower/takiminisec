@@ -24,6 +24,7 @@ interface ImageOverlayProps {
   tool?: string;
   mode?: "all" | "detected" | "edits";
   containerZIndex?: number;
+  disableInteraction?: boolean;
 }
 
 const HANDLE_SIZE = 10;
@@ -47,7 +48,8 @@ export function ImageOverlay({
   zoom = 1,
   tool = "select",
   mode = "all",
-  containerZIndex = 20
+  containerZIndex = 20,
+  disableInteraction = false
 }: ImageOverlayProps) {
   // Use editedImages if provided, otherwise fallback to images that are modified or selected
   const activeEdits: PdfImageEdit[] =
@@ -196,6 +198,22 @@ export function ImageOverlay({
         } catch {}
       }
 
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+
+      if (selectedImage) {
+        const el = imageElementRefs.current.get(selectedImage.id);
+        if (el) {
+          el.style.transform = `rotate(${state.initialAngle}deg)`;
+          el.style.left = `${state.initialX}px`;
+          el.style.top = `${state.initialY}px`;
+          el.style.width = `${state.initialW}px`;
+          el.style.height = `${state.initialH}px`;
+        }
+      }
+
       dragStateRef.current = null;
       setIsDragging(false);
 
@@ -262,7 +280,7 @@ export function ImageOverlay({
         const isNonMovable = det.isMovable === false;
         // Background scans or full-page images should never intercept clicks or block text selection
         const isBackgroundScan = det.w >= effectiveBaseW * 0.85 && det.h >= effectiveBaseH * 0.85;
-        const canInteract = tool === "select" && !isNonMovable && !isBackgroundScan;
+        const canInteract = !disableInteraction && tool === "select" && !isNonMovable && !isBackgroundScan;
 
         return (
           <div
@@ -292,9 +310,6 @@ export function ImageOverlay({
             onPointerDown={(e) => {
               if (!canInteract) return;
               e.stopPropagation();
-              e.preventDefault();
-              if (onRequestEdit) onRequestEdit(det);
-              else onSelect(det.id);
             }}
           />
         );
@@ -305,7 +320,7 @@ export function ImageOverlay({
         const isSelected = img.id === selectedId;
         const isLocked = Boolean(img.locked);
         const isNonMovable = img.isMovable === false || isLocked;
-        const canInteract = tool === "select";
+        const canInteract = !disableInteraction && tool === "select";
         const flipTransform =
           img.flipH || img.flipV
             ? `scale(${img.flipH ? -1 : 1}, ${img.flipV ? -1 : 1})`
@@ -400,7 +415,7 @@ export function ImageOverlay({
             />
 
             {/* Resize handles when selected and movable */}
-            {isSelected && !isNonMovable && (
+            {isSelected && !isNonMovable && canInteract && (
               <>
                 {(["nw", "ne", "se", "sw"] as const).map((corner) => {
                   const hitSize = 18;

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Stamp,
   Hash,
@@ -10,7 +10,6 @@ import {
   AlertTriangle,
   Download,
   FileText,
-  Upload,
 } from "lucide-react";
 import type {
   PageDecorationConfig,
@@ -50,6 +49,9 @@ export function PageDecorationModal({
 }: PageDecorationModalProps) {
   const [activeTab, setActiveTab] = useState<"watermark" | "pagenum" | "headerfooter">("watermark");
   const [isProcessing, setIsProcessing] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const resolvedFileName = (fileName || "").trim() || "belge.pdf";
 
   const [config, setConfig] = useState<PageDecorationConfig>({
     watermark: {
@@ -90,20 +92,38 @@ export function PageDecorationModal({
       margin: 24,
       excludeCover: true,
     },
-    fileName,
+    fileName: resolvedFileName,
   });
+
+  // Always keep config.fileName synchronized with the active document filename
+  useEffect(() => {
+    setConfig((prev) =>
+      prev.fileName === resolvedFileName ? prev : { ...prev, fileName: resolvedFileName }
+    );
+  }, [resolvedFileName, isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setErrorMessage(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const handleApply = async (importToWorkspace: boolean = false) => {
     if (!pdfBytes) {
-      alert("Düzenlenecek PDF belgesi bulunamadı.");
+      setErrorMessage("Düzenlenecek PDF belgesi bulunamadı.");
       return;
     }
 
+    setErrorMessage(null);
     setIsProcessing(true);
     try {
-      const modifiedBytes = await applyPageDecorations(pdfBytes, config);
+      const effectiveConfig: PageDecorationConfig = {
+        ...config,
+        fileName: resolvedFileName,
+      };
+      const modifiedBytes = await applyPageDecorations(pdfBytes, effectiveConfig);
 
       if (importToWorkspace && onApplyToWorkspace) {
         onApplyToWorkspace(modifiedBytes);
@@ -113,12 +133,12 @@ export function PageDecorationModal({
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `suslenmis_${fileName}`;
+        a.download = `suslenmis_${resolvedFileName}`;
         a.click();
         URL.revokeObjectURL(url);
       }
     } catch (err: unknown) {
-      alert(`İşlem sırasında hata oluştu: ${err instanceof Error ? err.message : String(err)}`);
+      setErrorMessage(`İşlem sırasında hata oluştu: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsProcessing(false);
     }
@@ -141,84 +161,95 @@ export function PageDecorationModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in fade-in duration-200">
-      <div className="relative flex flex-col w-full max-w-4xl h-[85vh] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden text-slate-100">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 dark:bg-black/65 backdrop-blur-sm p-4 animate-in fade-in duration-200">
+      <div className="relative flex flex-col w-full max-w-4xl h-[85vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-2xl overflow-hidden text-slate-900 dark:text-slate-100">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-900/90">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/90">
           <div className="flex items-center gap-3">
-            <div className="p-2 bg-indigo-500/20 text-indigo-400 rounded-lg">
+            <div className="p-2 bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 rounded-lg">
               <Stamp className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-lg font-semibold tracking-tight">
+              <h2 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
                 Filigran, Sayfa Numarası ve Üst/Alt Bilgi
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 PDF sayfalarına standart filigranlar, sayfa numaraları ve üst/alt bilgi şablonları ekleyin.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+            aria-label="Kapat"
+            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-lg transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex items-center gap-2 px-6 pt-3 border-b border-slate-800 bg-slate-950/40">
+        <div className="flex items-center gap-2 px-6 pt-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
           <button
+            type="button"
             onClick={() => setActiveTab("watermark")}
             className={`flex items-center gap-2 px-4 py-2 text-xs font-medium border-b-2 transition-colors ${
               activeTab === "watermark"
-                ? "border-indigo-500 text-indigo-400"
-                : "border-transparent text-slate-400 hover:text-slate-200"
+                ? "border-indigo-600 dark:border-indigo-500 text-indigo-600 dark:text-indigo-400"
+                : "border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
             }`}
           >
             <Stamp className="w-4 h-4" />
             Filigran
             {config.watermark.enabled && (
-              <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-emerald-400"></span>
             )}
           </button>
           <button
+            type="button"
             onClick={() => setActiveTab("pagenum")}
             className={`flex items-center gap-2 px-4 py-2 text-xs font-medium border-b-2 transition-colors ${
               activeTab === "pagenum"
-                ? "border-indigo-500 text-indigo-400"
-                : "border-transparent text-slate-400 hover:text-slate-200"
+                ? "border-indigo-600 dark:border-indigo-500 text-indigo-600 dark:text-indigo-400"
+                : "border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
             }`}
           >
             <Hash className="w-4 h-4" />
             Sayfa Numarası
             {config.pageNumber.enabled && (
-              <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-emerald-400"></span>
             )}
           </button>
           <button
+            type="button"
             onClick={() => setActiveTab("headerfooter")}
             className={`flex items-center gap-2 px-4 py-2 text-xs font-medium border-b-2 transition-colors ${
               activeTab === "headerfooter"
-                ? "border-indigo-500 text-indigo-400"
-                : "border-transparent text-slate-400 hover:text-slate-200"
+                ? "border-indigo-600 dark:border-indigo-500 text-indigo-600 dark:text-indigo-400"
+                : "border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
             }`}
           >
             <PanelTop className="w-4 h-4" />
             Üst ve Alt Bilgi
             {config.headerFooter.enabled && (
-              <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 dark:bg-emerald-400"></span>
             )}
           </button>
         </div>
 
         {/* Tab Body */}
-        <div className="flex-1 overflow-y-auto p-6 bg-slate-950/30">
+        <div className="flex-1 overflow-y-auto p-6 bg-slate-50/40 dark:bg-slate-950/30">
+          {errorMessage && (
+            <div className="max-w-2xl mx-auto mb-4 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 text-rose-700 dark:text-rose-300 text-xs">
+              {errorMessage}
+            </div>
+          )}
+
           {/* TAB 1: FILIGRAN */}
           {activeTab === "watermark" && (
             <div className="max-w-2xl mx-auto space-y-5">
-              <div className="flex items-center justify-between p-3 rounded-lg bg-slate-800/40 border border-slate-700">
-                <span className="text-sm font-medium">Filigranı Etkinleştir</span>
+              <label className="flex items-center justify-between p-3 rounded-lg bg-white dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">Filigranı Etkinleştir</span>
                 <input
                   type="checkbox"
                   checked={config.watermark.enabled}
@@ -228,16 +259,17 @@ export function PageDecorationModal({
                       watermark: { ...prev.watermark, enabled: e.target.checked },
                     }))
                   }
-                  className="w-4 h-4 rounded accent-indigo-500 cursor-pointer"
+                  className="w-4 h-4 rounded accent-indigo-600 dark:accent-indigo-500 cursor-pointer"
                 />
-              </div>
+              </label>
 
               {config.watermark.enabled && (
                 <div className="space-y-4 animate-in fade-in duration-150">
                   {/* Type Selector */}
-                  <div className="grid grid-cols-2 gap-2 bg-slate-900 p-1 rounded-lg border border-slate-800">
+                  <div className="grid grid-cols-2 gap-2 bg-slate-100 dark:bg-slate-900 p-1 rounded-lg border border-slate-200 dark:border-slate-800">
                     {(["text", "image"] as WatermarkType[]).map((t) => (
                       <button
+                        type="button"
                         key={t}
                         onClick={() =>
                           setConfig((prev) => ({
@@ -247,8 +279,8 @@ export function PageDecorationModal({
                         }
                         className={`py-1.5 text-xs font-medium rounded transition-colors ${
                           config.watermark.type === t
-                            ? "bg-indigo-600 text-white"
-                            : "text-slate-400 hover:text-slate-200"
+                            ? "bg-indigo-600 text-white shadow-xs"
+                            : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
                         }`}
                       >
                         {t === "text" ? "Metin Filigranı" : "Logo / Görsel Filigranı"}
@@ -258,7 +290,7 @@ export function PageDecorationModal({
 
                   {config.watermark.type === "text" ? (
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">Filigran Metni</label>
+                      <label className="text-xs text-slate-600 dark:text-slate-400 block mb-1">Filigran Metni</label>
                       <input
                         type="text"
                         value={config.watermark.text}
@@ -269,21 +301,21 @@ export function PageDecorationModal({
                           }))
                         }
                         placeholder="Örn: GİZLİ, TASLAK, KOPYALANAMAZ"
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:border-indigo-500"
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                       />
                     </div>
                   ) : (
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">Görsel / Logo Seç (PNG/JPG)</label>
+                      <label className="text-xs text-slate-600 dark:text-slate-400 block mb-1">Görsel / Logo Seç (PNG/JPG)</label>
                       <div className="flex items-center gap-3">
                         <input
                           type="file"
                           accept="image/png,image/jpeg"
                           onChange={handleImageUpload}
-                          className="text-xs text-slate-400 file:mr-2 file:py-1 file:px-3 file:rounded file:border-0 file:text-xs file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700"
+                          className="text-xs text-slate-600 dark:text-slate-400 file:mr-2 file:py-1 file:px-3 file:rounded file:border file:border-slate-300 dark:file:border-slate-700 file:text-xs file:bg-white dark:file:bg-slate-800 file:text-slate-700 dark:file:text-slate-200 hover:file:bg-slate-100 dark:hover:file:bg-slate-700"
                         />
                         {config.watermark.imageDataUrl && (
-                          <span className="text-xs text-emerald-400 flex items-center gap-1">
+                          <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                             <Check className="w-3.5 h-3.5" /> Görsel yüklendi
                           </span>
                         )}
@@ -294,7 +326,7 @@ export function PageDecorationModal({
                   {/* Sliders */}
                   <div className="grid grid-cols-3 gap-4 pt-2">
                     <div>
-                      <div className="flex justify-between text-xs text-slate-400 mb-1">
+                      <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
                         <span>Opaklık</span>
                         <span>%{Math.round(config.watermark.opacity * 100)}</span>
                       </div>
@@ -313,12 +345,12 @@ export function PageDecorationModal({
                             },
                           }))
                         }
-                        className="w-full accent-indigo-500"
+                        className="w-full accent-indigo-600 dark:accent-indigo-500"
                       />
                     </div>
 
                     <div>
-                      <div className="flex justify-between text-xs text-slate-400 mb-1">
+                      <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
                         <span>Döndürme</span>
                         <span>{config.watermark.rotation}°</span>
                       </div>
@@ -328,21 +360,22 @@ export function PageDecorationModal({
                         max="90"
                         step="5"
                         value={config.watermark.rotation}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
                           setConfig((prev) => ({
                             ...prev,
                             watermark: {
                               ...prev.watermark,
-                              rotation: parseInt(e.target.value),
+                              rotation: Number.isFinite(parsed) ? parsed : 0,
                             },
-                          }))
-                        }
-                        className="w-full accent-indigo-500"
+                          }));
+                        }}
+                        className="w-full accent-indigo-600 dark:accent-indigo-500"
                       />
                     </div>
 
                     <div>
-                      <div className="flex justify-between text-xs text-slate-400 mb-1">
+                      <div className="flex justify-between text-xs text-slate-600 dark:text-slate-400 mb-1">
                         <span>Boyut</span>
                         <span>{config.watermark.fontSize} pt</span>
                       </div>
@@ -357,18 +390,18 @@ export function PageDecorationModal({
                             ...prev,
                             watermark: {
                               ...prev.watermark,
-                              fontSize: parseInt(e.target.value),
+                              fontSize: parseInt(e.target.value, 10),
                             },
                           }))
                         }
-                        className="w-full accent-indigo-500"
+                        className="w-full accent-indigo-600 dark:accent-indigo-500"
                       />
                     </div>
                   </div>
 
                   {/* Tile & Scope */}
                   <div className="grid grid-cols-2 gap-4 pt-2">
-                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={config.watermark.tile}
@@ -378,12 +411,12 @@ export function PageDecorationModal({
                             watermark: { ...prev.watermark, tile: e.target.checked },
                           }))
                         }
-                        className="rounded accent-indigo-500"
+                        className="rounded accent-indigo-600 dark:accent-indigo-500"
                       />
                       Tekrar Eden Karo Deseni (Tüm Sayfaya Yay)
                     </label>
 
-                    <div className="flex items-center gap-2 justify-end text-xs text-slate-300">
+                    <div className="flex items-center gap-2 justify-end text-xs text-slate-700 dark:text-slate-300">
                       <span>Kapsam:</span>
                       <select
                         value={config.watermark.scope}
@@ -396,7 +429,7 @@ export function PageDecorationModal({
                             },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded px-2 py-1 text-slate-900 dark:text-slate-200"
                       >
                         <option value="all">Tüm Sayfalar</option>
                         <option value="odd">Yalnızca Tek Sayfalar</option>
@@ -412,8 +445,8 @@ export function PageDecorationModal({
           {/* TAB 2: SAYFA NUMARASI */}
           {activeTab === "pagenum" && (
             <div className="max-w-2xl mx-auto space-y-5">
-              <div className="flex items-center justify-between p-3 rounded-lg bg-slate-800/40 border border-slate-700">
-                <span className="text-sm font-medium">Sayfa Numaralandırmasını Etkinleştir</span>
+              <label className="flex items-center justify-between p-3 rounded-lg bg-white dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">Sayfa Numaralandırmasını Etkinleştir</span>
                 <input
                   type="checkbox"
                   checked={config.pageNumber.enabled}
@@ -423,16 +456,16 @@ export function PageDecorationModal({
                       pageNumber: { ...prev.pageNumber, enabled: e.target.checked },
                     }))
                   }
-                  className="w-4 h-4 rounded accent-indigo-500 cursor-pointer"
+                  className="w-4 h-4 rounded accent-indigo-600 dark:accent-indigo-500 cursor-pointer"
                 />
-              </div>
+              </label>
 
               {config.pageNumber.enabled && (
                 <div className="space-y-4 animate-in fade-in duration-150">
                   {/* Format & Template */}
                   <div className="grid grid-cols-2 gap-4">
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">Numara Biçimi</label>
+                      <label className="text-xs text-slate-600 dark:text-slate-400 block mb-1">Numara Biçimi</label>
                       <select
                         value={config.pageNumber.format}
                         onChange={(e) =>
@@ -444,7 +477,7 @@ export function PageDecorationModal({
                             },
                           }))
                         }
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200"
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-slate-200"
                       >
                         <option value="1">1, 2, 3...</option>
                         <option value="01">01, 02, 03...</option>
@@ -456,7 +489,7 @@ export function PageDecorationModal({
                     </div>
 
                     <div>
-                      <label className="text-xs text-slate-400 block mb-1">Metin Şablonu</label>
+                      <label className="text-xs text-slate-600 dark:text-slate-400 block mb-1">Metin Şablonu</label>
                       <input
                         type="text"
                         value={config.pageNumber.template}
@@ -467,17 +500,18 @@ export function PageDecorationModal({
                           }))
                         }
                         placeholder="Örn: Sayfa {n} / {total} veya {n}"
-                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200"
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-slate-200"
                       />
                     </div>
                   </div>
 
                   {/* 9-Position Selector */}
                   <div>
-                    <label className="text-xs text-slate-400 block mb-2">Konum (9 Nokta)</label>
-                    <div className="grid grid-cols-3 gap-2 max-w-sm mx-auto bg-slate-950 p-2 rounded-lg border border-slate-800">
+                    <label className="text-xs text-slate-600 dark:text-slate-400 block mb-2">Konum (9 Nokta)</label>
+                    <div className="grid grid-cols-3 gap-2 max-w-sm mx-auto bg-slate-100 dark:bg-slate-950 p-2 rounded-lg border border-slate-200 dark:border-slate-800">
                       {NINE_POSITIONS.map((pos) => (
                         <button
+                          type="button"
                           key={pos.id}
                           onClick={() =>
                             setConfig((prev) => ({
@@ -487,8 +521,8 @@ export function PageDecorationModal({
                           }
                           className={`py-2 text-[11px] font-medium rounded transition-colors ${
                             config.pageNumber.position === pos.id
-                              ? "bg-indigo-600 text-white font-semibold"
-                              : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                              ? "bg-indigo-600 text-white font-semibold shadow-xs"
+                              : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 border border-slate-200/80 dark:border-slate-800"
                           }`}
                         >
                           {pos.label}
@@ -499,7 +533,7 @@ export function PageDecorationModal({
 
                   {/* Starting Number & Exclude Cover */}
                   <div className="grid grid-cols-2 gap-4 pt-2">
-                    <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={config.pageNumber.excludeCover}
@@ -509,12 +543,12 @@ export function PageDecorationModal({
                             pageNumber: { ...prev.pageNumber, excludeCover: e.target.checked },
                           }))
                         }
-                        className="rounded accent-indigo-500"
+                        className="rounded accent-indigo-600 dark:accent-indigo-500"
                       />
                       Kapak Sayfasını Hariç Tut (1. Sayfaya Yazma)
                     </label>
 
-                    <div className="flex items-center gap-2 justify-end text-xs text-slate-300">
+                    <div className="flex items-center gap-2 justify-end text-xs text-slate-700 dark:text-slate-300">
                       <span>Başlangıç Numarası:</span>
                       <input
                         type="number"
@@ -525,11 +559,11 @@ export function PageDecorationModal({
                             ...prev,
                             pageNumber: {
                               ...prev.pageNumber,
-                              startNumber: parseInt(e.target.value) || 1,
+                              startNumber: parseInt(e.target.value, 10) || 1,
                             },
                           }))
                         }
-                        className="w-16 bg-slate-950 border border-slate-800 rounded px-2 py-1 text-slate-200 text-center"
+                        className="w-16 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded px-2 py-1 text-slate-900 dark:text-slate-200 text-center"
                       />
                     </div>
                   </div>
@@ -541,8 +575,8 @@ export function PageDecorationModal({
           {/* TAB 3: ÜST/ALT BİLGİ */}
           {activeTab === "headerfooter" && (
             <div className="max-w-2xl mx-auto space-y-5">
-              <div className="flex items-center justify-between p-3 rounded-lg bg-slate-800/40 border border-slate-700">
-                <span className="text-sm font-medium">Üst ve Alt Bilgiyi Etkinleştir</span>
+              <label className="flex items-center justify-between p-3 rounded-lg bg-white dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">Üst ve Alt Bilgiyi Etkinleştir</span>
                 <input
                   type="checkbox"
                   checked={config.headerFooter.enabled}
@@ -552,23 +586,28 @@ export function PageDecorationModal({
                       headerFooter: { ...prev.headerFooter, enabled: e.target.checked },
                     }))
                   }
-                  className="w-4 h-4 rounded accent-indigo-500 cursor-pointer"
+                  className="w-4 h-4 rounded accent-indigo-600 dark:accent-indigo-500 cursor-pointer"
                 />
-              </div>
+              </label>
 
               {config.headerFooter.enabled && (
                 <div className="space-y-4 animate-in fade-in duration-150">
-                  <p className="text-xs text-slate-400">
-                    Kullanılabilir etiketler: <code className="text-indigo-400">{`{tarih}`}</code>,{" "}
-                    <code className="text-indigo-400">{`{saat}`}</code>,{" "}
-                    <code className="text-indigo-400">{`{dosya}`}</code>,{" "}
-                    <code className="text-indigo-400">{`{sayfa}`}</code>,{" "}
-                    <code className="text-indigo-400">{`{toplam}`}</code>
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                    <p>
+                      Kullanılabilir etiketler: <code className="text-indigo-600 dark:text-indigo-400">{`{tarih}`}</code>,{" "}
+                      <code className="text-indigo-600 dark:text-indigo-400">{`{saat}`}</code>,{" "}
+                      <code className="text-indigo-600 dark:text-indigo-400">{`{dosya}`}</code>,{" "}
+                      <code className="text-indigo-600 dark:text-indigo-400">{`{sayfa}`}</code>,{" "}
+                      <code className="text-indigo-600 dark:text-indigo-400">{`{toplam}`}</code>
+                    </p>
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
+                      {resolvedFileName}
+                    </span>
+                  </div>
 
                   {/* Header 3 Columns */}
                   <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-1">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mb-1">
                       Üst Bilgi (Header)
                     </label>
                     <div className="grid grid-cols-3 gap-2">
@@ -582,7 +621,7 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, headerLeft: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400"
                       />
                       <input
                         type="text"
@@ -594,7 +633,7 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, headerCenter: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 text-center"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400 text-center"
                       />
                       <input
                         type="text"
@@ -606,14 +645,14 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, headerRight: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 text-right"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400 text-right"
                       />
                     </div>
                   </div>
 
                   {/* Footer 3 Columns */}
                   <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-1">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mb-1">
                       Alt Bilgi (Footer)
                     </label>
                     <div className="grid grid-cols-3 gap-2">
@@ -627,7 +666,7 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, footerLeft: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400"
                       />
                       <input
                         type="text"
@@ -639,7 +678,7 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, footerCenter: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 text-center"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400 text-center"
                       />
                       <input
                         type="text"
@@ -651,12 +690,12 @@ export function PageDecorationModal({
                             headerFooter: { ...prev.headerFooter, footerRight: e.target.value },
                           }))
                         }
-                        className="bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 text-right"
+                        className="bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 placeholder:text-slate-400 text-right"
                       />
                     </div>
                   </div>
 
-                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-2">
+                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer pt-2">
                     <input
                       type="checkbox"
                       checked={config.headerFooter.excludeCover}
@@ -666,7 +705,7 @@ export function PageDecorationModal({
                           headerFooter: { ...prev.headerFooter, excludeCover: e.target.checked },
                         }))
                       }
-                      className="rounded accent-indigo-500"
+                      className="rounded accent-indigo-600 dark:accent-indigo-500"
                     />
                     Kapak Sayfasını Hariç Tut
                   </label>
@@ -676,8 +715,8 @@ export function PageDecorationModal({
           )}
 
           {/* Digital Signature Warning Alert */}
-          <div className="max-w-2xl mx-auto mt-6 p-3 rounded-lg bg-amber-950/40 border border-amber-800/60 text-amber-300 text-xs flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+          <div className="max-w-2xl mx-auto mt-6 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300/80 dark:border-amber-800/60 text-amber-800 dark:text-amber-300 text-xs flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
             <span>
               <strong>Önemli Uyarı:</strong> Sayfa süslemeleri (filigran, sayfa numarası ve üst/alt bilgi) PDF içerik akışına kalıcı olarak yazılır. Belgede önceden eklenmiş geçerli bir dijital imza varsa, bu işlem imzanın geçersizleşmesine sebep olabilir.
             </span>
@@ -685,17 +724,19 @@ export function PageDecorationModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex items-center justify-between px-6 py-4 border-t border-slate-800 bg-slate-900/90">
+        <div className="flex items-center justify-between px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/90">
           <button
+            type="button"
             onClick={onClose}
-            className="px-4 py-2 text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 rounded-lg transition-colors"
+            className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-800 rounded-lg transition-colors"
           >
             İptal
           </button>
 
           <div className="flex items-center gap-2">
             <button
-              onClick={() => handleApply(false)}
+              type="button"
+              onClick={() => void handleApply(false)}
               disabled={isProcessing}
               className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg shadow-md transition-colors disabled:opacity-50"
             >
@@ -705,11 +746,12 @@ export function PageDecorationModal({
 
             {onApplyToWorkspace && (
               <button
-                onClick={() => handleApply(true)}
+                type="button"
+                onClick={() => void handleApply(true)}
                 disabled={isProcessing}
-                className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg transition-colors disabled:opacity-50"
+                className="flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 border border-slate-300 dark:border-slate-700 rounded-lg transition-colors disabled:opacity-50"
               >
-                <FileText className="w-4 h-4 text-emerald-400" />
+                <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                 Çalışma Alanına Uygula
               </button>
             )}
