@@ -24,6 +24,7 @@ export type RenderSlice =
       type: "svg";
       key: string;
       marks: Mark[];
+      blendMode?: "multiply";
     }
   | {
       type: "image";
@@ -132,28 +133,43 @@ export function sortUnifiedLayers(
   return items;
 }
 
+function isMultiplyHighlightMark(m: Mark): boolean {
+  if (m.kind !== "highlight" || m.image) return false;
+  if (m.sourceId?.startsWith("cover-") || m.id.startsWith("cover-")) return false;
+  return true;
+}
+
 /**
  * Groups contiguous mark runs into SVG slices interleaved with individual image slices
- * so DOM z-index matches exact unified zIndex without stacking-context traps.
+ * and dedicated multiply-blend highlight slices so DOM z-index and blend modes match
+ * `exportPdf()` 1:1 without stacking-context traps.
  */
 export function groupRenderSlices(sortedLayers: UnifiedLayerItem[]): RenderSlice[] {
   const slices: RenderSlice[] = [];
   let currentMarks: Mark[] = [];
+  let currentIsMultiply = false;
 
   const flushMarks = () => {
     if (currentMarks.length > 0) {
       slices.push({
         type: "svg",
-        key: `svg-${slices.length}-${currentMarks[0].id}`,
-        marks: currentMarks
+        key: `${currentIsMultiply ? "svg-mul" : "svg"}-${slices.length}-${currentMarks[0].id}`,
+        marks: currentMarks,
+        ...(currentIsMultiply ? { blendMode: "multiply" as const } : {})
       });
       currentMarks = [];
+      currentIsMultiply = false;
     }
   };
 
   for (const item of sortedLayers) {
     if (item.itemType === "mark") {
       if (item.mark.hidden) continue;
+      const isMul = isMultiplyHighlightMark(item.mark);
+      if (currentMarks.length > 0 && isMul !== currentIsMultiply) {
+        flushMarks();
+      }
+      currentIsMultiply = isMul;
       currentMarks.push(item.mark);
     } else {
       if (item.image.deleted || item.image.hidden) continue;

@@ -210,6 +210,13 @@ export const ToolHubModal: React.FC<ToolHubModalProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
 
+  useEffect(() => {
+    if (isOpen) {
+      setSearchQuery('');
+      setSelectedCategory('all');
+    }
+  }, [isOpen]);
+
   // Handle ESC or Ctrl+K
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

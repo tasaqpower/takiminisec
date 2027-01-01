@@ -100,6 +100,8 @@ import {
   sortUnifiedLayers,
   groupRenderSlices,
   getNextZIndex,
+  effectiveMarkZIndex,
+  effectiveImageZIndex,
   reorderUnifiedLayer,
   getDrawBounds,
   getLineShapeBounds,
@@ -754,6 +756,9 @@ export default function Workspace({
   customFontCssMapRef.current = customFontCssMap;
   const imageEditsRef = useRef<PdfImageEdit[]>(imageEdits);
   imageEditsRef.current = imageEdits;
+  const imageDragStartRef = useRef<Snapshot | null>(null);
+  const insertImageFromFileRef = useRef<(file: File, fallbackName?: string) => Promise<void>>(async () => {});
+  const pasteFromInternalClipboardRef = useRef<() => void>(() => {});
   const selectedImageIdRef = useRef<string | null>(selectedImageId);
   selectedImageIdRef.current = selectedImageId;
   const clipboardItemRef = useRef<
@@ -1255,7 +1260,7 @@ export default function Workspace({
             const file = item.getAsFile();
             if (file) {
               e.preventDefault();
-              void insertImageFromFile(file, "Pano-Görseli.png");
+              void insertImageFromFileRef.current(file, "Pano-Görseli.png");
               return;
             }
           }
@@ -1264,12 +1269,12 @@ export default function Workspace({
 
       if (clipboardItemRef.current) {
         e.preventDefault();
-        pasteFromInternalClipboard();
+        pasteFromInternalClipboardRef.current();
       }
     };
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, [kind, active, dimensions]);
+  }, [kind]);
 
   // Close right-click context menu on outside click or scroll
   useEffect(() => {
@@ -2177,7 +2182,13 @@ export default function Workspace({
   }, [viewPdf, pdf, viewPdfBytes, bytes, current?.index, ocrItemsByPage]);
 
   const modifiedImagesKey = pageImages
-    .filter(img => img.page === active && (img.deleted || img.isModified))
+    .filter(
+      img =>
+        img.page === (current?.index ?? active) &&
+        img.isOriginal &&
+        Boolean(img.originalBounds) &&
+        (img.deleted || img.isModified)
+    )
     .map(i => `${i.id}-${i.deleted}-${i.isModified}-${i.x}-${i.y}`)
     .join(",");
 
@@ -2193,10 +2204,11 @@ export default function Workspace({
       setPreviewError("");
       setRendering(true);
       try {
+        const targetPageIdx = current?.index ?? active;
         const imageRemovals: ImageRemoval[] = pageImages
           .filter(
             img =>
-              img.page === active &&
+              img.page === targetPageIdx &&
               img.isOriginal &&
               img.originalBounds &&
               (img.isModified || img.deleted)
@@ -2259,7 +2271,8 @@ export default function Workspace({
     if (!bytes || !pdf || !canvas.current || kind !== "pdf") return;
     let cancelled = false;
 
-    const pageDetected = detectedImages.filter(d => d.page === active && d.isMovable !== false);
+    const targetPageIdx = current?.index ?? active;
+    const pageDetected = detectedImages.filter(d => d.page === targetPageIdx && d.isMovable !== false);
     if (pageDetected.length === 0) return;
 
     const preRender = async () => {
@@ -2280,7 +2293,7 @@ export default function Workspace({
           const cleanBytes = await removePdfImages(bytes, [removal]);
           if (cancelled) break;
           const cleanDoc = await loadPdf(cleanBytes);
-          const p = await cleanDoc.getPage(active + 1);
+          const p = await cleanDoc.getPage(targetPageIdx + 1);
           const c = canvas.current;
           if (!c || cancelled) {
             void cleanDoc.loadingTask.destroy().catch(() => {});
@@ -2348,9 +2361,15 @@ export default function Workspace({
           isOriginal: true,
           isModified: false,
           deleted: false,
-          zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, detImg.page)
+          // Keep original PDF images at base layer 0 (above cover patches at -1000, below marks)
+          // so live preview matches exportPdf() 1:1 until the user explicitly brings the image forward.
+          zIndex: 0
         };
-        setImageEdits(prev => [...prev.filter(e => e.id !== detImg.id), newEdit]);
+        setImageEdits(prev => {
+          const next = [...prev.filter(e => e.id !== detImg.id), newEdit];
+          imageEditsRef.current = next;
+          return next;
+        });
         setSelectedImageId(detImg.id);
       });
       return;
@@ -2380,8 +2399,9 @@ export default function Workspace({
         const cached = cleanCache.current.get(state.removals);
         clean = cached?.source === bytes ? cached.result : await removePdfText(bytes, state.removals);
       }
+      const targetPageIdx = current?.index ?? active;
       const existingRemovals = imageEdits
-        .filter(e => e.page === active && e.isOriginal && (e.isModified || e.deleted) && e.originalBounds)
+        .filter(e => e.page === targetPageIdx && e.isOriginal && (e.isModified || e.deleted) && e.originalBounds)
         .map(e => ({
           page: e.page,
           bounds: e.originalBounds!,
@@ -2397,7 +2417,7 @@ export default function Workspace({
       const cleanBytes = await removePdfImages(clean, allRemovals);
 
       const cleanDoc = await loadPdf(cleanBytes);
-      const page = await cleanDoc.getPage(active + 1);
+      const page = await cleanDoc.getPage(targetPageIdx + 1);
 
       const offscreen = document.createElement("canvas");
       offscreen.width = c.width;
@@ -2430,9 +2450,14 @@ export default function Workspace({
           isOriginal: true,
           isModified: false,
           deleted: false,
-          zIndex: getNextZIndex(stateRef.current.marks, imageEditsRef.current, detImg.page)
+          // Keep original PDF images at base layer 0 to match exportPdf() 1:1 until explicitly reordered.
+          zIndex: 0
         };
-        setImageEdits(prev => [...prev.filter(e => e.id !== detImg.id), newEdit]);
+        setImageEdits(prev => {
+          const next = [...prev.filter(e => e.id !== detImg.id), newEdit];
+          imageEditsRef.current = next;
+          return next;
+        });
         setSelectedImageId(detImg.id);
       });
     } catch (err) {
@@ -3732,6 +3757,9 @@ export default function Workspace({
     setTool("select");
     toast.success("Öğe yapıştırıldı.");
   }
+
+  insertImageFromFileRef.current = insertImageFromFile;
+  pasteFromInternalClipboardRef.current = pasteFromInternalClipboard;
 
   function insertQuickStamp(stampKind: "check" | "cross" | "date") {
     if (!current) return;
@@ -5214,11 +5242,11 @@ export default function Workspace({
     for (const m of pMarks) {
       if (m.kind === "text") continue;
       if (m.id.startsWith("cover-") || m.sourceId?.startsWith("cover-")) continue;
-      nonTextBlockers.push({ z: m.zIndex ?? 0, box: roughBox(m), id: m.id });
+      nonTextBlockers.push({ z: effectiveMarkZIndex(m), box: roughBox(m), id: m.id });
     }
     for (const img of pImages) {
       nonTextBlockers.push({
-        z: img.zIndex ?? 0,
+        z: effectiveImageZIndex(img),
         box: { l: img.x - 2, t: img.y - 2, r: img.x + img.w + 2, b: img.y + img.h + 2 },
         id: img.id
       });
@@ -5230,7 +5258,7 @@ export default function Workspace({
       if (m.kind !== "text") continue;
       if (m.ocrSourceCropDataUrl && !m.ocrTextDirty) continue;
       const mb = roughBox(m);
-      const mz = m.zIndex ?? 0;
+      const mz = effectiveMarkZIndex(m);
       // Keep text in SVG only if a non-text layer (whiteout/highlight/shape/image) sits underneath it and overlaps it.
       const hasUnderlyingNonText = nonTextBlockers.some(bl => bl.z <= mz && boxesOverlap(mb, bl.box));
       if (hasUnderlyingNonText) continue;
@@ -5873,7 +5901,7 @@ export default function Workspace({
               height={m.h}
               fill={m.color}
               opacity={m.opacity ?? 0.35}
-              style={isCover ? undefined : { mixBlendMode: "multiply" }}
+              style={isCover || m.kind === "highlight" ? undefined : { mixBlendMode: "multiply" }}
             />
           )
         ) : m.kind === "signature" || m.kind === "stamp" ? (
@@ -6311,10 +6339,20 @@ export default function Workspace({
                 onUpdate={(up) => {
                   const isOpacityOnly = Object.keys(up).length === 1 && "opacity" in up;
                   if (!isOpacityOnly) {
-                    setHistory(h => [...h.slice(-39), { ...stateRef.current, images: imageEditsRef.current }]);
+                    const snap: Snapshot = { ...stateRef.current, images: imageEditsRef.current };
+                    setHistory(h => {
+                      const nextH = [...h.slice(-39), snap];
+                      historyRef.current = nextH;
+                      return nextH;
+                    });
                     setFuture([]);
+                    futureRef.current = [];
                   }
-                  setImageEdits(prev => prev.map(i => i.id === activeSelectedImage.id ? { ...i, ...up, isModified: true } : i));
+                  setImageEdits(prev => {
+                    const next = prev.map(i => i.id === activeSelectedImage.id ? { ...i, ...up, isModified: true } : i);
+                    imageEditsRef.current = next;
+                    return next;
+                  });
                   setDirty(true);
                 }}
                 onBringForward={() => handleReorderLayer(activeSelectedImage.id, "image", "forward")}
@@ -7142,11 +7180,11 @@ export default function Workspace({
                     );
                   })()}
 
-                  {/* Layer 12: Base hitboxes for unmodified original PDF detected images */}
+                  {/* Layer 9: Base hitboxes for unmodified original PDF detected images (below Layer 10 text hits so text on banners stays selectable) */}
                   {!compareOriginal && unmodifiedDetectedImages.length > 0 && (
                     <ImageOverlay
                       mode="detected"
-                      containerZIndex={12}
+                      containerZIndex={9}
                       detectedImages={unmodifiedDetectedImages}
                       editedImages={[]}
                       selectedId={null}
@@ -7171,13 +7209,16 @@ export default function Workspace({
                   {/* Layers 20+: Unified Interleaved SVG Mark Slices + Edited/Inserted Images (1:1 with exportPdf!) */}
                   {!compareOriginal &&
                     renderSlices.map((slice, sliceIdx) => {
-                      const z = 20 + sliceIdx;
+                      const z = Math.min(89, 20 + sliceIdx);
                       if (slice.type === "svg") {
                         return (
                           <svg
                             key={slice.key}
                             className="annotation-layer"
-                            style={{ zIndex: z }}
+                            style={{
+                              zIndex: z,
+                              ...(slice.blendMode ? { mixBlendMode: slice.blendMode } : {})
+                            }}
                             viewBox={`0 0 ${dimensions.width} ${dimensions.height}`}
                           >
                             <g transform={transform}>{slice.marks.map(drawMark)}</g>
@@ -7212,15 +7253,31 @@ export default function Workspace({
                             setContextMenu({ x: e.clientX, y: e.clientY, targetType: "image", targetId: id });
                           }}
                           onUpdate={(id, up) => {
-                            setImageEdits(prev => prev.map(i => i.id === id ? { ...i, ...up, isModified: true } : i));
+                            setImageEdits(prev => {
+                              const next = prev.map(i => i.id === id ? { ...i, ...up, isModified: true } : i);
+                              imageEditsRef.current = next;
+                              return next;
+                            });
                             setDirty(true);
                           }}
                           onCommit={() => {
+                            const snap = imageDragStartRef.current || { ...stateRef.current, images: imageEditsRef.current };
+                            imageDragStartRef.current = null;
                             setDirty(true);
-                            setHistory(h => [...h.slice(-39), { ...state, images: imageEdits }]);
+                            setHistory(h => {
+                              const nextH = [...h.slice(-39), snap];
+                              historyRef.current = nextH;
+                              return nextH;
+                            });
                             setFuture([]);
+                            futureRef.current = [];
                           }}
-                          onDragStateChange={setIsDraggingImage}
+                          onDragStateChange={(dragging) => {
+                            if (dragging) {
+                              imageDragStartRef.current = { ...stateRef.current, images: imageEditsRef.current };
+                            }
+                            setIsDraggingImage(dragging);
+                          }}
                           pageWidth={dimensions.width}
                           pageHeight={dimensions.height}
                           baseWidth={dimensions.baseWidth}
