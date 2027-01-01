@@ -587,7 +587,7 @@ export function FindReplaceBar({
           : null;
         const canUseSurgical = Boolean(
           singleMetrics &&
-          (!singleHasSuffix || doesReplacementFitInWidth(replacement, singleMetrics.fontFamily, singleMetrics.isBold, singleMetrics.fontSize, singleMetrics.width))
+          (!singleHasSuffix || doesReplacementFitInWidth(replacement, singleMetrics.fontFamily, singleMetrics.isBold, singleMetrics.fontSize, singleMetrics.width, singleMetrics.scaleX))
         );
 
         if (canUseSurgical && single && singleMetrics) {
@@ -763,7 +763,11 @@ export function FindReplaceBar({
     } else if (onUpdateMarks) {
       onUpdateMarks([...updatedMarks, ...newMarks]);
     }
-    toast.success(`${count} eşleşme tek adımda değiştirildi.`);
+    if (count > 0) {
+      toast.success(`${count} eşleşme tek adımda değiştirildi.`);
+    } else {
+      toast.info("Değiştirilebilir eşleşme bulunamadı (font kısıtı veya hedef metin uyuşmazlığı).");
+    }
   };
 
   if (!open) return null;

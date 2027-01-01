@@ -246,7 +246,7 @@ export async function convertToPdfA2b(
   pdfBytes: Uint8Array,
   options?: PdfAConversionOptions
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
   const now = new Date();
   const title = options?.title || doc.getTitle() || 'Forma Arşiv Dokümanı';
   const lang = options?.language || 'tr-TR';
@@ -263,11 +263,16 @@ export async function convertToPdfA2b(
   if (doc.catalog.has(PDFName.of('OpenAction'))) {
     doc.catalog.delete(PDFName.of('OpenAction'));
   }
+  if (doc.catalog.has(PDFName.of('AA'))) {
+    doc.catalog.delete(PDFName.of('AA'));
+  }
 
-  // 2. Set Metadata Title, Author, Language, and ViewerPreferences
+  // 2. Set Metadata Title, Author, Producer, Language, and ViewerPreferences
+  const createDate = doc.getCreationDate() || now;
   doc.setTitle(title);
   doc.setAuthor(author);
-  doc.setCreationDate(doc.getCreationDate() || now);
+  doc.setProducer('Forma PDF/A Archival Engine');
+  doc.setCreationDate(createDate);
   doc.setModificationDate(now);
   doc.catalog.set(PDFName.of('Lang'), PDFString.of(lang));
   ensureDisplayDocTitle(doc);
@@ -307,6 +312,10 @@ export async function convertToPdfA2b(
       <dc:creator><rdf:Seq><rdf:li>${escapeXml(author)}</rdf:li></rdf:Seq></dc:creator>
       <dc:language><rdf:Bag><rdf:li>${escapeXml(lang)}</rdf:li></rdf:Bag></dc:language>
     </rdf:Description>
+    <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+      <xmp:CreateDate>${createDate.toISOString()}</xmp:CreateDate>
+      <xmp:ModifyDate>${now.toISOString()}</xmp:ModifyDate>
+    </rdf:Description>
     <rdf:Description rdf:about="" xmlns:pdf="http://ns.adobe.com/pdf/1.3/">
       <pdf:Producer>Forma PDF/A Archival Engine</pdf:Producer>
     </rdf:Description>
@@ -331,7 +340,7 @@ export async function convertToPdfA2b(
 export async function auditAccessibility(
   pdfBytes: Uint8Array
 ): Promise<AccessibilityReport> {
-  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
   const issues: AccessibilityIssue[] = [];
   let score = 100;
 
@@ -485,7 +494,7 @@ export async function autoFixAccessibility(
   pdfBytes: Uint8Array,
   options?: AccessibilityFixOptions
 ): Promise<Uint8Array> {
-  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const doc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true, updateMetadata: false });
 
   // 1. Fix Title
   const curTitle = doc.getTitle();

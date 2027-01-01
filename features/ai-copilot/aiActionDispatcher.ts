@@ -740,16 +740,18 @@ async function executeFindReplaceInPdf(
   } catch {}
 
   let fkFont: any = null;
-  try {
-    const fontkit = await import('@pdf-lib/fontkit');
-    const fs = await import('node:fs');
-    const path = await import('node:path');
-    const fontPath = path.resolve('public/fonts/LiberationSans-Regular.ttf');
-    if (fs.existsSync(fontPath)) {
-      const fontBuf = fs.readFileSync(fontPath);
-      fkFont = (fontkit.default || fontkit).create(fontBuf);
-    }
-  } catch {}
+  if (typeof window === 'undefined') {
+    try {
+      const fontkit = await import('@pdf-lib/fontkit');
+      const fs = await import(/* @vite-ignore */ 'node:fs');
+      const path = await import(/* @vite-ignore */ 'node:path');
+      const fontPath = path.resolve('public/fonts/LiberationSans-Regular.ttf');
+      if (fs.existsSync(fontPath)) {
+        const fontBuf = fs.readFileSync(fontPath);
+        fkFont = (fontkit.default || fontkit).create(fontBuf);
+      }
+    } catch {}
+  }
 
   // Forma embeds full-Unicode TrueType Turkish fonts (LiberationSans, NotoSans, Tinos, Carlito, Roboto, etc.),
   // so all Turkish & European Latin-Extended glyphs (Ç, Ğ, İ, ı, Ö, Ş, Ü, ₺, €, etc.) are natively supported!

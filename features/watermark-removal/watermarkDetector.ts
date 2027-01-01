@@ -491,8 +491,11 @@ export async function detectWatermarks(
       });
       if (isStrongWatermarkKeyword && wordCount <= 4) signalCount++;
 
-      // A single keyword alone without other physical watermark attributes CANNOT condemn text!
-      if (signalCount < 2) {
+      // A single keyword alone (or a plain horizontal dark heading without rotation/repetition/faintness)
+      // CANNOT condemn legitimate document titles!
+      const isHorizontalDarkSinglePageTitle =
+        !repeatsOnMultiplePages && !isTilePattern && !hasDiagonal && !bestColor.isWatermarkColor;
+      if (signalCount < 2 || isHorizontalDarkSinglePageTitle) {
         continue;
       }
 
@@ -764,8 +767,15 @@ export async function detectWatermarks(
           const annotObj = pdfLibDoc.context.lookup(annotRef) as any;
           if (!annotObj) continue;
           const subtype = annotObj.get?.(PDFName.of("Subtype"))?.toString();
-          const contents = annotObj.get?.(PDFName.of("Contents"))?.toString() || "";
-          const name = annotObj.get?.(PDFName.of("NM"))?.toString() || "";
+          const decodePdfStr = (obj: any): string => {
+            if (!obj) return "";
+            if (typeof obj.decodeText === "function") {
+              try { return obj.decodeText(); } catch {}
+            }
+            return obj.toString?.() || "";
+          };
+          const contents = decodePdfStr(annotObj.get?.(PDFName.of("Contents")));
+          const name = decodePdfStr(annotObj.get?.(PDFName.of("NM")));
           const normContents = normalizeTurkish(contents).trim().toLowerCase();
           const normName = normalizeTurkish(name).trim().toLowerCase();
 

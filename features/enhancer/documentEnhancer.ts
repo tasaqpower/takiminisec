@@ -242,57 +242,75 @@ export async function enhancePdfBytes(
     }
 
     const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
-    const pdfDoc = await loadingTask.promise;
-    const numPages = pdfDoc.numPages;
+    try {
+      const pdfDoc = await loadingTask.promise;
+      const numPages = pdfDoc.numPages;
 
-    const outPdf = await PDFDocument.create();
-    const dpi = options.dpi || 150;
-    const scale = Math.max(1.5, Math.min(3.0, dpi / 72));
+      const outPdf = await PDFDocument.create();
+      const srcForCopy = options.pageRange ? await PDFDocument.load(pdfBytes, { ignoreEncryption: true }) : null;
+      const dpi = options.dpi || 150;
+      const baseScale = Math.max(1.5, Math.min(3.0, dpi / 72));
+      const MAX_DIM = 3200;
 
-    for (let p = 1; p <= numPages; p++) {
-      if (options.pageRange && !options.pageRange.includes(p)) continue;
+      for (let p = 1; p <= numPages; p++) {
+        if (options.pageRange && !options.pageRange.includes(p)) {
+          if (srcForCopy) {
+            const [copied] = await outPdf.copyPages(srcForCopy, [p - 1]);
+            outPdf.addPage(copied);
+          }
+          continue;
+        }
 
-      options.onProgress?.(p, numPages, `Sayfa ${p}/${numPages} netleştiriliyor...`);
+        options.onProgress?.(p, numPages, `Sayfa ${p}/${numPages} netleştiriliyor...`);
 
-      const page = await pdfDoc.getPage(p);
-      const viewport = page.getViewport({ scale });
+        const page = await pdfDoc.getPage(p);
+        const origVp = page.getViewport({ scale: 1.0 });
+        const safeScale = Math.min(baseScale, MAX_DIM / Math.max(1, origVp.width, origVp.height));
+        const viewport = page.getViewport({ scale: Math.max(0.5, safeScale) });
 
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
-      if (!ctx) continue;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
+        if (!ctx) continue;
 
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+        await page.render({ canvasContext: ctx, viewport, canvas }).promise;
 
-      // Enhance the rendered canvas pixels
-      const rawData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const enhancedData = enhanceImageData(rawData, options);
-      ctx.putImageData(enhancedData, 0, 0);
+        // Enhance the rendered canvas pixels
+        const rawData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const enhancedData = enhanceImageData(rawData, options);
+        ctx.putImageData(enhancedData, 0, 0);
 
-      // Convert enhanced canvas to JPEG image blob
-      const imgBlob: Blob = await new Promise((resolve) => {
-        canvas.toBlob((b) => resolve(b!), 'image/jpeg', options.mode === 'document' ? 0.94 : 0.96);
-      });
+        // Convert enhanced canvas to JPEG image blob
+        const imgBlob: Blob = await new Promise((resolve, reject) => {
+          canvas.toBlob(
+            (b) => (b ? resolve(b) : reject(new Error('Görsel kodlanamadı.'))),
+            'image/jpeg',
+            options.mode === 'document' ? 0.94 : 0.96
+          );
+        });
+        canvas.width = 0;
+        canvas.height = 0;
 
-      const imgBuffer = await imgBlob.arrayBuffer();
-      const embeddedImage = await outPdf.embedJpg(new Uint8Array(imgBuffer));
+        const imgBuffer = await imgBlob.arrayBuffer();
+        const embeddedImage = await outPdf.embedJpg(new Uint8Array(imgBuffer));
 
-      // A4 / Page dimension preservation
-      const originalViewport = page.getViewport({ scale: 1.0 });
-      const newPage = outPdf.addPage([originalViewport.width, originalViewport.height]);
-      newPage.drawImage(embeddedImage, {
-        x: 0,
-        y: 0,
-        width: originalViewport.width,
-        height: originalViewport.height,
-      });
+        const newPage = outPdf.addPage([origVp.width, origVp.height]);
+        newPage.drawImage(embeddedImage, {
+          x: 0,
+          y: 0,
+          width: origVp.width,
+          height: origVp.height,
+        });
+      }
+
+      return await outPdf.save();
+    } finally {
+      try { await loadingTask.destroy(); } catch {}
     }
-
-    return await outPdf.save();
   } else {
     // Node.js test runner fallback
     const doc = await PDFDocument.load(pdfBytes);

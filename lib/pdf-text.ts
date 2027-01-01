@@ -79,8 +79,20 @@ type ExtendedPdfiumRuntime = PdfiumRuntimeMethods & {
 
 function parseHexColor(hex?: string): { r: number; g: number; b: number } {
   if (!hex) return { r: 0, g: 0, b: 0 };
-  const clean = hex.replace("#", "");
-  const num = parseInt(clean, 16);
+  const trimmed = hex.trim();
+  const rgbMatch = trimmed.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (rgbMatch) {
+    return {
+      r: Math.max(0, Math.min(255, Number(rgbMatch[1]))),
+      g: Math.max(0, Math.min(255, Number(rgbMatch[2]))),
+      b: Math.max(0, Math.min(255, Number(rgbMatch[3]))),
+    };
+  }
+  let clean = trimmed.replace("#", "");
+  if (clean.length === 3) {
+    clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+  }
+  const num = parseInt(clean.slice(0, 6), 16);
   if (isNaN(num)) return { r: 0, g: 0, b: 0 };
   return {
     r: (num >> 16) & 255,
@@ -97,16 +109,18 @@ function resolveStandardFontName(rep: {
   font?: string;
   fontOverridden?: boolean;
 }): string {
-  const isBold = Boolean(
-    rep.bold ||
-    /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(rep.originalFontName || "") ||
-    /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(rep.fontName || "")
-  );
-  const isItalic = Boolean(
-    rep.italic ||
-    /italic|oblique|slanted/i.test(rep.originalFontName || "") ||
-    /italic|oblique|slanted/i.test(rep.fontName || "")
-  );
+  const isBold = rep.bold !== undefined
+    ? Boolean(rep.bold)
+    : Boolean(
+        /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(rep.originalFontName || "") ||
+        /bold|black|heavy|demi|semibold|medium|700|800|900/i.test(rep.fontName || "")
+      );
+  const isItalic = rep.italic !== undefined
+    ? Boolean(rep.italic)
+    : Boolean(
+        /italic|oblique|slanted/i.test(rep.originalFontName || "") ||
+        /italic|oblique|slanted/i.test(rep.fontName || "")
+      );
 
   const name = ((rep.originalFontName || "") + " " + (rep.fontName || "")).toLowerCase();
   const resolvedFam = classifyPdfFontFamily(rep.fontOverridden ? rep.font : (rep.originalFontName || rep.fontName || rep.font));
@@ -751,16 +765,22 @@ export async function applyPdfTextReplacements(
               ? targetGlyphWidth
               : Math.round((targetGlyphWidth / Math.max(1, oldCharCount)) * rep.text.length);
             const safeRightPad = Math.max(2, Math.min(5, Math.floor(safeLeftPad / 3)));
-            const patchWidth = safeLeftPad + Math.max(targetGlyphWidth, expectedTextWidth) + safeRightPad;
+            const patchWidth = Math.max(
+              1,
+              Math.min(
+                pageWidthPx - patchLeft,
+                safeLeftPad + Math.max(targetGlyphWidth, expectedTextWidth) + safeRightPad
+              )
+            );
 
             // 6. Copy patch background from page and inpaint old dark pixels
             const patchData = new Uint8Array(patchWidth * patchHeight * 4);
             for (let py = 0; py < patchHeight; py++) {
-              const cy = patchTop + py;
+              const cy = Math.max(0, Math.min(pageHeightPx - 1, patchTop + py));
               const srcRow = cy * pageWidthPx * 4;
               const dstRow = py * patchWidth * 4;
               for (let px = 0; px < patchWidth; px++) {
-                const cx = patchLeft + px;
+                const cx = Math.max(0, Math.min(pageWidthPx - 1, patchLeft + px));
                 const srcIdx = srcRow + cx * 4;
                 const dstIdx = dstRow + px * 4;
                 patchData[dstIdx] = pageRgbaData[srcIdx];
@@ -2916,16 +2936,14 @@ export async function editablePageText(page: any, optionalPdfBytes?: Uint8Array)
           itemCharBoxes = matched;
         }
       } else {
-        // Fallback: collect non-empty charBoxes geometrically inside this item's quad
+        // Fallback: only accept index-aligned charBoxes preserving spaces/tabs so substring slicing never shifts glyphs
         const boxChars = pdfiumChars.filter(ch => {
-          if (!ch.char || ch.char === " " || ch.char === "\t") return false;
+          if (!ch.char) return false;
           const cx = (ch.left + ch.right) / 2;
           const cy = (ch.bottom + ch.top) / 2;
           return cx >= qMinX - 2 && cx <= qMaxX + 2 && cy >= qMinY - 2 && cy <= qMaxY + 2;
         });
         if (boxChars.length > 0 && boxChars.length === item.str.length) {
-          itemCharBoxes = boxChars;
-        } else if (boxChars.length > 0) {
           itemCharBoxes = boxChars;
         }
       }
@@ -4055,8 +4073,9 @@ export function calculateSubstringGlyphMetricsSync(
 
   const fallbackFontFamily = classifyPdfFontFamily(fallbackFontName);
 
-  // 1. If character-level bounding boxes are attached from PDFium (and index-aligned with itemText):
-  if (item.charBoxes && item.charBoxes.length >= matchStart + matchLength) {
+  // 1. If character-level bounding boxes are attached from PDFium (horizontal & index-aligned with itemText):
+  const isRotatedItem = Math.abs(item.angle || 0) > 1;
+  if (!isRotatedItem && item.charBoxes && item.charBoxes.length === itemText.length && item.charBoxes.length >= matchStart + matchLength) {
     const targetChars = item.charBoxes.slice(matchStart, matchStart + matchLength).filter(c => c.left !== 0 || c.right !== 0);
     if (targetChars.length > 0) {
       const minLeft = Math.min(...targetChars.map(c => c.left));

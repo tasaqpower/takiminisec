@@ -397,7 +397,7 @@ function inferMimeTypeFromName(name: string): string {
 export function download(data:Blob|Uint8Array,name:string,type?:string){const resolvedType=type||inferMimeTypeFromName(name);const blob=data instanceof Blob?data:new Blob([data as BlobPart],{type:resolvedType});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000)}
 export function stem(name:string){return name.replace(/\.[^.]+$/,"")||"belge"}
 export async function imagePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const bytes=await file.arrayBuffer();const image=/\.png$/i.test(file.name)?await out.embedPng(bytes):await out.embedJpg(bytes);const page=out.addPage([595.28,841.89]);const scale=Math.min(515/image.width,762/image.height);const w=image.width*scale,h=image.height*scale;page.drawImage(image,{x:(595.28-w)/2,y:(841.89-h)/2,width:w,height:h})}return out.save()}
-export async function mergePdf(files:File[]){const out=await PDFDocument.create();for(const file of files){const doc=await PDFDocument.load(await file.arrayBuffer());for(const page of await out.copyPages(doc,doc.getPageIndices()))out.addPage(page)}return out.save()}
+export async function mergePdf(files:File[]){const out=await PDFDocument.create();let metaCopied=false;for(const file of files){const doc=await PDFDocument.load(await file.arrayBuffer(),{ignoreEncryption:true});if(!metaCopied){copyDocumentMetadataAndCompliance(doc,out);metaCopied=true;}for(const page of await out.copyPages(doc,doc.getPageIndices()))out.addPage(page)}return out.save()}
 function col(hex: string) {
   return parseColorToRgb(hex, { r: 0, g: 0, b: 0 });
 }
@@ -438,6 +438,15 @@ function copyDocumentMetadataAndCompliance(src: PDFDocument, out: PDFDocument): 
     const srcLang = src.catalog.get(PDFName.of("Lang"));
     if (srcLang instanceof PDFString || srcLang instanceof PDFHexString) {
       out.catalog.set(PDFName.of("Lang"), PDFString.of(srcLang.decodeText()));
+    }
+
+    const srcVP = src.catalog.lookupMaybe(PDFName.of("ViewerPreferences"), PDFDict);
+    if (srcVP) {
+      const vpCopy = out.context.obj({});
+      for (const [k, v] of srcVP.entries()) {
+        if (k instanceof PDFName && v) vpCopy.set(k, v);
+      }
+      out.catalog.set(PDFName.of("ViewerPreferences"), vpCopy);
     }
 
     const srcMarkInfo = src.catalog.lookupMaybe(PDFName.of("MarkInfo"), PDFDict);
@@ -663,9 +672,15 @@ export async function exportPdf(
      const textVal = m.text || "";
 
      // 1. Try reusing the original PDF's embedded font stream directly when not overridden
+     //    and when the user hasn't toggled bold/italic away from the embedded font's style
      if (!m.fontOverridden && origStr) {
+       const origImpliesBold = /bold|black|heavy|demi|semibold|medium|700|800|900|\bbd\b/i.test(origStr);
+       const origImpliesItalic = /italic|oblique|slanted|(?:-|,)it\b/i.test(origStr);
+       const styleMatchesEmbedded =
+         (m.bold === undefined || Boolean(m.bold) === origImpliesBold) &&
+         (m.italic === undefined || Boolean(m.italic) === origImpliesItalic);
        const origKey = normalizePdfFontKey(origStr);
-       const candidate = embeddedOrigFontStreams.get(origKey);
+       const candidate = styleMatchesEmbedded ? embeddedOrigFontStreams.get(origKey) : undefined;
        if (candidate) {
          // Prefer our complete static TTFs when the PDF only embedded a subset of the exact same bundled open-source font
          const isBundledEquiv = candidate.isSubset && /^(?:liberationsans|notosans|tinos|carlito|caladea|cousine|roboto|couriernew)/.test(origKey);
@@ -1180,21 +1195,30 @@ export async function exportPdf(
         }
       }
       if((m.kind==="signature"||m.kind==="stamp")&&m.image){
-        const image=await out.embedPng(m.image);
-        const wPdf = m.w / unit;
-        const hPdf = m.h / unit;
-        if (m.angle) {
-          const [cx, cy] = point(m.x + m.w / 2, m.y + m.h / 2);
-          page.pushOperators(
-            pushGraphicsState(),
-            translate(cx, cy),
-            rotateDegrees(originalRotation - m.angle)
-          );
-          page.drawImage(image, { x: -wPdf / 2, y: -hPdf / 2, width: wPdf, height: hPdf, opacity: m.opacity ?? 1 });
-          page.pushOperators(popGraphicsState());
+        if (m.image.startsWith("data:image/svg")) {
+          console.warn("Skipping non-rasterized SVG stamp/signature on export.");
         } else {
-          const [x,y]=point(m.x,m.y+m.h);
-          page.drawImage(image,{x,y,width:wPdf,height:hPdf,opacity:m.opacity??1,rotate:degrees(originalRotation)});
+          try {
+            const isJpg = /^data:image\/jpe?g/i.test(m.image);
+            const image = isJpg ? await out.embedJpg(m.image) : await out.embedPng(m.image);
+            const wPdf = m.w / unit;
+            const hPdf = m.h / unit;
+            if (m.angle) {
+              const [cx, cy] = point(m.x + m.w / 2, m.y + m.h / 2);
+              page.pushOperators(
+                pushGraphicsState(),
+                translate(cx, cy),
+                rotateDegrees(originalRotation - m.angle)
+              );
+              page.drawImage(image, { x: -wPdf / 2, y: -hPdf / 2, width: wPdf, height: hPdf, opacity: m.opacity ?? 1 });
+              page.pushOperators(popGraphicsState());
+            } else {
+              const [x,y]=point(m.x,m.y+m.h);
+              page.drawImage(image,{x,y,width:wPdf,height:hPdf,opacity:m.opacity??1,rotate:degrees(originalRotation)});
+            }
+          } catch (sigErr) {
+            console.warn("Could not embed stamp/signature image:", sigErr);
+          }
         }
       }
      }
@@ -1214,6 +1238,10 @@ export async function flattenPdfPages(pdfBytes: Uint8Array, scaleFactor = 2.2): 
   const doc = await loadPdf(pdfBytes);
   try {
     const out = await PDFDocument.create();
+    try {
+      const srcMeta = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+      copyDocumentMetadataAndCompliance(srcMeta, out);
+    } catch {}
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
       const baseVp = page.getViewport({ scale: 1 });

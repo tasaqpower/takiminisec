@@ -634,8 +634,15 @@ export async function removeWatermarks(
         if (!annotObj) continue;
 
         const subtype = annotObj.get?.(PDFName.of("Subtype"))?.toString();
-        const contents = annotObj.get?.(PDFName.of("Contents"))?.toString() || "";
-        const name = annotObj.get?.(PDFName.of("NM"))?.toString() || "";
+        const decodePdfStr = (obj: any): string => {
+          if (!obj) return "";
+          if (typeof obj.decodeText === "function") {
+            try { return obj.decodeText(); } catch {}
+          }
+          return obj.toString?.() || "";
+        };
+        const contents = decodePdfStr(annotObj.get?.(PDFName.of("Contents")));
+        const name = decodePdfStr(annotObj.get?.(PDFName.of("NM")));
         const normContents = normalizeTurkish(contents).trim().toLowerCase();
         const normName = normalizeTurkish(name).trim().toLowerCase();
         const searchNorm = options.customText ? normalizeTurkish(options.customText).trim().toLowerCase() : "";
@@ -772,7 +779,11 @@ export async function removeWatermarks(
           // Vector text was already surgically removed by PDFium WASM! Do NOT draw opaque cover!
           continue;
         }
-        for (const pIdx of targetPages) {
+        const scopedPages =
+          typeof (box as any).page === "number" && Number.isFinite((box as any).page)
+            ? [(box as any).page]
+            : Array.from(targetPages);
+        for (const pIdx of scopedPages) {
           if (pIdx >= 0 && pIdx < pages.length) {
             const page = pages[pIdx];
             page.drawRectangle({
@@ -790,7 +801,7 @@ export async function removeWatermarks(
       }
     }
 
-    // 6c. Freehand Magic Brush mask
+    // 6c. Freehand Magic Brush mask (scoped to the drawn page unless explicitly targeted)
     if (options.brushMaskDataUrl) {
       try {
         const base64Data = options.brushMaskDataUrl.replace(/^data:image\/\w+;base64,/, "");
@@ -800,7 +811,11 @@ export async function removeWatermarks(
           maskBytes[i] = binaryStr.charCodeAt(i);
         }
         const embeddedMask = await pdfLibDoc.embedPng(maskBytes);
-        for (const pIdx of targetPages) {
+        const brushTargetPage =
+          typeof (options as any).brushMaskPage === "number"
+            ? [(options as any).brushMaskPage]
+            : [options.currentPage !== undefined ? options.currentPage : (Array.from(targetPages)[0] ?? 0)];
+        for (const pIdx of brushTargetPage) {
           if (pIdx >= 0 && pIdx < pages.length) {
             const page = pages[pIdx];
             const { width: pW, height: pH } = page.getSize();

@@ -136,6 +136,7 @@ export function ImageOverlay({
           });
         }
       } else if (state.type === "resize" && state.corner) {
+        const imgDelta = transformDeltaForRotation(dx, dy, state.initialAngle || 0);
         const resized = computeResizedBounds({
           kind: "image",
           corner: state.corner,
@@ -145,8 +146,8 @@ export function ImageOverlay({
             w: state.initialW,
             h: state.initialH
           },
-          dx,
-          dy,
+          dx: imgDelta.dx,
+          dy: imgDelta.dy,
           pageWidth: effectiveBaseW,
           pageHeight: effectiveBaseH,
           minSize: 12

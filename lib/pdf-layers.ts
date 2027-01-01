@@ -166,10 +166,22 @@ export function groupRenderSlices(sortedLayers: UnifiedLayerItem[]): RenderSlice
     if (item.itemType === "mark") {
       if (item.mark.hidden) continue;
       const isMul = isMultiplyHighlightMark(item.mark);
-      if (currentMarks.length > 0 && isMul !== currentIsMultiply) {
+      if (isMul) {
+        // Keep each multiply highlight in its own slice so overlapping highlights blend
+        // independently against everything below them, matching PDF BlendMode.Multiply 1:1.
+        flushMarks();
+        slices.push({
+          type: "svg",
+          key: `svg-mul-${slices.length}-${item.mark.id}`,
+          marks: [item.mark],
+          blendMode: "multiply"
+        });
+        continue;
+      }
+      if (currentMarks.length > 0 && currentIsMultiply) {
         flushMarks();
       }
-      currentIsMultiply = isMul;
+      currentIsMultiply = false;
       currentMarks.push(item.mark);
     } else {
       if (item.image.deleted || item.image.hidden) continue;

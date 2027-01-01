@@ -26,11 +26,24 @@ export async function exportScannedPdf(
     }
 
     const dataUrl = page.processedDataUrl || page.originalDataUrl;
-    const base64Data = dataUrl.split(',')[1];
-    const imgBytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
-
     const isPng = dataUrl.startsWith('data:image/png');
-    const embeddedImg = isPng ? await pdfDoc.embedPng(imgBytes) : await pdfDoc.embedJpg(imgBytes);
+    const isJpg = /^data:image\/jpe?g/i.test(dataUrl);
+    let finalDataUrl = dataUrl;
+    let embedAsPng = isPng;
+    if (!isPng && !isJpg && typeof document !== 'undefined') {
+      const imgEl = new Image();
+      imgEl.src = dataUrl;
+      await imgEl.decode();
+      const cv = document.createElement('canvas');
+      cv.width = imgEl.naturalWidth || 800;
+      cv.height = imgEl.naturalHeight || 600;
+      cv.getContext('2d')?.drawImage(imgEl, 0, 0);
+      finalDataUrl = cv.toDataURL('image/png');
+      embedAsPng = true;
+    }
+    const base64Data = finalDataUrl.split(',')[1];
+    const imgBytes = Uint8Array.from(atob(base64Data), (c) => c.charCodeAt(0));
+    const embeddedImg = embedAsPng ? await pdfDoc.embedPng(imgBytes) : await pdfDoc.embedJpg(imgBytes);
 
     const imgW = embeddedImg.width;
     const imgH = embeddedImg.height;

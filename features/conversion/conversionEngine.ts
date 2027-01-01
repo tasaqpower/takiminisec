@@ -13,7 +13,8 @@ import type {
  * Escapes special XML characters for safe OpenXML injection
  */
 function escapeXml(str: string): string {
-  return str
+  return String(str || '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -551,7 +552,9 @@ export async function pdfToExcel(
         if (numericVal !== null) {
           sheetRowsXml += `<c r="${cellRef}"><v>${numericVal}</v></c>`;
         } else {
-          const escaped = escapeXml(rawVal);
+          // Neutralize Excel formula injection prefixes on non-numeric strings
+          const safeText = /^[=+\-@\t\r]/.test(rawVal) ? `'${rawVal}` : rawVal;
+          const escaped = escapeXml(safeText);
           sheetRowsXml += `<c r="${cellRef}" t="inlineStr"><is><t xml:space="preserve">${escaped}</t></is></c>`;
         }
       }

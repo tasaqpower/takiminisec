@@ -12,12 +12,15 @@ export interface UseAutosaveProps {
   marks?: any[];
   removals?: any[];
   wordContent?: string;
+  wordRevision?: number;
   pageRotations?: Record<number, number>;
   currentPage?: number;
   formFields?: any[];
   pageImages?: any[];
   pageOrder?: number[];
   annotations?: any[];
+  pdfLinks?: any[];
+  pendingRedactions?: any[];
   zoom?: number;
   isDirty?: boolean;
   intent?: string;
@@ -110,12 +113,15 @@ export function useAutosave({
   marks = [],
   removals = [],
   wordContent,
+  wordRevision = 0,
   pageRotations = {},
   currentPage = 1,
   formFields = [],
   pageImages = [],
   pageOrder = [],
   annotations = [],
+  pdfLinks = [],
+  pendingRedactions = [],
   zoom = 1,
   isDirty = false,
   intent = "edit",
@@ -155,6 +161,7 @@ export function useAutosave({
       intent,
       isDirty ? "1" : "0",
       wordContent ? fastStringHash(wordContent) : "",
+      String(wordRevision),
       sortedRotations,
       (pageOrder || []).join(","),
       stableLightweightSerialize(marks),
@@ -162,6 +169,8 @@ export function useAutosave({
       stableLightweightSerialize(formFields),
       stableLightweightSerialize(genuineImages),
       stableLightweightSerialize(annotations),
+      stableLightweightSerialize(pdfLinks),
+      stableLightweightSerialize(pendingRedactions),
     ].join("|");
   }, [
     sourceKey,
@@ -169,6 +178,7 @@ export function useAutosave({
     intent,
     isDirty,
     wordContent,
+    wordRevision,
     pageRotations,
     pageOrder,
     marks,
@@ -176,6 +186,8 @@ export function useAutosave({
     formFields,
     pageImages,
     annotations,
+    pdfLinks,
+    pendingRedactions,
   ]);
 
   const latestPropsRef = useRef({
@@ -191,6 +203,8 @@ export function useAutosave({
     pageImages,
     pageOrder,
     annotations,
+    pdfLinks,
+    pendingRedactions,
     zoom,
     isDirty,
     intent,
@@ -213,6 +227,8 @@ export function useAutosave({
     pageImages,
     pageOrder,
     annotations,
+    pdfLinks,
+    pendingRedactions,
     zoom,
     isDirty,
     intent,
@@ -262,6 +278,10 @@ export function useAutosave({
     try {
       const fileHash = await computeFileHash(cachedBuffer.current);
       const draftId = fileHash ? `draft_${fileHash}` : `draft_${fileName}`;
+      const prevDraftId = currentDraftIdRef.current;
+      if (prevDraftId && prevDraftId !== "current_draft" && prevDraftId !== draftId) {
+        void deleteDraft(prevDraftId).catch(() => {});
+      }
       currentDraftIdRef.current = draftId;
 
       const draft: FormaDraft = {
@@ -279,9 +299,10 @@ export function useAutosave({
         currentPage: latest.currentPage,
         formFields: latest.formFields,
         pageImages: genuineImageEdits,
-        imageEdits: genuineImageEdits,
         pageOrder: latest.pageOrder,
         annotations: latest.annotations,
+        pdfLinks: latest.pdfLinks,
+        pendingRedactions: latest.pendingRedactions,
         zoom: latest.zoom,
         isDirty: latest.isDirty,
       };

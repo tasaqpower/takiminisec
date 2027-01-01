@@ -30,6 +30,8 @@ import { toast } from "sonner";
 
 export interface FormaAiCopilotProps {
   pdfBytes?: Uint8Array | null;
+  getLivePdfBytes?: () => Promise<Uint8Array | null>;
+  onOpenChange?: (open: boolean) => void;
   fileName?: string;
   currentPage?: number;
   selectedImage?: SelectedImageContext | null;
@@ -81,6 +83,8 @@ function renderInlineMarkdown(text: string): React.ReactNode {
 
 export function FormaAiCopilot({
   pdfBytes,
+  getLivePdfBytes,
+  onOpenChange,
   fileName,
   currentPage = 0,
   selectedImage,
@@ -107,6 +111,10 @@ export function FormaAiCopilot({
   const [historyStack, setHistoryStack] = useState<{ bytes: Uint8Array; name: string }[]>([]);
   const [lastExecutedAction, setLastExecutedAction] = useState<any>(null);
   const [selectedWatermarkCandidateIds, setSelectedWatermarkCandidateIds] = useState<Record<string, string[]>>({});
+
+  useEffect(() => {
+    onOpenChange?.(isOpen);
+  }, [isOpen, onOpenChange]);
 
   useEffect(() => {
     setMounted(true);
@@ -280,7 +288,7 @@ export function FormaAiCopilot({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
       toast.success(`${downloadFileName} başarıyla indirildi.`);
     } catch {
       toast.error("Dosya indirilirken bir hata oluştu.");
@@ -456,10 +464,17 @@ export function FormaAiCopilot({
     setProgressText("İşlem gerçekleştiriliyor...");
     setPendingPlan(null);
 
-    // Save rollback snapshot
-    if (activeBytes) {
-      setHistoryStack((prev) => [...prev.slice(-9), { bytes: activeBytes, name: activeName }]);
+    const isMarkOnlyAction = intentToRun?.action === "find_replace";
+    const previousBytes = activeBytes;
+    const previousName = activeName;
+    let workingBytes = activeBytes;
+    if (!isMarkOnlyAction && getLivePdfBytes) {
+      try {
+        const baked = await getLivePdfBytes();
+        if (baked) workingBytes = baked;
+      } catch {}
     }
+
     setLastExecutedAction(intentToRun);
 
     const assistantMsgId = crypto.randomUUID();
@@ -468,7 +483,7 @@ export function FormaAiCopilot({
       const result = await dispatchAiAction(
         intentToRun,
         {
-          pdfBytes: activeBytes,
+          pdfBytes: workingBytes,
           fileName: activeName,
           currentPage,
           selectedImage: selectedImage || null,
@@ -490,19 +505,19 @@ export function FormaAiCopilot({
         stopSpeaking();
       }
 
+      let appliedOk = Boolean(result.success);
       if (result.newMarks && result.newRemovals && onApplyMarksAndRemovals) {
         onApplyMarksAndRemovals(result.newMarks, result.newRemovals);
-        // Do NOT set activeBytes to newPdfBytes: changes are managed as workspace marks/removals
-        // over the clean base PDF bytes so exportPdf applies them exactly once.
       } else if (result.newPdfBytes) {
+        if (onApplyPdfBytes) {
+          await onApplyPdfBytes(result.newPdfBytes, result.newFileName);
+        }
+        if (previousBytes) {
+          setHistoryStack((prev) => [...prev.slice(-9), { bytes: previousBytes, name: previousName }]);
+        }
         setActiveBytes(result.newPdfBytes);
         if (result.newFileName) {
           setActiveName(result.newFileName);
-        }
-        if (onApplyPdfBytes) {
-          try {
-            await onApplyPdfBytes(result.newPdfBytes, result.newFileName);
-          } catch {}
         }
       }
 
@@ -514,7 +529,7 @@ export function FormaAiCopilot({
           text: result.message,
           timestamp: new Date().toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" }),
           actionResult: result,
-          canRollback: true,
+          canRollback: Boolean(appliedOk && (result.newPdfBytes || (result.newMarks?.length || result.newRemovals?.length))),
         }
       ]);
 
@@ -650,20 +665,39 @@ export function FormaAiCopilot({
         );
       } else if (/\.txt$/i.test(file.name)) {
         const textContent = new TextDecoder().decode(buf);
-        const { PDFDocument, StandardFonts } = await import("pdf-lib");
+        const { PDFDocument } = await import("pdf-lib");
+        const { embedUnicodeFont, safePdfDrawText } = await import("../../lib/pdf-unicode-font.ts");
         const doc = await PDFDocument.create();
-        const font = await doc.embedFont(StandardFonts.Helvetica);
-        const lines = textContent.split(/\r?\n/);
+        const { font, isUnicode } = await embedUnicodeFont(doc, "regular", false);
+        const fontSize = 10;
+        const maxWidth = 515;
         let page = doc.addPage([595, 842]);
         let y = 800;
-        for (const line of lines) {
+        const emitLine = (txt: string) => {
           if (y < 40) {
             page = doc.addPage([595, 842]);
             y = 800;
           }
-          const cleanLine = line.slice(0, 90).replace(/[^\x20-\x7E]/g, " ");
-          page.drawText(cleanLine, { x: 40, y, size: 10, font });
+          page.drawText(txt, { x: 40, y, size: fontSize, font });
           y -= 14;
+        };
+        for (const rawLine of textContent.split(/\r?\n/)) {
+          const safe = safePdfDrawText(rawLine, isUnicode);
+          if (!safe.trim()) {
+            emitLine(" ");
+            continue;
+          }
+          let cur = "";
+          for (const word of safe.split(/\s+/)) {
+            const cand = cur ? `${cur} ${word}` : word;
+            if (cur && font.widthOfTextAtSize(cand, fontSize) > maxWidth) {
+              emitLine(cur);
+              cur = word;
+            } else {
+              cur = cand;
+            }
+          }
+          if (cur) emitLine(cur);
         }
         convertedPdfBytes = await doc.save();
       } else {
@@ -673,25 +707,20 @@ export function FormaAiCopilot({
         return;
       }
 
-      if (activeBytes) {
-        setHistoryStack((prev) => [...prev.slice(-9), { bytes: activeBytes, name: activeName }]);
-      }
-
       const targetFileName = `${baseName}.pdf`;
-      setActiveBytes(convertedPdfBytes);
-      setActiveName(targetFileName);
-
       const pdfFile = new File([convertedPdfBytes as unknown as BlobPart], targetFileName, { type: "application/pdf" });
 
       if (onOpenDocument) {
-        try {
-          await onOpenDocument([pdfFile]);
-        } catch {}
+        await onOpenDocument([pdfFile]);
       } else if (onApplyPdfBytes) {
-        try {
-          await onApplyPdfBytes(convertedPdfBytes, targetFileName);
-        } catch {}
+        await onApplyPdfBytes(convertedPdfBytes, targetFileName);
       }
+
+      if (activeBytes) {
+        setHistoryStack((prev) => [...prev.slice(-9), { bytes: activeBytes, name: activeName }]);
+      }
+      setActiveBytes(convertedPdfBytes);
+      setActiveName(targetFileName);
 
       setMessages((prev) => [
         ...prev,
@@ -848,14 +877,13 @@ export function FormaAiCopilot({
       {!isOpen && (
         <button
           onClick={() => setIsOpen(true)}
-          className={`forma-ai-trigger fixed bottom-6 right-6 z-[9999] flex items-center gap-2.5 px-4 py-3 rounded-full bg-gradient-to-r from-violet-600 via-purple-600 to-indigo-600 text-white font-medium shadow-xl hover:shadow-2xl hover:scale-105 active:scale-95 transition-all duration-300 group border border-white/20 backdrop-blur-sm ${className}`}
+          className={`forma-ai-trigger fixed bottom-6 right-6 z-40 flex items-center gap-2.5 px-4 py-3 rounded-full bg-gradient-to-r from-violet-600 via-purple-600 to-indigo-600 text-white font-medium shadow-xl hover:shadow-2xl hover:scale-105 active:scale-95 transition-all duration-300 group border border-white/20 backdrop-blur-sm ${className}`}
           style={{
             position: "fixed",
             bottom: "24px",
             right: "24px",
             top: "auto",
             left: "auto",
-            zIndex: 99999,
           }}
           aria-label="Forma AI Asistanını Aç"
         >
@@ -885,14 +913,13 @@ export function FormaAiCopilot({
             const droppedFile = e.dataTransfer.files?.[0];
             if (droppedFile) void processAndLoadFile(droppedFile);
           }}
-          className="forma-ai-modal fixed bottom-6 right-6 z-[9999] w-[420px] max-w-[calc(100vw-32px)] h-[560px] max-h-[calc(100vh-48px)] rounded-2xl shadow-2xl flex flex-col overflow-hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100"
+          className="forma-ai-modal fixed bottom-6 right-6 z-45 w-[420px] max-w-[calc(100vw-32px)] h-[560px] max-h-[calc(100vh-48px)] rounded-2xl shadow-2xl flex flex-col overflow-hidden bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-100"
           style={{
             position: "fixed",
             bottom: "24px",
             right: "24px",
             top: "auto",
             left: "auto",
-            zIndex: 99999,
             width: "420px",
             maxWidth: "calc(100vw - 32px)",
             height: "560px",

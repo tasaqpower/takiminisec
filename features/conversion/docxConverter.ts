@@ -149,11 +149,11 @@ if (typeof (Promise as any).withResolvers === "undefined") {
  * Loads pdfjs-dist safely in both Browser and Node.js
  */
 async function getPdfjs() {
-  const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
+  const isNode = typeof window === "undefined";
   if (isNode) {
     const pdfjsLib = await import("pdfjs-dist/legacy/build/pdf.mjs");
-    const { pathToFileURL } = await import("node:url");
-    const path = await import("node:path");
+    const { pathToFileURL } = await import(/* @vite-ignore */ "node:url");
+    const path = await import(/* @vite-ignore */ "node:path");
     pdfjsLib.GlobalWorkerOptions.workerSrc = pathToFileURL(
       path.resolve("node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs")
     ).href;
@@ -263,7 +263,7 @@ export async function pdfToDocx(
     throw new Error("Geçersiz PDF dosyası: Dosya %PDF- başlığı içermiyor.");
   }
 
-  const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
+  const isNode = typeof window === "undefined";
   const pdfjs = await getPdfjs();
   const loadingTask = pdfjs.getDocument({
     data: pdfBytes.slice(0),
@@ -531,7 +531,7 @@ export async function docxToPdf(
     );
   }
 
-  const isNode = typeof window === "undefined" || (typeof process !== "undefined" && Boolean(process?.versions?.node));
+  const isNode = typeof window === "undefined";
 
   // Extract HTML from docx using mammoth
   let mammothHtml = "";

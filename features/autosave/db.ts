@@ -16,6 +16,8 @@ export interface FormaDraft {
   imageEdits?: any[];
   pageOrder?: number[];
   annotations?: any[];
+  pdfLinks?: any[];
+  pendingRedactions?: any[];
   zoom?: number;
   isDirty?: boolean;
 }

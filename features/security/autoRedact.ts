@@ -166,8 +166,39 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
     }
   }
 
-  const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+  const loadingTask = pdfjsLib.getDocument({
+    data: pdfBytes.slice(0),
+    ...(isNode
+      ? {}
+      : {
+          cMapUrl: '/cmaps/',
+          cMapPacked: true,
+          standardFontDataUrl: '/standard_fonts/',
+          wasmUrl: '/wasm/',
+        }),
+  });
   const detected: DetectedEntity[] = [];
+
+  const getAutoRedactViewportBox = (item: any, viewport: any) => {
+    const [a, b, c, d, tx, ty] = item.transform;
+    const hScale = Math.hypot(a, b) || 1;
+    const vScale = Math.hypot(c, d) || 1;
+    const itemW = Math.abs(item.width || item.str.length * hScale * 0.6);
+    const itemH = Math.abs(item.height || vScale);
+    const ux = a / hScale;
+    const uy = b / hScale;
+    const vxDir = c / vScale;
+    const vyDir = d / vScale;
+    const p0 = viewport.convertToViewportPoint(tx, ty);
+    const p1 = viewport.convertToViewportPoint(tx + ux * itemW, ty + uy * itemW);
+    const p2 = viewport.convertToViewportPoint(tx + vxDir * itemH, ty + vyDir * itemH);
+    const p3 = viewport.convertToViewportPoint(tx + ux * itemW + vxDir * itemH, ty + uy * itemW + vyDir * itemH);
+    const x1 = Math.min(p0[0], p1[0], p2[0], p3[0]);
+    const x2 = Math.max(p0[0], p1[0], p2[0], p3[0]);
+    const y1 = Math.min(p0[1], p1[1], p2[1], p3[1]);
+    const y2 = Math.max(p0[1], p1[1], p2[1], p3[1]);
+    return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) };
+  };
 
   try {
     const doc = await loadingTask.promise;
@@ -183,11 +214,17 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
         if (!item.str || !item.transform) continue;
 
         const str = item.str;
-        const [scaleX, , , scaleY, tx, ty] = item.transform;
-        const [vx, vy] = viewport.convertToViewportPoint(tx, ty);
-        const itemW = Math.abs(item.width || item.str.length * Math.abs(scaleX) * 0.6);
-        const itemH = Math.abs(item.height || Math.abs(scaleY));
-        const itemY = vy - itemH;
+        const vBox = getAutoRedactViewportBox(item, viewport);
+        const isVertical = vBox.h > vBox.w * 1.4 && str.length > 2;
+        const calcRect = (idx: number, len: number) =>
+          isVertical
+            ? {
+                x: Math.max(0, vBox.x - 1),
+                y: Math.max(0, vBox.y - 1),
+                width: Math.max(6, vBox.w + 2),
+                height: Math.max(6, vBox.h + 2),
+              }
+            : computeSubstringRect(str, idx, len, vBox.x, vBox.y, vBox.w, vBox.h);
 
         for (const match of str.matchAll(/\b[1-9][0-9]{10}\b/g)) {
           const m = match[0];
@@ -200,7 +237,7 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
               value: m,
               maskedValue: maskEntityValue('tckn', m),
               page: p - 1,
-              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              rect: calcRect(idx, m.length),
               selected: true
             });
           }
@@ -217,7 +254,7 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
               value: m,
               maskedValue: maskEntityValue('iban', m),
               page: p - 1,
-              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              rect: calcRect(idx, m.length),
               selected: true
             });
           }
@@ -234,13 +271,13 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
               value: m,
               maskedValue: maskEntityValue('creditCard', m),
               page: p - 1,
-              rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+              rect: calcRect(idx, m.length),
               selected: true
             });
           }
         }
 
-        for (const match of str.matchAll(/\b(?:(?:\+?90\s?)|0)?5[0-9]{2}[\s.-]?[0-9]{3}[\s.-]?[0-9]{2}[\s.-]?[0-9]{2}\b/g)) {
+        for (const match of str.matchAll(/(?<![A-Za-z0-9])(?:(?:\+?90[\s.-]?)|0)?\(?\s?5[0-9]{2}\s?\)?[\s.-]?[0-9]{3}[\s.-]?[0-9]{2}[\s.-]?[0-9]{2}\b/g)) {
           const m = match[0];
           const idx = match.index ?? 0;
           detected.push({
@@ -250,7 +287,7 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
             value: m,
             maskedValue: maskEntityValue('phone', m),
             page: p - 1,
-            rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+            rect: calcRect(idx, m.length),
             selected: true
           });
         }
@@ -265,7 +302,7 @@ export async function scanPdfForSensitiveEntities(pdfBytes: Uint8Array): Promise
             value: m,
             maskedValue: maskEntityValue('email', m),
             page: p - 1,
-            rect: computeSubstringRect(str, idx, m.length, vx, itemY, itemW, itemH),
+            rect: calcRect(idx, m.length),
             selected: true
           });
         }

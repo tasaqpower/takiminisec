@@ -168,7 +168,7 @@ export async function parseXlsxSheets(xlsxBytes: Uint8Array): Promise<ParsedShee
   const relsFile = zip.file('xl/_rels/workbook.xml.rels');
   if (relsFile) {
     const relsXml = await relsFile.async('text');
-    const relMatches = relsXml.match(/<Relationship\b[^>]*\/>/g) || [];
+    const relMatches = relsXml.match(/<Relationship\b[^>]*>/g) || [];
     for (const rel of relMatches) {
       const idMatch = rel.match(/Id="([^"]+)"/);
       const targetMatch = rel.match(/Target="([^"]+)"/);
@@ -182,7 +182,7 @@ export async function parseXlsxSheets(xlsxBytes: Uint8Array): Promise<ParsedShee
     }
   }
 
-  const sheetMatches = workbookXml.match(/<sheet\b[^>]*\/>/g) || [];
+  const sheetMatches = workbookXml.match(/<sheet\b[^>]*>/g) || [];
   const sheets: ParsedSheet[] = [];
 
   for (let s = 0; s < sheetMatches.length; s++) {
@@ -213,14 +213,19 @@ export async function parseXlsxSheets(xlsxBytes: Uint8Array): Promise<ParsedShee
         const cellType = typeMatch ? typeMatch[1] : '';
 
         const vMatch = cellXml.match(/<v>([\s\S]*?)<\/v>/);
-        const inlineMatch = cellXml.match(/<is><t\b[^>]*>([\s\S]*?)<\/t><\/is>/);
+        const inlineBlockMatch = cellXml.match(/<is\b[^>]*>([\s\S]*?)<\/is>/);
+        const inlineText = inlineBlockMatch
+          ? Array.from(inlineBlockMatch[1].matchAll(/<t\b[^>]*>([\s\S]*?)<\/t>/g))
+              .map((m) => unescapeXml(m[1]))
+              .join('')
+          : '';
 
         let value = '';
         if (cellType === 's' && vMatch) {
           const idx = parseInt(vMatch[1], 10);
           value = sharedStrings[idx] ?? '';
-        } else if (cellType === 'inlineStr' && inlineMatch) {
-          value = unescapeXml(inlineMatch[1]);
+        } else if (cellType === 'inlineStr' && inlineBlockMatch) {
+          value = inlineText;
         } else if (cellType === 'b' && vMatch) {
           value = vMatch[1] === '1' ? 'DOĞRU' : 'YANLIŞ';
         } else if (vMatch) {

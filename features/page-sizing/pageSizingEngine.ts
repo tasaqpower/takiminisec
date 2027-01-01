@@ -241,20 +241,26 @@ export async function resizePdfPages(
     const origW = cropBox.width > 0 ? cropBox.width : mediaBox.width;
     const origH = cropBox.height > 0 ? cropBox.height : mediaBox.height;
 
+    // Preserve `/Rotate` while matching raw MediaBox to requested visual `[targetW, targetH]`:
+    const rawTargetW = isQuarterTurn ? targetH : targetW;
+    const rawTargetH = isQuarterTurn ? targetW : targetH;
+    const availW = Math.max(10, rawTargetW - margin * 2);
+    const availH = Math.max(10, rawTargetH - margin * 2);
+
+    // Guard against blank pages without /Contents (pdf-lib's embedPage throws on empty pages)
+    const hasContents = Boolean(srcPage.node.Contents());
+    if (!hasContents) {
+      const blankOut = outDoc.addPage([rawTargetW, rawTargetH]);
+      if (srcRot !== 0) blankOut.setRotation(degrees(srcRot));
+      continue;
+    }
+
     const embeddedPage = await outDoc.embedPage(srcPage, {
       left: boxX,
       bottom: boxY,
       right: boxX + origW,
       top: boxY + origH,
     });
-
-    // Preserve `/Rotate` while matching raw MediaBox to requested visual `[targetW, targetH]`:
-    // For 90°/270° rotated pages, swap raw box dimensions so viewer displays exact `[targetW, targetH]`
-    // AND the embedded content stream renders upright without distortion.
-    const rawTargetW = isQuarterTurn ? targetH : targetW;
-    const rawTargetH = isQuarterTurn ? targetW : targetH;
-    const availW = Math.max(10, rawTargetW - margin * 2);
-    const availH = Math.max(10, rawTargetH - margin * 2);
 
     const outPage = outDoc.addPage([rawTargetW, rawTargetH]);
     if (srcRot !== 0) {

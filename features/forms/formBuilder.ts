@@ -280,6 +280,7 @@ export async function embedFormFieldsInPdf(
           height: field.h,
           borderWidth: 1,
           borderColor: rgb(0.38, 0.4, 0.88),
+          font: customFont,
         });
         btn.updateAppearances(customFont);
         existingByName.set(uniqueName, btn);

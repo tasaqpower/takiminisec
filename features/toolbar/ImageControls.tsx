@@ -66,18 +66,55 @@ export function ImageControls({
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (image.locked) return;
 
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === "string") {
-        const isJpg = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name);
+      if (typeof reader.result !== "string") return;
+      const rawDataUrl = reader.result;
+      const isJpg = file.type === "image/jpeg" || /\.jpe?g$/i.test(file.name);
+      const isPng = file.type === "image/png" || /\.png$/i.test(file.name);
+      const imgEl = new Image();
+      imgEl.onload = () => {
+        const natW = Math.max(1, imgEl.naturalWidth || image.pixelWidth || 200);
+        const natH = Math.max(1, imgEl.naturalHeight || image.pixelHeight || 150);
+        if (!isJpg && !isPng) {
+          const c = document.createElement("canvas");
+          c.width = natW;
+          c.height = natH;
+          const ctx = c.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(imgEl, 0, 0);
+            const pngUrl = c.toDataURL("image/png");
+            onUpdate({
+              dataUrl: pngUrl,
+              previewUrl: pngUrl,
+              format: "png",
+              name: file.name,
+              pixelWidth: natW,
+              pixelHeight: natH,
+            });
+            return;
+          }
+        }
         onUpdate({
-          dataUrl: reader.result,
-          previewUrl: reader.result,
+          dataUrl: rawDataUrl,
+          previewUrl: rawDataUrl,
           format: isJpg ? "jpeg" : "png",
-          name: file.name
+          name: file.name,
+          pixelWidth: natW,
+          pixelHeight: natH,
         });
-      }
+      };
+      imgEl.onerror = () => {
+        onUpdate({
+          dataUrl: rawDataUrl,
+          previewUrl: rawDataUrl,
+          format: isJpg ? "jpeg" : "png",
+          name: file.name,
+        });
+      };
+      imgEl.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
     e.target.value = "";
@@ -100,7 +137,7 @@ export function ImageControls({
           type="button"
           aria-label="Görseli öne getir"
           title="Öne getir (Katman yukarı)"
-          disabled={disabled}
+          disabled={disabled || Boolean(image.locked)}
           onClick={onBringForward}
           className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
         >
@@ -113,7 +150,7 @@ export function ImageControls({
           type="button"
           aria-label="Görseli arkaya gönder"
           title="Arkaya gönder (Katman aşağı)"
-          disabled={disabled}
+          disabled={disabled || Boolean(image.locked)}
           onClick={onSendBackward}
           className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
         >
@@ -128,7 +165,7 @@ export function ImageControls({
           type="button"
           aria-label="Görseli kırp"
           title="Görseli kırp (Crop)"
-          disabled={disabled}
+          disabled={disabled || Boolean(image.locked)}
           onClick={onCrop}
           className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
         >
@@ -156,7 +193,7 @@ export function ImageControls({
         type="button"
         aria-label="90 derece döndür"
         title="90° Döndür"
-        disabled={disabled}
+        disabled={disabled || Boolean(image.locked)}
         onClick={handleRotate}
         className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
       >
@@ -168,7 +205,7 @@ export function ImageControls({
         aria-label="Yatay çevir"
         aria-pressed={Boolean(image.flipH)}
         title="Yatay çevir (Ayna)"
-        disabled={disabled}
+        disabled={disabled || Boolean(image.locked)}
         onClick={() => onUpdate({ flipH: !image.flipH })}
         className={`h-7 w-7 flex items-center justify-center rounded transition-colors ${
           image.flipH
@@ -183,7 +220,7 @@ export function ImageControls({
         aria-label="Dikey çevir"
         aria-pressed={Boolean(image.flipV)}
         title="Dikey çevir"
-        disabled={disabled}
+        disabled={disabled || Boolean(image.locked)}
         onClick={() => onUpdate({ flipV: !image.flipV })}
         className={`h-7 w-7 flex items-center justify-center rounded transition-colors ${
           image.flipV
@@ -204,7 +241,7 @@ export function ImageControls({
           max={1}
           step={0.05}
           value={image.opacity ?? 1}
-          disabled={disabled}
+          disabled={disabled || Boolean(image.locked)}
           onChange={handleOpacityChange}
           className="w-14 h-1.5 bg-slate-200 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-indigo-600"
         />
@@ -246,7 +283,7 @@ export function ImageControls({
         type="button"
         aria-label="Görseli değiştir"
         title="Farklı bir görsel seç"
-        disabled={disabled}
+        disabled={disabled || Boolean(image.locked)}
         onClick={() => fileInputRef.current?.click()}
         className="h-7 px-1.5 flex items-center gap-1 text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-800 hover:text-indigo-600 dark:hover:text-indigo-300 rounded transition-colors"
       >
@@ -278,7 +315,7 @@ export function ImageControls({
         type="button"
         aria-label="Görseli sil"
         title="Görseli sayfadan kaldır"
-        disabled={disabled}
+        disabled={disabled || Boolean(image.locked)}
         onClick={() => onDelete(image.id)}
         className="h-7 px-1.5 flex items-center gap-1 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded transition-colors"
       >

@@ -25,17 +25,24 @@ import { download } from "@/lib/documents";
 
 const DEFAULT_OCR_CONTRAST = 1.4;
 
+const OCR_PAGE_SEPARATOR = "\n\n<<<FORMA_SAYFA>>>\n\n";
+
 function buildEditedOcrResults(
   baseResults: OcrPageResult[],
   editedText: string
 ): { results: OcrPageResult[]; structureDiverged: boolean } {
-  const originalCombined = baseResults.map((r) => r.fullText).join("\n\n");
+  const originalCombined = baseResults.map((r) => r.fullText).join(OCR_PAGE_SEPARATOR);
   if (editedText === originalCombined) {
     return { results: baseResults, structureDiverged: false };
   }
 
   let structureDiverged = false;
-  const pageChunks = baseResults.length === 1 ? [editedText] : editedText.split(/\n\n+/);
+  const pageChunks =
+    baseResults.length === 1
+      ? [editedText]
+      : editedText.includes("<<<FORMA_SAYFA>>>")
+      ? editedText.split(/\s*<<<FORMA_SAYFA>>>\s*/)
+      : editedText.split(/\n\n+/);
   const perPageChunksMatch = pageChunks.length === baseResults.length;
   if (!perPageChunksMatch) {
     structureDiverged = true;
@@ -292,13 +299,14 @@ export function OcrModal({
     setStatusMsg("PDF sayfaları hazırlanıyor…");
     cancelRequested.current = false;
 
+    let loadingTask: any = null;
     try {
       const pdfjsLib = await import("pdfjs-dist");
       if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
         pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
       }
 
-      const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
+      loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice(0) });
       const pdfDoc = await loadingTask.promise;
 
       const pageList = mode === "current" ? [currentPage] : Array.from({ length: totalPages }, (_, i) => i + 1);
@@ -346,6 +354,8 @@ export function OcrModal({
           },
           "tur+eng"
         );
+        canvas.width = 0;
+        canvas.height = 0;
 
         resList.push(pageRes);
         setProgress(Math.round(((i + 1) / pageList.length) * 100));
@@ -353,13 +363,14 @@ export function OcrModal({
 
       if (!cancelRequested.current && resList.length > 0) {
         setResults(resList);
-        setEditableText(resList.map(r => r.fullText).join("\n\n"));
+        setEditableText(resList.map(r => r.fullText).join(resList.length > 1 ? OCR_PAGE_SEPARATOR : "\n\n"));
         toast.success("OCR tamamlandı!");
       }
     } catch (err: any) {
       console.error("OCR error:", err);
       toast.error("OCR sırasında bir hata oluştu: " + (err.message || "Bilinmeyen hata"));
     } finally {
+      try { await loadingTask?.destroy?.(); } catch {}
       setIsRunning(false);
     }
   };

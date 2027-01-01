@@ -85,8 +85,34 @@ export async function processBatchItem(
     }
     case 'images_to_pdf': {
       const pdfDoc = await PDFDocument.create();
-      const isPng = item.name.toLowerCase().endsWith('.png');
-      const img = isPng ? await pdfDoc.embedPng(item.bytes) : await pdfDoc.embedJpg(item.bytes);
+      const isPngBytes = item.bytes.length >= 4 && item.bytes[0] === 0x89 && item.bytes[1] === 0x50 && item.bytes[2] === 0x4e && item.bytes[3] === 0x47;
+      const isJpgBytes = item.bytes.length >= 2 && item.bytes[0] === 0xff && item.bytes[1] === 0xd8;
+      let img;
+      if (isPngBytes) {
+        img = await pdfDoc.embedPng(item.bytes);
+      } else if (isJpgBytes) {
+        img = await pdfDoc.embedJpg(item.bytes);
+      } else if (typeof document !== 'undefined') {
+        const blob = new Blob([item.bytes as BlobPart]);
+        const url = URL.createObjectURL(blob);
+        try {
+          const el = new Image();
+          el.src = url;
+          await el.decode();
+          const cv = document.createElement('canvas');
+          cv.width = el.naturalWidth || 800;
+          cv.height = el.naturalHeight || 600;
+          cv.getContext('2d')?.drawImage(el, 0, 0);
+          const pngUrl = cv.toDataURL('image/png');
+          const b64 = pngUrl.split(',')[1];
+          const pngBytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          img = await pdfDoc.embedPng(pngBytes);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      } else {
+        throw new Error('Desteklenmeyen görsel formatı (PNG veya JPG kullanın).');
+      }
       const page = pdfDoc.addPage([img.width, img.height]);
       page.drawImage(img, { x: 0, y: 0, width: img.width, height: img.height });
       resultBytes = await pdfDoc.save();

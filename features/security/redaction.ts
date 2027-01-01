@@ -1,4 +1,4 @@
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFNumber, rgb } from "pdf-lib";
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFNumber, degrees, rgb } from "pdf-lib";
 import { removePdfText, type TextRemoval } from "../../lib/pdf-text.ts";
 import { embedUnicodeFont, parseColorToRgb, safePdfDrawText } from "../../lib/pdf-unicode-font.ts";
 
@@ -84,14 +84,18 @@ function viewportRectToPdfQuad(
   padBottom: number,
   padTop: number
 ): number[] {
-  const c1 = viewport.convertToPdfPoint(vx1, vy1);
-  const c2 = viewport.convertToPdfPoint(vx2, vy1);
-  const c3 = viewport.convertToPdfPoint(vx1, vy2);
-  const c4 = viewport.convertToPdfPoint(vx2, vy2);
-  const minX = Math.min(c1[0], c2[0], c3[0], c4[0]) - padLeft;
-  const maxX = Math.max(c1[0], c2[0], c3[0], c4[0]) + padRight;
-  const minY = Math.min(c1[1], c2[1], c3[1], c4[1]) - padBottom;
-  const maxY = Math.max(c1[1], c2[1], c3[1], c4[1]) + padTop;
+  const pv1 = vx1 - padLeft;
+  const pv2 = vx2 + padRight;
+  const py1 = vy1 - padTop;
+  const py2 = vy2 + padBottom;
+  const c1 = viewport.convertToPdfPoint(pv1, py1);
+  const c2 = viewport.convertToPdfPoint(pv2, py1);
+  const c3 = viewport.convertToPdfPoint(pv1, py2);
+  const c4 = viewport.convertToPdfPoint(pv2, py2);
+  const minX = Math.min(c1[0], c2[0], c3[0], c4[0]);
+  const maxX = Math.max(c1[0], c2[0], c3[0], c4[0]);
+  const minY = Math.min(c1[1], c2[1], c3[1], c4[1]);
+  const maxY = Math.max(c1[1], c2[1], c3[1], c4[1]);
   // PDFium FS_QUADPOINTSF order: [TL, TR, BL, BR]
   return [minX, maxY, maxX, maxY, minX, minY, maxX, minY];
 }
@@ -163,12 +167,17 @@ async function runTextRemovalsSafely(
   } catch (batchErr) {
     console.warn("removePdfText batch fallback, retrying per removal:", batchErr);
     let current = pdfBytes;
+    const failed: string[] = [];
     for (const r of removals) {
       try {
         current = await removePdfText(current, [r]);
       } catch (singleErr) {
-        console.warn("removePdfText skipped stubborn removal:", r.id, singleErr);
+        failed.push(r.id);
+        console.warn("removePdfText failed for removal:", r.id, singleErr);
       }
+    }
+    if (failed.length > 0) {
+      throw new Error(`Sansürlenecek ${failed.length} metin bölgesi kalıcı olarak silinemedi.`);
     }
     return current;
   }
@@ -490,6 +499,46 @@ export async function applyPermanentRedaction(
             mapped.y + mapped.h > ay;
 
           if (intersects) {
+            const removedRef = annotsObj.get(aIdx);
+            // Scrub /V & /DV and unlink /Widget from /AcroForm /Fields so sensitive form values never leak!
+            const subtype = annotDict.get(PDFName.of("Subtype"))?.toString();
+            if (subtype === "/Widget") {
+              annotDict.delete(PDFName.of("V"));
+              annotDict.delete(PDFName.of("DV"));
+              try {
+                const acroForm = pdfDoc.catalog.lookupMaybe(PDFName.of("AcroForm"), PDFDict);
+                const fieldsArr = acroForm?.lookupMaybe(PDFName.of("Fields"), PDFArray);
+                if (fieldsArr) {
+                  for (let fIdx = fieldsArr.size() - 1; fIdx >= 0; fIdx--) {
+                    const fRef = fieldsArr.get(fIdx);
+                    const fDict: PDFDict | undefined = pdfDoc.context.lookupMaybe(fRef, PDFDict);
+                    if (fRef === removedRef || fDict === annotDict) {
+                      if (fDict) {
+                        fDict.delete(PDFName.of("V"));
+                        fDict.delete(PDFName.of("DV"));
+                      }
+                      fieldsArr.remove(fIdx);
+                    } else if (fDict) {
+                      const kids: PDFArray | undefined = fDict.lookupMaybe(PDFName.of("Kids"), PDFArray);
+                      if (kids) {
+                        for (let kIdx = kids.size() - 1; kIdx >= 0; kIdx--) {
+                          const kRef = kids.get(kIdx);
+                          const kDict: PDFDict | undefined = pdfDoc.context.lookupMaybe(kRef, PDFDict);
+                          if (kRef === removedRef || kDict === annotDict) {
+                            kids.remove(kIdx);
+                          }
+                        }
+                        if (kids.size() === 0) {
+                          fDict.delete(PDFName.of("V"));
+                          fDict.delete(PDFName.of("DV"));
+                          fieldsArr.remove(fIdx);
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch {}
+            }
             annotsObj.remove(aIdx);
           }
         }
@@ -508,19 +557,30 @@ export async function applyPermanentRedaction(
 
     if (box.overlayText?.trim() && labelFontInfo) {
       const label = safePdfDrawText(box.overlayText.trim(), labelFontInfo.isUnicode);
-      let labelSize = Math.max(6, Math.min(12, mapped.h * 0.58));
+      const pageRot = ((page.getRotation().angle % 360) + 360) % 360;
+      const visW = pageRot === 90 || pageRot === 270 ? mapped.h : mapped.w;
+      const visH = pageRot === 90 || pageRot === 270 ? mapped.w : mapped.h;
+      let labelSize = Math.max(6, Math.min(12, visH * 0.58));
       try {
         const textW = labelFontInfo.font.widthOfTextAtSize(label, labelSize);
-        if (textW > mapped.w - 4 && textW > 0) {
-          labelSize = Math.max(5, labelSize * ((mapped.w - 4) / textW));
+        if (textW > visW - 4 && textW > 0) {
+          labelSize = Math.max(5, labelSize * ((visW - 4) / textW));
         }
         const finalW = labelFontInfo.font.widthOfTextAtSize(label, labelSize);
+        const cx = mapped.x + mapped.w / 2;
+        const cy = mapped.y + mapped.h / 2;
+        const rad = (pageRot * Math.PI) / 180;
+        const dx = -finalW / 2;
+        const dy = -(labelSize * 0.34);
+        const tx = cx + dx * Math.cos(rad) - dy * Math.sin(rad);
+        const ty = cy + dx * Math.sin(rad) + dy * Math.cos(rad);
         page.drawText(label, {
-          x: mapped.x + Math.max(2, (mapped.w - finalW) / 2),
-          y: mapped.y + Math.max(1, (mapped.h - labelSize * 0.72) / 2),
+          x: tx,
+          y: ty,
           size: labelSize,
           font: labelFontInfo.font,
           color: parseColorToRgb(box.overlayTextColor || "#ffffff", { r: 1, g: 1, b: 1 }),
+          rotate: degrees(pageRot),
         });
       } catch {}
     }

@@ -19,13 +19,22 @@ export function RecoveryDialog({ onRestore, onDiscard }: RecoveryDialogProps) {
     let mounted = true;
     getLatestDraft().then((latest) => {
       if (mounted && latest) {
+        const hasRotChange = Object.values(latest.pageRotations || {}).some(
+          (r) => (((Number(r) || 0) % 360) + 360) % 360 !== 0
+        );
+        const hasOrderChange = (latest.pageOrder || []).some((idx, i) => idx !== i);
         const count =
           (latest.marks?.length || 0) +
           (latest.removals?.length || 0) +
           (latest.formFields?.length || 0) +
-          (latest.pageImages?.length || 0) +
-          (latest.imageEdits?.length || 0) +
-          (latest.wordContent?.trim().length ? 1 : 0);
+          (latest.annotations?.length || 0) +
+          (latest.pdfLinks?.length || 0) +
+          (latest.pendingRedactions?.length || 0) +
+          (latest.pageImages?.length || latest.imageEdits?.length || 0) +
+          (hasRotChange ? 1 : 0) +
+          (hasOrderChange ? 1 : 0) +
+          (latest.wordContent?.trim().length ? 1 : 0) +
+          (latest.isDirty ? 1 : 0);
         if (count > 0) {
           setDraft(latest);
           const diff = Math.floor((Date.now() - latest.timestamp) / 1000);

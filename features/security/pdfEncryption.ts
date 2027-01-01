@@ -36,7 +36,16 @@ export async function encryptPdfWithPassword(
 
   const CantooPDFDocument = await getCantooPdfDocument();
   const doc = await CantooPDFDocument.load(pdfBytes, { ignoreEncryption: true });
-  const ownerPassword = options?.ownerPassword || password;
+  const hasRestrictions =
+    options?.allowPrinting === false ||
+    !options?.allowModifying ||
+    !options?.allowCopying ||
+    !options?.allowAnnotating ||
+    options?.allowFillingForms === false;
+  const randomOwnerBytes = hasRestrictions && typeof crypto !== "undefined" && crypto.getRandomValues
+    ? Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => b.toString(16).padStart(2, "0")).join("")
+    : "";
+  const ownerPassword = options?.ownerPassword || (hasRestrictions && randomOwnerBytes ? randomOwnerBytes : password);
 
   await doc.encrypt({
     userPassword: password,

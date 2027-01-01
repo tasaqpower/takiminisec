@@ -54,7 +54,8 @@ export function StampGeneratorModal({
     }
   }, []);
 
-  const svgCode = renderStampSvg(config);
+  const previewSvgCode = renderStampSvg(config, { bakeTransform: true });
+  const placementSvgCode = renderStampSvg(config, { bakeTransform: false });
 
   const handlePresetSelect = (presetId: string) => {
     const p = STAMP_PRESETS.find(item => item.id === presetId);
@@ -87,7 +88,7 @@ export function StampGeneratorModal({
       const isCircle = config.type === 'circle';
       const w = isCircle ? 600 : 760;
       const h = isCircle ? 600 : 360;
-      const pngUrl = await stampSvgToPngDataUrl(svgCode, w, h);
+      const pngUrl = await stampSvgToPngDataUrl(previewSvgCode, w, h);
 
       const a = document.createElement('a');
       a.href = pngUrl;
@@ -110,12 +111,16 @@ export function StampGeneratorModal({
       const isCircle = config.type === 'circle';
       const w = isCircle ? 500 : 640;
       const h = isCircle ? 500 : 300;
-      const pngUrl = await stampSvgToPngDataUrl(svgCode, w, h);
+      const pngUrl = await stampSvgToPngDataUrl(placementSvgCode, w, h);
 
       const stampDocWidth = isCircle ? 130 : 160;
       const stampDocHeight = isCircle ? 130 : 75;
 
-      onApplyStampToDocument(pngUrl, stampDocWidth, stampDocHeight);
+      (onApplyStampToDocument as any)(pngUrl, stampDocWidth, stampDocHeight, {
+        angle: config.angle,
+        opacity: config.opacity,
+        color: config.color,
+      });
       toast.success('Kaşe belgeye damgalandı! Sayfa üzerinde istediğiniz yere sürükleyebilirsiniz.');
       onOpenChange(false);
     } catch (e) {
@@ -353,7 +358,7 @@ export function StampGeneratorModal({
               <div className="absolute inset-0 bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:16px_16px] opacity-40 pointer-events-none" />
               <div
                 className="w-full h-full flex items-center justify-center"
-                dangerouslySetInnerHTML={{ __html: svgCode }}
+                dangerouslySetInnerHTML={{ __html: previewSvgCode }}
               />
             </div>
 
